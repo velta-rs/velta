@@ -18,6 +18,7 @@ pub mod golden;
 pub mod primitives;
 pub mod serve;
 pub mod state;
+pub mod vision;
 pub mod weights;
 
 pub use error::{InferError, InferResult};

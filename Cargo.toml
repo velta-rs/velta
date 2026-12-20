@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/velta-cann",
     "crates/velta-infer",
+    "crates/velta-capi",
 ]
 exclude = [
     "scratch",

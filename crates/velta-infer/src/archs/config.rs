@@ -47,6 +47,13 @@ pub enum RopeScaling {
         mrope_section: [usize; 3],
         mrope_interleaved: bool,
     },
+    /// HuggingFace Llama-3.1 / 3.2 wavelength-based smooth RoPE frequency scaling.
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_position_embeddings: usize,
+    },
 }
 
 /// Vision encoder (ViT) configuration parsed from `vision_config` in Qwen3.5 / Qwen4 VLM checkpoints.
@@ -251,6 +258,13 @@ impl ModelConfig {
             || model_type == "nemotron-h"
             || root_model_type == "nemotron_h"
             || architectures.iter().any(|a| a.contains("NemotronH"));
+        let is_llama_or_mistral = model_type == "llama"
+            || model_type == "mistral"
+            || root_model_type == "llama"
+            || root_model_type == "mistral"
+            || architectures
+                .iter()
+                .any(|a| a == "LlamaForCausalLM" || a == "MistralForCausalLM");
 
         let vocab_size = req_usize(cfg, "vocab_size")?;
         let hidden_size = req_usize(cfg, "hidden_size")?;
@@ -272,7 +286,11 @@ impl ModelConfig {
             .filter(|s| !s.is_empty());
 
         let num_hidden_layers = opt_usize(cfg, "num_hidden_layers")
-            .or_else(|| hybrid_override_pattern.as_ref().map(|p| p.chars().count()))
+            .or_else(|| {
+                hybrid_override_pattern
+                    .as_ref()
+                    .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
+            })
             .ok_or_else(|| {
                 InferError::Config("config.json missing integer field 'num_hidden_layers'".into())
             })?;
@@ -288,7 +306,11 @@ impl ModelConfig {
         let rope_params = cfg.get("rope_parameters").or_else(|| cfg.get("rope_scaling"));
         let rope_theta = opt_f64(cfg, "rope_theta")
             .or_else(|| rope_params.and_then(|rp| opt_f64(rp, "rope_theta")))
-            .unwrap_or(1_000_000.0);
+            .unwrap_or(if is_llama_or_mistral {
+                10_000.0
+            } else {
+                1_000_000.0
+            });
         let partial_rotary_factor = opt_f64(cfg, "partial_rotary_factor")
             .or_else(|| rope_params.and_then(|rp| opt_f64(rp, "partial_rotary_factor")))
             .unwrap_or(if is_qwen3_5 { 0.25 } else { 1.0 });
@@ -308,7 +330,13 @@ impl ModelConfig {
             .or_else(|| opt_u32(&root, "bos_token_id"));
         let eos_token_ids = parse_eos_ids(cfg.get("eos_token_id"))
             .or_else(|| parse_eos_ids(root.get("eos_token_id")))
-            .unwrap_or_else(|| vec![151645, 151643]);
+            .unwrap_or_else(|| {
+                if is_llama_or_mistral {
+                    vec![2]
+                } else {
+                    vec![151645, 151643]
+                }
+            });
 
         // Layer types for hybrid models (`layer_types`, `hybrid_override_pattern`, or Qwen3.5/Qwen4 defaults)
         let layer_types = if let Some(arr) = cfg.get("layer_types").and_then(|v| v.as_array()) {
@@ -623,6 +651,13 @@ fn parse_rope_scaling(
         Some("mrope") => RopeScaling::Mrope {
             mrope_section: mrope_section.unwrap_or([16, 24, 24]),
             mrope_interleaved,
+        },
+        Some("llama3") => RopeScaling::Llama3 {
+            factor: opt_f64(v, "factor").unwrap_or(8.0),
+            low_freq_factor: opt_f64(v, "low_freq_factor").unwrap_or(1.0),
+            high_freq_factor: opt_f64(v, "high_freq_factor").unwrap_or(4.0),
+            original_max_position_embeddings: opt_usize(v, "original_max_position_embeddings")
+                .unwrap_or(8192),
         },
         _ => {
             if let Some(sec) = mrope_section {
@@ -1243,5 +1278,53 @@ mod tests {
                 ..
             } if (factor - 4.0).abs() < 1e-9
         ));
+
+        // 4. Llama-3.2 with `rope_type: "llama3"` + Llama-2 omitted `rope_theta` & `eos_token_id`
+        let llama3_json = r#"{
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "vocab_size": 128256,
+            "hidden_size": 2048,
+            "intermediate_size": 8192,
+            "num_hidden_layers": 16,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "max_position_embeddings": 131072,
+            "rope_scaling": {
+                "rope_type": "llama3",
+                "factor": 32.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192
+            }
+        }"#;
+        let l3 = ModelConfig::from_json_str(llama3_json).unwrap();
+        assert_eq!(l3.arch(), ModelArch::Llama);
+        assert!((l3.rope_theta - 10_000.0).abs() < 1e-9);
+        assert_eq!(l3.eos_token_ids, vec![2]);
+        assert!(matches!(
+            l3.rope_scaling,
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings: 8192,
+            } if (factor - 32.0).abs() < 1e-9
+                && (low_freq_factor - 1.0).abs() < 1e-9
+                && (high_freq_factor - 4.0).abs() < 1e-9
+        ));
+
+        // 5. NemotronH hybrid_override_pattern with whitespace ignores spaces for num_hidden_layers
+        let nh_ws = r#"{
+            "model_type": "nemotron_h",
+            "vocab_size": 1000,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "hybrid_override_pattern": "M * E -"
+        }"#;
+        let nh_w = ModelConfig::from_json_str(nh_ws).unwrap();
+        assert_eq!(nh_w.num_hidden_layers, 4);
+        assert_eq!(nh_w.layer_types.len(), 4);
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "velta-capi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "C99/C++ FFI shared library (libvelta.so / velta.dll) wrapping the pure-Rust velta-infer Ascend NPU LLM engine"
+
+[lib]
+name = "velta_capi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+velta-infer = { path = "../velta-infer" }

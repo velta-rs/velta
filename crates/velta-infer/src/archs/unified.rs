@@ -10,8 +10,8 @@ use crate::core::tensor::{DType, HostTensor};
 use crate::error::{InferError, InferResult};
 use crate::primitives::{
     verify_greedy_drafts, ChannelMixer, DepthSchedule, ExpertPlacement, ExternalLookup,
-    GatedDeltaNet, GqaAttention, MtpDraftHead, RmsNorm, RopeScaling as PosRopeScaling, RopeTable,
-    SparseMoe, SpeculativeOutcome, SwiGluMlp, TokenMixer,
+    GatedDeltaNet, GqaAttention, MtpDraftHead, Relu2Mlp, RmsNorm, RopeScaling as PosRopeScaling,
+    RopeTable, SparseMoe, SpeculativeOutcome, SwiGluMlp, TokenMixer,
 };
 use crate::state::{
     KvCacheMode, LayerKvCache, LayerState, Mamba2State, ModelState, PrefixCache, PrefixSnapshot,
@@ -506,12 +506,13 @@ impl UnifiedModel {
             InferError::Runtime("decode_step_mtp called on model without MtpDraftHead".into())
         })?;
         let pos_before = state.seq_len();
+        let rope_pos_before = state.next_rope_pos();
         let mtp_pos_before = mtp_kv_cache.seq_len();
         let rem_state = state.max_seq_len().saturating_sub(pos_before);
-        let rem_rope = self.rope.max_seq_len.saturating_sub(pos_before);
+        let rem_rope = self.rope.max_seq_len.saturating_sub(rope_pos_before);
         if rem_state == 0 || rem_rope == 0 {
             return Err(InferError::Runtime(format!(
-                "decode_step_mtp: sequence limit reached at pos={pos_before} (state_max={}, rope_max={})",
+                "decode_step_mtp: sequence limit reached at pos={pos_before}, rope_pos={rope_pos_before} (state_max={}, rope_max={})",
                 state.max_seq_len(),
                 self.rope.max_seq_len
             )));
@@ -556,7 +557,7 @@ impl UnifiedModel {
                 &tok_emb,
                 &self.lm_head,
                 &self.rope,
-                pos_before + step,
+                rope_pos_before + step,
                 mtp_kv_cache,
             )?;
             let d_tok = backend.argmax_last_token(&draft_logits)?;
@@ -655,6 +656,9 @@ impl UnifiedModel {
 
     /// Multimodal-ready forward core accepting precomputed `[S, hidden_size]` embeddings and
     /// optional 3D `mrope_pos_ids: Option<&[[usize; 3]]>` (Stage D Vision ViT hook).
+    ///
+    /// Automatically chunks along the sequence dimension when `S > prefill_chunk_size` and
+    /// `dumps.is_none()` so peak intermediate activation HBM stays strictly bounded.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_hidden_with_embeds(
         &self,
@@ -665,6 +669,53 @@ impl UnifiedModel {
         state: &mut ModelState,
         dumps: Option<&mut Vec<(String, HostTensor)>>,
     ) -> InferResult<BackendTensor> {
+        let esh = embeds.shape();
+        if esh.len() != 2 || esh[1] != self.config.hidden_size {
+            return Err(InferError::Shape(format!(
+                "forward_hidden_with_embeds expects [S, {}], got {esh:?}",
+                self.config.hidden_size
+            )));
+        }
+        let seq_len = esh[0];
+        if let Some(toks) = token_ids {
+            if toks.len() != seq_len {
+                return Err(InferError::Shape(format!(
+                    "forward_hidden_with_embeds token_ids len {} != embeds rows {seq_len}",
+                    toks.len()
+                )));
+            }
+        }
+        if let Some(pos) = mrope_pos_ids {
+            if pos.len() != seq_len {
+                return Err(InferError::Shape(format!(
+                    "forward_hidden_with_embeds mrope_pos_ids len {} != embeds rows {seq_len}",
+                    pos.len()
+                )));
+            }
+        }
+        if self.prefill_chunk_size > 0 && seq_len > self.prefill_chunk_size && dumps.is_none() {
+            let hidden_size = self.config.hidden_size;
+            let out = backend.alloc(&[seq_len, hidden_size], embeds.dtype())?;
+            let mut offset = 0usize;
+            while offset < seq_len {
+                let clen = self.prefill_chunk_size.min(seq_len - offset);
+                let emb_chunk = backend.slice_dim0(&embeds, offset, clen)?;
+                let tok_chunk = token_ids.map(|t| &t[offset..offset + clen]);
+                let pos_chunk = mrope_pos_ids.map(|p| &p[offset..offset + clen]);
+                let h_chunk = self.forward_hidden_with_embeds_inner(
+                    backend,
+                    emb_chunk,
+                    tok_chunk,
+                    pos_chunk,
+                    state,
+                    None,
+                    false,
+                )?;
+                backend.copy_slice(&out, offset * hidden_size, &h_chunk, 0, clen * hidden_size)?;
+                offset += clen;
+            }
+            return Ok(out);
+        }
         self.forward_hidden_with_embeds_inner(
             backend,
             embeds,
@@ -674,6 +725,59 @@ impl UnifiedModel {
             dumps,
             false,
         )
+    }
+
+    /// Chunked multimodal prefill returning ONLY an independently owned `[1, hidden_size]` last-token
+    /// hidden state (drops prior chunk hidden tensors immediately for minimal HBM footprint).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_last_hidden_with_embeds(
+        &self,
+        backend: &dyn OpBackend,
+        embeds: BackendTensor,
+        token_ids: Option<&[u32]>,
+        mrope_pos_ids: Option<&[[usize; 3]]>,
+        state: &mut ModelState,
+    ) -> InferResult<BackendTensor> {
+        let esh = embeds.shape();
+        if esh.len() != 2 || esh[0] == 0 || esh[1] != self.config.hidden_size {
+            return Err(InferError::Shape(format!(
+                "forward_last_hidden_with_embeds expects non-empty [S, {}], got {esh:?}",
+                self.config.hidden_size
+            )));
+        }
+        let seq_len = esh[0];
+        let chunk_sz = if self.prefill_chunk_size > 0 {
+            self.prefill_chunk_size
+        } else {
+            seq_len
+        };
+        let mut last_chunk_hidden = None;
+        let mut offset = 0usize;
+        while offset < seq_len {
+            let clen = chunk_sz.min(seq_len - offset);
+            let emb_chunk = if offset == 0 && clen == seq_len {
+                embeds.clone()
+            } else {
+                backend.slice_dim0(&embeds, offset, clen)?
+            };
+            let tok_chunk = token_ids.map(|t| &t[offset..offset + clen]);
+            let pos_chunk = mrope_pos_ids.map(|p| &p[offset..offset + clen]);
+            let h_chunk = self.forward_hidden_with_embeds_inner(
+                backend,
+                emb_chunk,
+                tok_chunk,
+                pos_chunk,
+                state,
+                None,
+                false,
+            )?;
+            last_chunk_hidden = Some(h_chunk);
+            offset += clen;
+        }
+        let hidden = last_chunk_hidden.expect("seq_len > 0");
+        let last_len = hidden.shape()[0];
+        let last_slice = backend.slice_dim0(&hidden, last_len - 1, 1)?;
+        copy_owned_tensor(backend, &last_slice)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,7 +791,8 @@ impl UnifiedModel {
         mut dumps: Option<&mut Vec<(String, HostTensor)>>,
         allow_decode_graph: bool,
     ) -> InferResult<BackendTensor> {
-        let start_pos = state.seq_len();
+        let kv_pos = state.seq_len();
+        let rope_pos = state.next_rope_pos();
         let esh = embeds.shape();
         if esh.len() != 2 || esh[1] != self.config.hidden_size {
             return Err(InferError::Shape(format!(
@@ -711,6 +816,15 @@ impl UnifiedModel {
                 ..
             }
         );
+
+        // When `rope_delta != 0` (post-image text continuation) and no explicit `mrope_pos_ids`
+        // were provided, QSA needs `kv_pos` for KV/indexer alignment and `rope_pos` for RoPE.
+        let uniform_mrope_fallback: Option<Vec<[usize; 3]>> =
+            if mrope_pos_ids.is_none() && rope_pos != kv_pos {
+                Some((rope_pos..rope_pos + seq_len).map(|p| [p, p, p]).collect())
+            } else {
+                None
+            };
 
         let hidden_size = self.config.hidden_size;
         let allow_graph =
@@ -743,7 +857,13 @@ impl UnifiedModel {
             } else {
                 &self.rope
             };
-            let mrope_arg = mrope_pos_ids.map(|pos_thw| {
+            let is_qsa = matches!(layer.token_mixer, TokenMixer::Qsa(_));
+            let effective_mrope = mrope_pos_ids.or(if is_qsa {
+                uniform_mrope_fallback.as_deref()
+            } else {
+                None
+            });
+            let mrope_arg = effective_mrope.map(|pos_thw| {
                 let sec = self
                     .config
                     .mrope_section
@@ -756,6 +876,9 @@ impl UnifiedModel {
                     });
                 (pos_thw, sec, mrope_interleaved)
             });
+            // QSA requires `kv_pos` for KV/micro-block alignment (receiving `rope_pos` via `mrope_arg`);
+            // GQA & MLA track KV length inside `LayerKvCache` and use `start_pos` strictly for RoPE!
+            let mixer_start_pos = if is_qsa { kv_pos } else { rope_pos };
 
             // Case 2: TokenMixer execution (with static AclGraph pre-projection replay when eligible)
             let mut mixer_out = match (&layer.token_mixer, &layer.decode_pre_graph) {
@@ -771,7 +894,7 @@ impl UnifiedModel {
                         &pg.out_v,
                         pg.out_gate.as_ref(),
                         layer_rope,
-                        start_pos,
+                        rope_pos,
                         kv,
                     )?
                 }
@@ -792,7 +915,14 @@ impl UnifiedModel {
                 (mixer, _) => {
                     let normed_in = layer.input_layernorm.forward(backend, &hidden)?;
                     let lst = state.layer_mut(layer_idx)?;
-                    mixer.forward(backend, &normed_in, layer_rope, start_pos, mrope_arg, lst)?
+                    mixer.forward(
+                        backend,
+                        &normed_in,
+                        layer_rope,
+                        mixer_start_pos,
+                        mrope_arg,
+                        lst,
+                    )?
                 }
             };
 
@@ -927,6 +1057,17 @@ pub(crate) fn build_rope_table_with_dims(
             beta_slow,
             mscale: (mscale > 0.0).then_some(mscale),
             mscale_all_dim: (mscale_all_dim > 0.0).then_some(mscale_all_dim),
+        },
+        ConfigRopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => PosRopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_pos: original_max_position_embeddings,
         },
     };
     RopeTable::new_with_scaling(
@@ -1486,6 +1627,51 @@ pub(crate) fn load_swiglu_mlp(
     })
 }
 
+fn has_linear_tensor(loader: &SafetensorsLoader, base: &str) -> bool {
+    loader.contains(&format!("{base}.weight"))
+        || loader.contains(&format!("{base}.qweight"))
+        || loader.contains(&format!("{base}.weight_packed"))
+        || loader.contains(&format!("{base}.blocks"))
+}
+
+/// Load a dense FFN layer: 3-matrix SwiGLU when `gate_proj` exists, or 2-matrix ReLU²
+/// (`up_proj + down_proj`, Nemotron-H standard) when `gate_proj` is absent.
+pub(crate) fn load_dense_mlp(
+    loader: &mut SafetensorsLoader,
+    mlp_base: &str,
+    backend: &dyn OpBackend,
+    quant_cfg: &QuantConfig,
+    pre_quant: Option<&PreQuantFormat>,
+    mut cache: Option<&mut QuantCacheSession>,
+) -> InferResult<ChannelMixer> {
+    if has_linear_tensor(loader, &format!("{mlp_base}.gate_proj")) {
+        Ok(ChannelMixer::Dense(Box::new(load_swiglu_mlp(
+            loader, mlp_base, backend, quant_cfg, pre_quant, cache,
+        )?)))
+    } else {
+        let up_proj = load_linear(
+            loader,
+            &format!("{mlp_base}.up_proj"),
+            backend,
+            quant_cfg,
+            pre_quant,
+            cache.as_deref_mut(),
+        )?;
+        let down_proj = load_linear(
+            loader,
+            &format!("{mlp_base}.down_proj"),
+            backend,
+            quant_cfg,
+            pre_quant,
+            cache,
+        )?;
+        Ok(ChannelMixer::Relu2(Box::new(Relu2Mlp {
+            up_proj,
+            down_proj,
+        })))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_gated_delta_net(
     loader: &mut SafetensorsLoader,
@@ -1712,73 +1898,133 @@ pub(crate) fn load_sparse_moe(
     let mut experts = Vec::with_capacity(config.num_experts);
     for e in 0..config.num_experts {
         let ep = format!("{mlp_base}.experts.{e}.");
-        let gate_h = load_linear_host(
-            loader,
-            &format!("{ep}gate_proj"),
-            compute_dtype,
-            quant_cfg,
-            pre_quant,
-            cache.as_deref_mut(),
-        )?
-        .normalize_for_backend(backend)?;
-        let up_h = load_linear_host(
-            loader,
-            &format!("{ep}up_proj"),
-            compute_dtype,
-            quant_cfg,
-            pre_quant,
-            cache.as_deref_mut(),
-        )?
-        .normalize_for_backend(backend)?;
-        let down_h = load_linear_host(
-            loader,
-            &format!("{ep}down_proj"),
-            compute_dtype,
-            quant_cfg,
-            pre_quant,
-            cache.as_deref_mut(),
-        )?
-        .normalize_for_backend(backend)?;
+        let has_gate = has_linear_tensor(loader, &format!("{ep}gate_proj"));
+        if has_gate {
+            let gate_h = load_linear_host(
+                loader,
+                &format!("{ep}gate_proj"),
+                compute_dtype,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let up_h = load_linear_host(
+                loader,
+                &format!("{ep}up_proj"),
+                compute_dtype,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let down_h = load_linear_host(
+                loader,
+                &format!("{ep}down_proj"),
+                compute_dtype,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
 
-        let exp_bytes = gate_h
-            .aligned_byte_len()
-            .saturating_add(up_h.aligned_byte_len())
-            .saturating_add(down_h.aligned_byte_len());
-        acct.total_experts += 1;
+            let exp_bytes = gate_h
+                .aligned_byte_len()
+                .saturating_add(up_h.aligned_byte_len())
+                .saturating_add(down_h.aligned_byte_len());
+            acct.total_experts += 1;
 
-        if acct.used_expert_hbm_bytes.saturating_add(exp_bytes) <= layer_cum_budget {
-            let mlp = SwiGluMlp {
-                gate_proj: gate_h.upload_to_hbm(backend)?,
-                up_proj: up_h.upload_to_hbm(backend)?,
-                down_proj: down_h.upload_to_hbm(backend)?,
-            };
+            if acct.used_expert_hbm_bytes.saturating_add(exp_bytes) <= layer_cum_budget {
+                let mlp = SwiGluMlp {
+                    gate_proj: gate_h.upload_to_hbm(backend)?,
+                    up_proj: up_h.upload_to_hbm(backend)?,
+                    down_proj: down_h.upload_to_hbm(backend)?,
+                };
+                acct.used_expert_hbm_bytes = acct.used_expert_hbm_bytes.saturating_add(exp_bytes);
+                acct.hbm_resident_experts += 1;
+                experts.push(ExpertPlacement::Resident(mlp));
+            } else {
+                let pinned = pack_expert_to_pinned(backend, gate_h, up_h, down_h)?;
+                acct.pinned_ram_bytes = acct.pinned_ram_bytes.saturating_add(pinned.total_bytes());
+                acct.offloaded_experts += 1;
+                experts.push(ExpertPlacement::Offloaded(Box::new(pinned)));
+            }
+        } else {
+            // 2-matrix ReLU² MoE expert (`up_proj + down_proj`, Nemotron-H HF standard)
+            let up_h = load_linear_host(
+                loader,
+                &format!("{ep}up_proj"),
+                compute_dtype,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let down_h = load_linear_host(
+                loader,
+                &format!("{ep}down_proj"),
+                compute_dtype,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let exp_bytes = up_h
+                .aligned_byte_len()
+                .saturating_add(down_h.aligned_byte_len());
+            acct.total_experts += 1;
             acct.used_expert_hbm_bytes = acct.used_expert_hbm_bytes.saturating_add(exp_bytes);
             acct.hbm_resident_experts += 1;
-            experts.push(ExpertPlacement::Resident(mlp));
-        } else {
-            let pinned = pack_expert_to_pinned(backend, gate_h, up_h, down_h)?;
-            acct.pinned_ram_bytes = acct.pinned_ram_bytes.saturating_add(pinned.total_bytes());
-            acct.offloaded_experts += 1;
-            experts.push(ExpertPlacement::Offloaded(Box::new(pinned)));
+            experts.push(ExpertPlacement::ResidentRelu2(Relu2Mlp {
+                up_proj: up_h.upload_to_hbm(backend)?,
+                down_proj: down_h.upload_to_hbm(backend)?,
+            }));
         }
     }
 
-    let sb = format!("{mlp_base}.shared_expert");
-    let has_shared = loader.contains(&format!("{sb}.gate_proj.weight"))
-        || loader.contains(&format!("{sb}.gate_proj.qweight"))
-        || loader.contains(&format!("{sb}.gate_proj.weight_packed"))
-        || loader.contains(&format!("{sb}.gate_proj.blocks"));
-    let shared_expert = if has_shared {
-        Some(Box::new(load_swiglu_mlp(
-            loader,
-            &sb,
-            backend,
-            quant_cfg,
-            pre_quant,
-            cache.as_deref_mut(),
-        )?))
-    } else {
-        None
+    // Support both singular `shared_expert` (Qwen/DeepSeek) and plural `shared_experts` (Nemotron-H),
+    // and both 3-matrix SwiGLU and 2-matrix ReLU² shared experts.
+    let shared_base = [
+        format!("{mlp_base}.shared_expert"),
+        format!("{mlp_base}.shared_experts"),
+    ]
+    .into_iter()
+    .find(|sb| {
+        has_linear_tensor(loader, &format!("{sb}.gate_proj"))
+            || has_linear_tensor(loader, &format!("{sb}.up_proj"))
+    });
+    let (shared_expert, shared_expert_relu2) = match shared_base {
+        Some(sb) if has_linear_tensor(loader, &format!("{sb}.gate_proj")) => (
+            Some(Box::new(load_swiglu_mlp(
+                loader,
+                &sb,
+                backend,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?)),
+            None,
+        ),
+        Some(sb) => {
+            let up_proj = load_linear(
+                loader,
+                &format!("{sb}.up_proj"),
+                backend,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?;
+            let down_proj = load_linear(
+                loader,
+                &format!("{sb}.down_proj"),
+                backend,
+                quant_cfg,
+                pre_quant,
+                cache.as_deref_mut(),
+            )?;
+            (None, Some(Box::new(Relu2Mlp { up_proj, down_proj })))
+        }
+        None => (None, None),
     };
 
     let sgb = format!("{mlp_base}.shared_expert_gate");
@@ -1799,6 +2045,7 @@ pub(crate) fn load_sparse_moe(
         router,
         experts,
         shared_expert,
+        shared_expert_relu2,
         shared_expert_gate,
         router_bias,
         top_k: config.num_experts_per_tok,
@@ -1824,7 +2071,10 @@ pub(crate) fn estimate_non_expert_hbm_bytes(
     let is_mxfp4 = matches!(pre_quant, Some(PreQuantFormat::Mxfp4 { .. }));
 
     for name in loader.tensor_names() {
-        if name.contains(".mlp.experts.") {
+        if name.contains(".mlp.experts.")
+            || name.contains(".mixer.experts.")
+            || name.contains(".ple.")
+        {
             continue;
         }
         let Some(info) = loader.tensor_info(name) else {
@@ -1889,7 +2139,10 @@ pub(crate) fn estimate_non_expert_hbm_bytes(
         && !loader.contains("lm_head.weight")
         && !loader.contains("lm_head.qweight")
     {
-        if let Some(info) = loader.tensor_info(&format!("{prefix}embed_tokens.weight")) {
+        if let Some(info) = loader
+            .tensor_info(&format!("{prefix}embed_tokens.weight"))
+            .or_else(|| loader.tensor_info("backbone.embeddings.weight"))
+        {
             total = total.saturating_add(align_up_256(
                 info.shape
                     .iter()

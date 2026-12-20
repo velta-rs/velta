@@ -103,6 +103,10 @@ typedef struct VeltaGenConfig {
 
 /**
  * Streaming token callback invoked on each UTF-8 text delta.
+ *
+ * IMPORTANT: `utf8_delta` is NOT NUL-terminated; callbacks MUST read strictly `byte_len` bytes
+ * and must not retain the pointer after returning.
+ *
  * Return `true` to continue generation, or `false` to cancel immediately.
  */
 typedef bool (*VeltaStreamCallback)(const char *utf8_delta, size_t byte_len, void *user_data);

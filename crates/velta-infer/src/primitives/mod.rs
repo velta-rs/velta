@@ -6,7 +6,9 @@ pub mod norm;
 pub mod pos_emb;
 pub mod token_mixer;
 
-pub use channel_mixer::{route_with_score_bias, ChannelMixer, ExpertPlacement, SparseMoe, SwiGluMlp};
+pub use channel_mixer::{
+    route_with_score_bias, ChannelMixer, ExpertPlacement, Relu2Mlp, SparseMoe, SwiGluMlp,
+};
 pub use depth::DepthSchedule;
 pub use draft_head::{
     logits_to_probs, verify_greedy_drafts, verify_sampled_drafts, MtpDraftHead, SpeculativeOutcome,

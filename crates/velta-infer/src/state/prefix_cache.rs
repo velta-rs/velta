@@ -102,6 +102,7 @@ impl LayerSnapshot {
 #[derive(Debug, Clone)]
 pub struct PrefixSnapshot {
     pub seq_len: usize,
+    pub rope_delta: isize,
     pub layers: Vec<LayerSnapshot>,
 }
 
@@ -150,6 +151,7 @@ impl PrefixSnapshot {
         }
         Ok(Self {
             seq_len: state.seq_len(),
+            rope_delta: state.rope_delta(),
             layers,
         })
     }
@@ -314,6 +316,7 @@ impl PrefixSnapshot {
             }
         }
         state.set_seq_len(self.seq_len);
+        state.set_rope_delta(self.rope_delta);
         Ok(())
     }
 
@@ -650,6 +653,7 @@ mod tests {
         let v = HostTensor::zeros(vec![1, 1, seq_len, payload_elems], DType::F32);
         PrefixSnapshot {
             seq_len,
+            rope_delta: 0,
             layers: vec![LayerSnapshot::Kv {
                 k_bnsd: k,
                 v_bnsd: v,
@@ -1024,6 +1028,7 @@ mod tests {
         // Mismatched Qsa micro_block_size (8 != 4) at layer 1 must fail BEFORE mutating layer 0 or target!
         let bad_micro_snap = PrefixSnapshot {
             seq_len: 3,
+            rope_delta: 0,
             layers: vec![
                 LayerSnapshot::Kv {
                     k_bnsd: HostTensor::zeros(vec![1, 2, 3, 8], DType::F32),
@@ -1044,6 +1049,7 @@ mod tests {
         // Bad KV shape at layer 1 must also fail atomically without touching target!
         let bad_shape_snap = PrefixSnapshot {
             seq_len: 3,
+            rope_delta: 0,
             layers: vec![
                 LayerSnapshot::Kv {
                     k_bnsd: HostTensor::zeros(vec![1, 2, 3, 8], DType::F32),

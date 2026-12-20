@@ -1094,6 +1094,10 @@ pub struct ModelState {
     pub layers: Vec<LayerState>,
     max_seq_len: usize,
     seq_len: usize,
+    /// Multimodal MRoPE position offset (`next_rope_pos = seq_len + rope_delta`):
+    /// zero for text-only sequences; negative after 2D/3D image spans where `T*H*W` visual tokens
+    /// occupy fewer 1D RoPE steps (`max(T, H, W)`) than KV slots.
+    rope_delta: isize,
     /// Full token history seen by this state (enables bit-exact N-gram `ExternalLookup` across
     /// chunked prefill, decode, and speculative MTP rollbacks).
     token_history: Vec<u32>,
@@ -1105,6 +1109,7 @@ impl ModelState {
             layers,
             max_seq_len,
             seq_len: 0,
+            rope_delta: 0,
             token_history: Vec::new(),
         }
     }
@@ -1115,6 +1120,19 @@ impl ModelState {
 
     pub fn max_seq_len(&self) -> usize {
         self.max_seq_len
+    }
+
+    pub fn rope_delta(&self) -> isize {
+        self.rope_delta
+    }
+
+    pub fn set_rope_delta(&mut self, delta: isize) {
+        self.rope_delta = delta;
+    }
+
+    /// Continuous 1D RoPE position for the next token (`(seq_len as isize + rope_delta).max(0)`).
+    pub fn next_rope_pos(&self) -> usize {
+        (self.seq_len as isize + self.rope_delta).max(0) as usize
     }
 
     pub fn advance_seq_len(&mut self, delta: usize) {
@@ -1181,6 +1199,7 @@ impl ModelState {
             layer.reset(backend)?;
         }
         self.seq_len = 0;
+        self.rope_delta = 0;
         self.token_history.clear();
         Ok(())
     }

@@ -14,7 +14,9 @@ use crate::error::{InferError, InferResult};
 use crate::golden::{verify_against_golden, GoldenFile};
 use crate::serve::ppl::evaluate_perplexity;
 use crate::serve::sampler::{Sampler, SamplingParams};
-use crate::serve::server::{run_http_server, ServeEngine, ServeHandle, DEFAULT_MAX_CONCURRENCY};
+use crate::serve::server::{
+    run_http_server, ServeConfig, ServeEngine, ServeHandle, DEFAULT_MAX_CONCURRENCY,
+};
 use crate::serve::tokenizer::{format_chatml, BpeTokenizer, ChatMessage};
 use crate::state::{KvCacheDType, DEFAULT_KV_BLOCK_SIZE};
 use crate::weights::{
@@ -288,6 +290,8 @@ pub enum Command {
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
         sync_offload: bool,
+        #[arg(long, default_value_t = false)]
+        no_prefix_cache: bool,
         #[arg(long)]
         key_env: Option<String>,
     },
@@ -584,6 +588,7 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
+            no_prefix_cache,
             key_env,
         } => cmd_serve(
             &model,
@@ -595,6 +600,7 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             device,
             max_seq_len,
             max_concurrency,
+            !no_prefix_cache,
             build_load_options(
                 &model,
                 acl_graph,
@@ -1310,6 +1316,7 @@ fn cmd_serve(
     device: i32,
     max_seq_len: usize,
     max_concurrency: usize,
+    enable_prefix_cache: bool,
     load_opts: LoadOptions,
     nz: bool,
 ) -> InferResult<()> {
@@ -1338,7 +1345,12 @@ fn cmd_serve(
         tokenizer,
         max_seq_len,
     };
-    let handle = ServeHandle::spawn_with_concurrency(engine, max_concurrency)?;
+    let serve_cfg = ServeConfig {
+        max_concurrency,
+        enable_prefix_cache,
+        ..ServeConfig::default()
+    };
+    let handle = ServeHandle::spawn_with_config(engine, serve_cfg)?;
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_http_server(host, port, handle))

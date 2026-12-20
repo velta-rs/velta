@@ -1,7 +1,10 @@
 pub mod config;
+pub mod llama;
+pub mod nemotron_h;
 pub mod qwen3;
 pub mod qwen3_5;
 pub mod qwen3_moe;
+pub mod qwen4;
 pub mod unified;
 
 use std::fmt;
@@ -9,9 +12,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use config::{LayerKind, ModelArch, ModelConfig, PreQuantFormat, RopeScaling, VisionConfig};
+pub use llama::LlamaModel;
+pub use nemotron_h::NemotronHModel;
 pub use qwen3::Qwen3Model;
 pub use qwen3_5::Qwen35Model;
 pub use qwen3_moe::Qwen3MoeModel;
+pub use qwen4::Qwen4MoeModel;
 pub use unified::{
     AclGraphStats, MoeOffloadTracker, UnifiedLayer, UnifiedModel, DEFAULT_PREFILL_CHUNK_SIZE,
 };
@@ -19,10 +25,14 @@ pub use unified::{
 use crate::core::backend::{BackendTensor, OpBackend};
 use crate::core::offload::OffloadStats;
 use crate::core::tensor::HostTensor;
-use crate::error::InferResult;
+use crate::error::{InferError, InferResult};
 use crate::primitives::SpeculativeOutcome;
 use crate::state::{
     KvCacheDType, KvCacheMode, LayerKvCache, ModelState, PrefixCache, DEFAULT_KV_BLOCK_SIZE,
+};
+use crate::vision::{
+    build_multimodal_mrope_positions, preprocess_patches, DecodedImage, PreprocessedImage,
+    VisionEncoder,
 };
 use crate::weights::{QuantConfig, WeightDecryptor};
 
@@ -106,6 +116,9 @@ pub enum LoadedModel {
     Qwen3(Box<Qwen3Model>),
     Qwen35(Box<Qwen35Model>),
     Qwen3Moe(Box<Qwen3MoeModel>),
+    Qwen4Moe(Box<Qwen4MoeModel>),
+    NemotronH(Box<NemotronHModel>),
+    Llama(Box<LlamaModel>),
     Unified(Box<UnifiedModel>),
 }
 
@@ -137,15 +150,55 @@ impl LoadedModel {
         opts: &LoadOptions,
     ) -> InferResult<Self> {
         let config = ModelConfig::from_model_dir(model_dir)?;
-        if config.is_qwen3_moe() {
-            let m = Qwen3MoeModel::load(model_dir, config, backend, quant_cfg, max_seq_len, opts)?;
-            Ok(LoadedModel::Qwen3Moe(Box::new(m)))
-        } else if config.is_hybrid_qwen35() {
-            let m = Qwen35Model::load(model_dir, config, backend, quant_cfg, max_seq_len, opts)?;
-            Ok(LoadedModel::Qwen35(Box::new(m)))
-        } else {
-            let m = Qwen3Model::load(model_dir, config, backend, quant_cfg, max_seq_len, opts)?;
-            Ok(LoadedModel::Qwen3(Box::new(m)))
+        match config.arch() {
+            ModelArch::Qwen4Moe => Ok(LoadedModel::Qwen4Moe(Box::new(Qwen4MoeModel::load(
+                model_dir,
+                config,
+                backend,
+                quant_cfg,
+                max_seq_len,
+                opts,
+            )?))),
+            ModelArch::NemotronH => Ok(LoadedModel::NemotronH(Box::new(NemotronHModel::load(
+                model_dir,
+                config,
+                backend,
+                quant_cfg,
+                max_seq_len,
+                opts,
+            )?))),
+            ModelArch::Llama => Ok(LoadedModel::Llama(Box::new(LlamaModel::load(
+                model_dir,
+                config,
+                backend,
+                quant_cfg,
+                max_seq_len,
+                opts,
+            )?))),
+            ModelArch::Qwen3Moe => Ok(LoadedModel::Qwen3Moe(Box::new(Qwen3MoeModel::load(
+                model_dir,
+                config,
+                backend,
+                quant_cfg,
+                max_seq_len,
+                opts,
+            )?))),
+            ModelArch::Qwen35 => Ok(LoadedModel::Qwen35(Box::new(Qwen35Model::load(
+                model_dir,
+                config,
+                backend,
+                quant_cfg,
+                max_seq_len,
+                opts,
+            )?))),
+            ModelArch::Qwen3 => Ok(LoadedModel::Qwen3(Box::new(Qwen3Model::load(
+                model_dir,
+                config,
+                backend,
+                quant_cfg,
+                max_seq_len,
+                opts,
+            )?))),
         }
     }
 
@@ -153,8 +206,11 @@ impl LoadedModel {
     pub fn as_unified(&self) -> &UnifiedModel {
         match self {
             LoadedModel::Qwen3(m) => &m.0,
-            LoadedModel::Qwen35(m) => &m.0,
+            LoadedModel::Qwen35(m) => &m.inner,
             LoadedModel::Qwen3Moe(m) => &m.0,
+            LoadedModel::Qwen4Moe(m) => &m.inner,
+            LoadedModel::NemotronH(m) => &m.0,
+            LoadedModel::Llama(m) => &m.0,
             LoadedModel::Unified(m) => m,
         }
     }
@@ -162,10 +218,179 @@ impl LoadedModel {
     pub fn as_unified_mut(&mut self) -> &mut UnifiedModel {
         match self {
             LoadedModel::Qwen3(m) => &mut m.0,
-            LoadedModel::Qwen35(m) => &mut m.0,
+            LoadedModel::Qwen35(m) => &mut m.inner,
             LoadedModel::Qwen3Moe(m) => &mut m.0,
+            LoadedModel::Qwen4Moe(m) => &mut m.inner,
+            LoadedModel::NemotronH(m) => &mut m.0,
+            LoadedModel::Llama(m) => &mut m.0,
             LoadedModel::Unified(m) => m,
         }
+    }
+
+    /// Return the attached [`VisionEncoder`] if this loaded model includes visual weights.
+    pub fn vision_encoder(&self) -> Option<&VisionEncoder> {
+        match self {
+            LoadedModel::Qwen4Moe(m) => m.vision.as_ref(),
+            LoadedModel::Qwen35(m) => m.vision.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Encode a single [`DecodedImage`] via the model's [`VisionEncoder`] into
+    /// `(visual_embeds [merged_tokens, hidden_size], merged_grid_thw)`.
+    pub fn encode_image(
+        &self,
+        backend: &dyn OpBackend,
+        img: &DecodedImage,
+    ) -> InferResult<(BackendTensor, (usize, usize, usize))> {
+        let vision = self.vision_encoder().ok_or_else(|| {
+            InferError::Config("encode_image called on model without VisionEncoder".into())
+        })?;
+        vision.encode_image(backend, img)
+    }
+
+    /// Single-pass multimodal prefill accepting already-preprocessed [`PreprocessedImage`] slices
+    /// (avoiding redundant resize/patchify work in HTTP servers), computing continuous 3D MRoPE
+    /// positions from `state.next_rope_pos()`, updating `state.rope_delta()`, chunking long prompts
+    /// by `prefill_chunk_size`, and returning `(last_token_logits [1, V], last_token_hidden [1, H])`.
+    pub fn prefill_multimodal_preprocessed_with_hidden(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        preprocessed: &[PreprocessedImage],
+        state: &mut ModelState,
+    ) -> InferResult<(BackendTensor, BackendTensor)> {
+        if preprocessed.is_empty() {
+            return self
+                .as_unified()
+                .prefill_with_hidden(backend, token_ids, state);
+        }
+        if token_ids.is_empty() {
+            return Err(InferError::Runtime(
+                "prefill_multimodal received empty token_ids".into(),
+            ));
+        }
+        let vision = self.vision_encoder().ok_or_else(|| {
+            InferError::Config("prefill_multimodal called on model without VisionEncoder".into())
+        })?;
+        let image_token_id = vision.config.image_token_id.ok_or_else(|| {
+            InferError::Config("vision_config missing image_token_id for multimodal prefill".into())
+        })?;
+
+        let unified = self.as_unified();
+        let hidden_size = unified.config.hidden_size;
+
+        let mut encoded = Vec::with_capacity(preprocessed.len());
+        let mut image_grids = Vec::with_capacity(preprocessed.len());
+        for prep in preprocessed {
+            let vis_emb = vision.encode_preprocessed(backend, prep)?;
+            let vsh = vis_emb.shape();
+            if vsh.len() != 2 || vsh[1] != hidden_size {
+                return Err(InferError::Shape(format!(
+                    "VisionEncoder output shape {vsh:?} incompatible with LLM hidden_size={hidden_size}"
+                )));
+            }
+            encoded.push(vis_emb);
+            image_grids.push(prep.merged_grid_thw(vision.config.spatial_merge_size));
+        }
+
+        // Compute exact 3D MRoPE coordinates starting from `state.next_rope_pos()`.
+        let start_rope_pos = state.next_rope_pos();
+        let (mrope_pos, next_mrope_pos) = build_multimodal_mrope_positions(
+            token_ids,
+            image_token_id,
+            &image_grids,
+            start_rope_pos,
+        )?;
+
+        let ids_i64: Vec<i64> = token_ids.iter().map(|&id| id as i64).collect();
+        let ids_dev = backend.upload(&HostTensor::from_i64(vec![token_ids.len()], &ids_i64)?)?;
+        let embeds = backend.embedding(&unified.embed_tokens, &ids_dev)?;
+
+        let mut i = 0usize;
+        let mut img_idx = 0usize;
+        while i < token_ids.len() {
+            if token_ids[i] == image_token_id {
+                let vis_emb = &encoded[img_idx];
+                let vis_tokens = vis_emb.shape()[0];
+                backend.copy_slice(&embeds, i * hidden_size, vis_emb, 0, vis_tokens * hidden_size)?;
+                i += vis_tokens;
+                img_idx += 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        let last_hidden = unified.forward_last_hidden_with_embeds(
+            backend,
+            embeds,
+            Some(token_ids),
+            Some(&mrope_pos),
+            state,
+        )?;
+        // Record exact MRoPE delta so subsequent text decode steps continue seamlessly at `next_mrope_pos`!
+        state.set_rope_delta(next_mrope_pos as isize - state.seq_len() as isize);
+        let logits = unified.project_hidden_logits(backend, &last_hidden)?;
+        Ok((logits, last_hidden))
+    }
+
+    /// Single-pass multimodal prefill from already-preprocessed images returning last-token logits `[1, V]`.
+    pub fn prefill_multimodal_preprocessed(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        preprocessed: &[PreprocessedImage],
+        state: &mut ModelState,
+    ) -> InferResult<BackendTensor> {
+        let (logits, _) = self.prefill_multimodal_preprocessed_with_hidden(
+            backend,
+            token_ids,
+            preprocessed,
+            state,
+        )?;
+        Ok(logits)
+    }
+
+    /// Multimodal prefill from raw [`DecodedImage`] slices (preprocesses once, encodes, splices,
+    /// tracks `rope_delta`, and returns `(last_token_logits [1, V], last_token_hidden [1, H])`).
+    pub fn prefill_multimodal_with_hidden(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        images: &[DecodedImage],
+        state: &mut ModelState,
+    ) -> InferResult<(BackendTensor, BackendTensor)> {
+        if images.is_empty() {
+            return self
+                .as_unified()
+                .prefill_with_hidden(backend, token_ids, state);
+        }
+        let vision = self.vision_encoder().ok_or_else(|| {
+            InferError::Config("prefill_multimodal called on model without VisionEncoder".into())
+        })?;
+        let mut preprocessed = Vec::with_capacity(images.len());
+        for img in images {
+            preprocessed.push(preprocess_patches(
+                img,
+                vision.config.patch_size,
+                vision.config.spatial_merge_size,
+                vision.max_side,
+            )?);
+        }
+        self.prefill_multimodal_preprocessed_with_hidden(backend, token_ids, &preprocessed, state)
+    }
+
+    /// Multimodal prefill returning last-token logits `[1, vocab_size]`.
+    pub fn prefill_multimodal(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        images: &[DecodedImage],
+        state: &mut ModelState,
+    ) -> InferResult<BackendTensor> {
+        let (logits, _) =
+            self.prefill_multimodal_with_hidden(backend, token_ids, images, state)?;
+        Ok(logits)
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -1562,5 +1787,935 @@ mod tests {
             mtp_tokens, std_tokens,
             "MTP speculative decode MUST be 100% bit-exact vs standard greedy decode!"
         );
+    }
+
+    /// Stage D End-to-End Full-Stack Qwen4 Test:
+    /// Text + PNG Image (`VisionEncoder` + `PatchMerger` + 3D `MRoPE`)
+    /// + 3:1 `GatedDeltaNet` & `QsaSparseAttention` (micro-block=4)
+    /// + Layer-2 `PLE` (`ExternalLookup` HBM vs PinnedHost bit-exact!)
+    /// + `SparseMoe` (routed + `shared_expert` + `shared_expert_gate` + `router_bias` + offload)
+    /// + `MtpDraftHead` (`decode_step_mtp` 100% bit-exact vs standard greedy `decode_step`!).
+    #[test]
+    fn qwen4_full_stack_multimodal_ple_qsa_moe_mtp_e2e() {
+        use crate::vision::decode_data_url;
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("velta_qwen4_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vocab = 32usize;
+        let hidden = 16usize;
+        let inter = 24usize;
+        let moe_inter = 16usize;
+        let shared_inter = 16usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 8usize;
+        let lin_kh = 2usize;
+        let lin_vh = 4usize;
+        let lin_kd = 4usize;
+        let lin_vd = 4usize;
+        let conv_k = 4usize;
+        let conv_dim = 2 * lin_kh * lin_kd + lin_vh * lin_vd;
+        let val_dim = lin_vh * lin_vd;
+        let num_experts = 4usize;
+        let top_k = 2usize;
+        let ple_vocab = 64usize;
+        let img_tok = 31u32;
+        let v_h = 16usize;
+        let v_inter = 24usize;
+        let v_patch = 4usize;
+        let v_merge = 2usize;
+
+        let cfg_json = format!(
+            r#"{{
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "tie_word_embeddings": true,
+            "image_token_id": {img_tok},
+            "vision_config": {{
+                "depth": 1,
+                "hidden_size": {v_h},
+                "intermediate_size": {v_inter},
+                "num_heads": 4,
+                "patch_size": {v_patch},
+                "spatial_merge_size": {v_merge},
+                "out_hidden_size": {hidden},
+                "in_channels": 3,
+                "image_token_id": {img_tok}
+            }},
+            "text_config": {{
+                "model_type": "qwen4_moe_text",
+                "vocab_size": {vocab},
+                "hidden_size": {hidden},
+                "intermediate_size": {inter},
+                "moe_intermediate_size": {moe_inter},
+                "moe_shared_expert_intermediate_size": {shared_inter},
+                "num_shared_experts": 1,
+                "num_experts": {num_experts},
+                "num_experts_per_tok": {top_k},
+                "norm_topk_prob": true,
+                "num_hidden_layers": 4,
+                "num_attention_heads": {heads},
+                "num_key_value_heads": {kv_heads},
+                "head_dim": {head_dim},
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {{
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 1.0,
+                    "rope_type": "mrope",
+                    "mrope_section": [2, 1, 1],
+                    "mrope_interleaved": true
+                }},
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "qsa_sparse_attention"],
+                "linear_conv_kernel_dim": {conv_k},
+                "linear_num_key_heads": {lin_kh},
+                "linear_num_value_heads": {lin_vh},
+                "linear_key_head_dim": {lin_kd},
+                "linear_value_head_dim": {lin_vd},
+                "qsa_micro_block_size": 4,
+                "qsa_max_selected_blocks": 2,
+                "ple_enabled": true,
+                "ple_layer_index": 2,
+                "ple_vocab_size": {ple_vocab},
+                "ple_ngram_n": 2,
+                "num_nextn_predict_layers": 1
+            }}
+        }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let p = "model.";
+        let mut owned: Vec<(String, HostTensor)> = Vec::new();
+        owned.push((
+            format!("{p}embed_tokens.weight"),
+            det_tensor(vec![vocab, hidden], 11, 0.25, DType::F32),
+        ));
+
+        for i in 0..4usize {
+            let b = (i as u64 + 1) * 1000;
+            let lp = format!("{p}layers.{i}.");
+            owned.push((
+                format!("{lp}input_layernorm.weight"),
+                ones_tensor(vec![hidden], DType::F32),
+            ));
+            if i < 3 {
+                owned.push((
+                    format!("{lp}linear_attn.in_proj_qkv.weight"),
+                    det_tensor(vec![conv_dim, hidden], b + 1, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.in_proj_z.weight"),
+                    det_tensor(vec![val_dim, hidden], b + 2, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.in_proj_b.weight"),
+                    det_tensor(vec![lin_vh, hidden], b + 3, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.in_proj_a.weight"),
+                    det_tensor(vec![lin_vh, hidden], b + 4, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.conv1d.weight"),
+                    det_tensor(vec![conv_dim, 1, conv_k], b + 5, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.A_log"),
+                    det_tensor(vec![lin_vh], b + 6, 0.3, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.dt_bias"),
+                    det_tensor(vec![lin_vh], b + 7, 0.2, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.norm.weight"),
+                    ones_tensor(vec![lin_vd], DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}linear_attn.out_proj.weight"),
+                    det_tensor(vec![hidden, val_dim], b + 8, 0.15, DType::F32),
+                ));
+            } else {
+                owned.push((
+                    format!("{lp}self_attn.q_proj.weight"),
+                    det_tensor(vec![heads * head_dim, hidden], b + 11, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}self_attn.k_proj.weight"),
+                    det_tensor(vec![kv_heads * head_dim, hidden], b + 12, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}self_attn.v_proj.weight"),
+                    det_tensor(vec![kv_heads * head_dim, hidden], b + 13, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}self_attn.o_proj.weight"),
+                    det_tensor(vec![hidden, heads * head_dim], b + 14, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}self_attn.q_norm.weight"),
+                    ones_tensor(vec![head_dim], DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}self_attn.k_norm.weight"),
+                    ones_tensor(vec![head_dim], DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}self_attn.indexer_proj.weight"),
+                    det_tensor(vec![head_dim, hidden], b + 15, 0.15, DType::F32),
+                ));
+            }
+
+            if i == 2 {
+                owned.push((
+                    format!("{lp}ple.table.weight"),
+                    det_tensor(vec![ple_vocab, hidden], b + 30, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}ple.norm.weight"),
+                    ones_tensor(vec![hidden], DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}ple.gate_proj.weight"),
+                    det_tensor(vec![hidden, hidden], b + 31, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}ple.out_proj.weight"),
+                    det_tensor(vec![hidden, hidden], b + 32, 0.15, DType::F32),
+                ));
+            }
+
+            owned.push((
+                format!("{lp}post_attention_layernorm.weight"),
+                ones_tensor(vec![hidden], DType::F32),
+            ));
+            owned.push((
+                format!("{lp}mlp.gate.weight"),
+                det_tensor(vec![num_experts, hidden], b + 40, 0.2, DType::F32),
+            ));
+            owned.push((
+                format!("{lp}mlp.gate.e_score_correction_bias"),
+                det_tensor(vec![num_experts], b + 41, 0.1, DType::F32),
+            ));
+            for e in 0..num_experts {
+                let eb = b + 100 + (e as u64) * 10;
+                owned.push((
+                    format!("{lp}mlp.experts.{e}.gate_proj.weight"),
+                    det_tensor(vec![moe_inter, hidden], eb + 1, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}mlp.experts.{e}.up_proj.weight"),
+                    det_tensor(vec![moe_inter, hidden], eb + 2, 0.15, DType::F32),
+                ));
+                owned.push((
+                    format!("{lp}mlp.experts.{e}.down_proj.weight"),
+                    det_tensor(vec![hidden, moe_inter], eb + 3, 0.15, DType::F32),
+                ));
+            }
+            owned.push((
+                format!("{lp}mlp.shared_expert.gate_proj.weight"),
+                det_tensor(vec![shared_inter, hidden], b + 201, 0.15, DType::F32),
+            ));
+            owned.push((
+                format!("{lp}mlp.shared_expert.up_proj.weight"),
+                det_tensor(vec![shared_inter, hidden], b + 202, 0.15, DType::F32),
+            ));
+            owned.push((
+                format!("{lp}mlp.shared_expert.down_proj.weight"),
+                det_tensor(vec![hidden, shared_inter], b + 203, 0.15, DType::F32),
+            ));
+            owned.push((
+                format!("{lp}mlp.shared_expert_gate.weight"),
+                det_tensor(vec![1, hidden], b + 204, 0.2, DType::F32),
+            ));
+        }
+
+        owned.push((format!("{p}norm.weight"), ones_tensor(vec![hidden], DType::F32)));
+
+        // MTP Draft Head (`mtp.*`)
+        owned.push(("mtp.pre_fc_norm_embedding.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+        owned.push(("mtp.pre_fc_norm_hidden.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+        owned.push(("mtp.fc.weight".into(), det_tensor(vec![hidden, 2 * hidden], 8001, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.input_layernorm.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+        owned.push(("mtp.layers.0.self_attn.q_proj.weight".into(), det_tensor(vec![heads * head_dim, hidden], 8002, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.self_attn.k_proj.weight".into(), det_tensor(vec![kv_heads * head_dim, hidden], 8003, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.self_attn.v_proj.weight".into(), det_tensor(vec![kv_heads * head_dim, hidden], 8004, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.self_attn.o_proj.weight".into(), det_tensor(vec![hidden, heads * head_dim], 8005, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.post_attention_layernorm.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+        owned.push(("mtp.layers.0.mlp.gate_proj.weight".into(), det_tensor(vec![inter, hidden], 8006, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.mlp.up_proj.weight".into(), det_tensor(vec![inter, hidden], 8007, 0.15, DType::F32)));
+        owned.push(("mtp.layers.0.mlp.down_proj.weight".into(), det_tensor(vec![hidden, inter], 8008, 0.15, DType::F32)));
+        owned.push(("mtp.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+
+        // Vision Encoder (`model.visual.*`)
+        let merged_dim = v_merge * v_merge * v_h;
+        owned.push(("model.visual.patch_embed.proj.weight".into(), det_tensor(vec![v_h, 3, v_patch, v_patch], 9001, 0.15, DType::F32)));
+        owned.push(("model.visual.pos_embed.weight".into(), det_tensor(vec![16, v_h], 9002, 0.1, DType::F32)));
+        owned.push(("model.visual.blocks.0.norm1.weight".into(), ones_tensor(vec![v_h], DType::F32)));
+        owned.push(("model.visual.blocks.0.attn.qkv.weight".into(), det_tensor(vec![3 * v_h, v_h], 9003, 0.15, DType::F32)));
+        owned.push(("model.visual.blocks.0.attn.proj.weight".into(), det_tensor(vec![v_h, v_h], 9004, 0.15, DType::F32)));
+        owned.push(("model.visual.blocks.0.norm2.weight".into(), ones_tensor(vec![v_h], DType::F32)));
+        owned.push(("model.visual.blocks.0.mlp.linear_fc1.weight".into(), det_tensor(vec![v_inter, v_h], 9005, 0.15, DType::F32)));
+        owned.push(("model.visual.blocks.0.mlp.linear_fc2.weight".into(), det_tensor(vec![v_h, v_inter], 9006, 0.15, DType::F32)));
+        owned.push(("model.visual.merger.norm.weight".into(), ones_tensor(vec![v_h], DType::F32)));
+        owned.push(("model.visual.merger.linear_fc1.weight".into(), det_tensor(vec![merged_dim, merged_dim], 9007, 0.15, DType::F32)));
+        owned.push(("model.visual.merger.linear_fc2.weight".into(), det_tensor(vec![hidden, merged_dim], 9008, 0.15, DType::F32)));
+
+        let refs: Vec<(&str, &HostTensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_safetensors(&dir.join("model.safetensors"), &refs).unwrap();
+
+        let backend = CpuMockBackend::new(DType::F32);
+        // Model A: HBM-resident PLE + HBM-resident experts
+        let m_hbm = LoadedModel::load_with_options(
+            &dir, &backend, &QuantConfig::default(), 64, &LoadOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(m_hbm, LoadedModel::Qwen4Moe(_)));
+        assert!(m_hbm.vision_encoder().is_some());
+        assert!(m_hbm.as_unified().draft_head.is_some());
+        assert!(m_hbm.as_unified().layers[2].external_lookup.as_ref().unwrap().is_hbm_resident());
+
+        // Model B: Constrained HBM -> PinnedHost PLE + Offloaded experts
+        let m_pin = LoadedModel::load_with_options(
+            &dir,
+            &backend,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                max_hbm_bytes: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(m_pin.as_unified().layers[2].external_lookup.as_ref().unwrap().is_pinned_host());
+        assert!(m_pin.offload_stats().unwrap().offloaded_experts > 0);
+
+        // Synthesize a real 16x16 PNG -> data URL -> decode (16x16 / patch 4 / merge 2 => 4 merged visual tokens!)
+        let mut png_bytes = Vec::new();
+        {
+            let rgb: Vec<u8> = (0..16 * 16 * 3).map(|i| ((i * 23 + 7) % 256) as u8).collect();
+            let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let img = decode_data_url(&data_url).unwrap();
+        let prompt = vec![1u32, 2, img_tok, img_tok, img_tok, img_tok, 5, 7];
+
+        // 1. Multimodal prefill bit-exact parity: HBM PLE+Experts vs PinnedHost PLE+Offloaded Experts
+        let mut st_hbm = m_hbm.new_state(&backend, 64).unwrap();
+        let mut st_pin = m_pin.new_state(&backend, 64).unwrap();
+        let l_hbm = backend
+            .download(&m_hbm.prefill_multimodal(&backend, &prompt, std::slice::from_ref(&img), &mut st_hbm).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let l_pin = backend
+            .download(&m_pin.prefill_multimodal(&backend, &prompt, std::slice::from_ref(&img), &mut st_pin).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(max_abs_err(&l_hbm, &l_pin), 0.0, "Qwen4 HBM vs PinnedHost PLE/MoE must be bit-exact");
+
+        // 2. Multimodal prefill -> 10-token MTP speculative decode 100% bit-exact vs standard greedy decode!
+        let gen_len = 10usize;
+        let mut st_std = m_hbm.new_state(&backend, 64).unwrap();
+        let l0 = m_hbm.prefill_multimodal(&backend, &prompt, std::slice::from_ref(&img), &mut st_std).unwrap();
+        let t0 = backend.argmax_last_token(&l0).unwrap();
+        let mut std_tokens = vec![t0];
+        let mut cur = t0;
+        while std_tokens.len() < gen_len {
+            let l = m_hbm.decode_step(&backend, cur, &mut st_std).unwrap();
+            cur = backend.argmax_last_token(&l).unwrap();
+            std_tokens.push(cur);
+        }
+
+        let mut st_mtp = m_hbm.new_state(&backend, 64).unwrap();
+        let mut mtp_kv = m_hbm.as_unified().new_mtp_kv_cache(&backend, 64).unwrap().unwrap();
+        let (l_mm, mut last_h) = m_hbm
+            .prefill_multimodal_with_hidden(&backend, &prompt, &[img], &mut st_mtp)
+            .unwrap();
+        let m0 = backend.argmax_last_token(&l_mm).unwrap();
+        let mut mtp_tokens = vec![m0];
+        let mut prev_tok = m0;
+        while mtp_tokens.len() < gen_len {
+            let (outcome, next_h) = m_hbm
+                .decode_step_mtp(&backend, prev_tok, &last_h, 2, &mut st_mtp, &mut mtp_kv)
+                .unwrap();
+            for &tok in &outcome.accepted_tokens {
+                if mtp_tokens.len() < gen_len {
+                    mtp_tokens.push(tok);
+                }
+            }
+            prev_tok = *outcome.accepted_tokens.last().unwrap();
+            last_h = next_h;
+        }
+        assert_eq!(mtp_tokens, std_tokens, "Qwen4 multimodal MTP decode MUST match standard decode bit-for-bit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stage E End-to-End NemotronH Test (`hybrid_override_pattern = "M*E-"`):
+    /// verifies prefill == incremental decode AND chunked prefill parity across Mamba-2 + GQA + SparseMoe + Dense MLP!
+    #[test]
+    fn nemotron_h_hybrid_pattern_prefill_decode_and_chunked_parity() {
+        let dir = std::env::temp_dir().join(format!("velta_nemotron_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vocab = 32usize;
+        let hidden = 16usize;
+        let inter = 24usize;
+        let moe_inter = 16usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+        let m_heads = 4usize;
+        let m_hdim = 4usize;
+        let d_state = 4usize;
+        let n_groups = 2usize;
+        let d_conv = 4usize;
+        let d_inner = m_heads * m_hdim;
+        let conv_dim = d_inner + 2 * n_groups * d_state;
+        let in_proj_out = d_inner + conv_dim + m_heads;
+        let num_experts = 4usize;
+
+        let cfg_json = format!(
+            r#"{{
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "vocab_size": {vocab},
+            "hidden_size": {hidden},
+            "intermediate_size": {inter},
+            "moe_intermediate_size": {moe_inter},
+            "num_attention_heads": {heads},
+            "num_key_value_heads": {kv_heads},
+            "head_dim": {head_dim},
+            "hybrid_override_pattern": "M*E-",
+            "mamba_num_heads": {m_heads},
+            "mamba_head_dim": {m_hdim},
+            "ssm_state_size": {d_state},
+            "conv_kernel": {d_conv},
+            "n_groups": {n_groups},
+            "num_experts": {num_experts},
+            "num_experts_per_tok": 2,
+            "norm_topk_prob": true,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false
+        }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let mut owned: Vec<(String, HostTensor)> = vec![
+            ("backbone.embeddings.weight".into(), det_tensor(vec![vocab, hidden], 1, 0.25, DType::F32)),
+            ("lm_head.weight".into(), det_tensor(vec![vocab, hidden], 2, 0.2, DType::F32)),
+            // Layer 0 ('M'): Mamba-2
+            ("backbone.layers.0.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+            ("backbone.layers.0.mixer.in_proj.weight".into(), det_tensor(vec![in_proj_out, hidden], 101, 0.15, DType::F32)),
+            ("backbone.layers.0.mixer.conv1d.weight".into(), det_tensor(vec![conv_dim, 1, d_conv], 102, 0.15, DType::F32)),
+            ("backbone.layers.0.mixer.A_log".into(), det_tensor(vec![m_heads], 103, 0.3, DType::F32)),
+            ("backbone.layers.0.mixer.D".into(), det_tensor(vec![m_heads], 104, 0.3, DType::F32)),
+            ("backbone.layers.0.mixer.dt_bias".into(), det_tensor(vec![m_heads], 105, 0.2, DType::F32)),
+            ("backbone.layers.0.mixer.norm.weight".into(), ones_tensor(vec![d_inner], DType::F32)),
+            ("backbone.layers.0.mixer.out_proj.weight".into(), det_tensor(vec![hidden, d_inner], 106, 0.15, DType::F32)),
+            // Layer 1 ('*'): GQA Full Attention
+            ("backbone.layers.1.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+            ("backbone.layers.1.mixer.q_proj.weight".into(), det_tensor(vec![heads * head_dim, hidden], 201, 0.15, DType::F32)),
+            ("backbone.layers.1.mixer.k_proj.weight".into(), det_tensor(vec![kv_heads * head_dim, hidden], 202, 0.15, DType::F32)),
+            ("backbone.layers.1.mixer.v_proj.weight".into(), det_tensor(vec![kv_heads * head_dim, hidden], 203, 0.15, DType::F32)),
+            ("backbone.layers.1.mixer.o_proj.weight".into(), det_tensor(vec![hidden, heads * head_dim], 204, 0.15, DType::F32)),
+            // Layer 2 ('E'): SparseMoE + shared_expert + router_bias
+            ("backbone.layers.2.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+            ("backbone.layers.2.mixer.gate.weight".into(), det_tensor(vec![num_experts, hidden], 301, 0.2, DType::F32)),
+            ("backbone.layers.2.mixer.gate.e_score_correction_bias".into(), det_tensor(vec![num_experts], 302, 0.1, DType::F32)),
+        ];
+        for e in 0..num_experts {
+            let eb = 310 + (e as u64) * 10;
+            owned.push((format!("backbone.layers.2.mixer.experts.{e}.gate_proj.weight"), det_tensor(vec![moe_inter, hidden], eb + 1, 0.15, DType::F32)));
+            owned.push((format!("backbone.layers.2.mixer.experts.{e}.up_proj.weight"), det_tensor(vec![moe_inter, hidden], eb + 2, 0.15, DType::F32)));
+            owned.push((format!("backbone.layers.2.mixer.experts.{e}.down_proj.weight"), det_tensor(vec![hidden, moe_inter], eb + 3, 0.15, DType::F32)));
+        }
+        owned.push(("backbone.layers.2.mixer.shared_expert.gate_proj.weight".into(), det_tensor(vec![moe_inter, hidden], 390, 0.15, DType::F32)));
+        owned.push(("backbone.layers.2.mixer.shared_expert.up_proj.weight".into(), det_tensor(vec![moe_inter, hidden], 391, 0.15, DType::F32)));
+        owned.push(("backbone.layers.2.mixer.shared_expert.down_proj.weight".into(), det_tensor(vec![hidden, moe_inter], 392, 0.15, DType::F32)));
+
+        // Layer 3 ('-'): Dense MLP
+        owned.push(("backbone.layers.3.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+        owned.push(("backbone.layers.3.mixer.gate_proj.weight".into(), det_tensor(vec![inter, hidden], 401, 0.15, DType::F32)));
+        owned.push(("backbone.layers.3.mixer.up_proj.weight".into(), det_tensor(vec![inter, hidden], 402, 0.15, DType::F32)));
+        owned.push(("backbone.layers.3.mixer.down_proj.weight".into(), det_tensor(vec![hidden, inter], 403, 0.15, DType::F32)));
+
+        owned.push(("backbone.norm_f.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+
+        let refs: Vec<(&str, &HostTensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_safetensors(&dir.join("model.safetensors"), &refs).unwrap();
+
+        let backend = CpuMockBackend::new(DType::F32);
+        let model = LoadedModel::load(&dir, &backend, &QuantConfig::default(), 64, false).unwrap();
+        assert!(matches!(model, LoadedModel::NemotronH(_)));
+
+        let seq = vec![4u32, 9, 15, 2, 21, 7, 13];
+        let mut st_full = model.new_state(&backend, 64).unwrap();
+        let full_v = backend
+            .download(&model.prefill(&backend, &seq, &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        // Incremental prefill + step-by-step decode parity
+        let mut st_inc = model.new_state(&backend, 64).unwrap();
+        let _ = model.prefill(&backend, &seq[..3], &mut st_inc).unwrap();
+        let mut last = None;
+        for &tok in &seq[3..] {
+            last = Some(model.decode_step(&backend, tok, &mut st_inc).unwrap());
+        }
+        let inc_v = backend.download(&last.unwrap()).unwrap().to_f32_vec().unwrap();
+        assert!(cosine_similarity(&full_v, &inc_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &inc_v) < 1e-5);
+
+        // Chunked prefill (`prefill_chunk_size = 3`) parity
+        let m_chunk = LoadedModel::load_with_options(
+            &dir,
+            &backend,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                prefill_chunk_size: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut st_chunk = m_chunk.new_state(&backend, 64).unwrap();
+        let chunk_v = backend
+            .download(&m_chunk.prefill(&backend, &seq, &mut st_chunk).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(cosine_similarity(&full_v, &chunk_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &chunk_v) < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stage E End-to-End Llama Test (`LlamaForCausalLM` real HF naming + YaRN scaling):
+    /// verifies prefill == step-by-step decode AND `PrefixCache` warm hit bit-exact parity!
+    #[test]
+    fn llama_hf_naming_prefill_decode_and_prefix_cache_parity() {
+        let dir = std::env::temp_dir().join(format!("velta_llama_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vocab = 32usize;
+        let hidden = 16usize;
+        let inter = 32usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+
+        let cfg_json = format!(
+            r#"{{
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "vocab_size": {vocab},
+            "hidden_size": {hidden},
+            "intermediate_size": {inter},
+            "num_hidden_layers": 2,
+            "num_attention_heads": {heads},
+            "num_key_value_heads": {kv_heads},
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "max_position_embeddings": 131072,
+            "rope_scaling": {{
+                "rope_type": "yarn",
+                "factor": 2.0,
+                "original_max_position_embeddings": 32768,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 0.0
+            }},
+            "tie_word_embeddings": false
+        }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let mut owned: Vec<(String, HostTensor)> = Vec::new();
+        owned.push(("model.embed_tokens.weight".into(), det_tensor(vec![vocab, hidden], 50, 0.25, DType::F32)));
+        owned.push(("lm_head.weight".into(), det_tensor(vec![vocab, hidden], 51, 0.2, DType::F32)));
+        for i in 0..2usize {
+            let b = (i as u64 + 1) * 500;
+            let lp = format!("model.layers.{i}.");
+            owned.push((format!("{lp}input_layernorm.weight"), ones_tensor(vec![hidden], DType::F32)));
+            owned.push((format!("{lp}self_attn.q_proj.weight"), det_tensor(vec![heads * head_dim, hidden], b + 1, 0.2, DType::F32)));
+            owned.push((format!("{lp}self_attn.k_proj.weight"), det_tensor(vec![kv_heads * head_dim, hidden], b + 2, 0.2, DType::F32)));
+            owned.push((format!("{lp}self_attn.v_proj.weight"), det_tensor(vec![kv_heads * head_dim, hidden], b + 3, 0.2, DType::F32)));
+            owned.push((format!("{lp}self_attn.o_proj.weight"), det_tensor(vec![hidden, heads * head_dim], b + 4, 0.2, DType::F32)));
+            owned.push((format!("{lp}post_attention_layernorm.weight"), ones_tensor(vec![hidden], DType::F32)));
+            owned.push((format!("{lp}mlp.gate_proj.weight"), det_tensor(vec![inter, hidden], b + 5, 0.2, DType::F32)));
+            owned.push((format!("{lp}mlp.up_proj.weight"), det_tensor(vec![inter, hidden], b + 6, 0.2, DType::F32)));
+            owned.push((format!("{lp}mlp.down_proj.weight"), det_tensor(vec![hidden, inter], b + 7, 0.2, DType::F32)));
+        }
+        owned.push(("model.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)));
+
+        let refs: Vec<(&str, &HostTensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_safetensors(&dir.join("model.safetensors"), &refs).unwrap();
+
+        let backend = CpuMockBackend::new(DType::F32);
+        let model = LoadedModel::load(&dir, &backend, &QuantConfig::default(), 64, false).unwrap();
+        assert!(matches!(model, LoadedModel::Llama(_)));
+
+        let full_seq = vec![2u32, 5, 9, 12, 18, 21];
+        let mut st_full = model.new_state(&backend, 64).unwrap();
+        let full_v = backend
+            .download(&model.prefill(&backend, &full_seq, &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        // Incremental decode parity
+        let mut st_inc = model.new_state(&backend, 64).unwrap();
+        let _ = model.prefill(&backend, &full_seq[..3], &mut st_inc).unwrap();
+        let mut last = None;
+        for &tok in &full_seq[3..] {
+            last = Some(model.decode_step(&backend, tok, &mut st_inc).unwrap());
+        }
+        let inc_v = backend.download(&last.unwrap()).unwrap().to_f32_vec().unwrap();
+        assert!(cosine_similarity(&full_v, &inc_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &inc_v) < 1e-5);
+
+        // PrefixCache warm-hit parity
+        let mut pcache = PrefixCache::new(2, 16, 16 * 1024 * 1024);
+        let mut st_pc = model.new_state(&backend, 64).unwrap();
+        let (_, matched0) = model
+            .prefill_with_prefix_cache(&backend, &full_seq[..4], &mut st_pc, &mut pcache)
+            .unwrap();
+        assert_eq!(matched0, 0);
+        let (warm_logits, matched1) = model
+            .prefill_with_prefix_cache(&backend, &full_seq, &mut st_pc, &mut pcache)
+            .unwrap();
+        assert_eq!(matched1, 4);
+        let warm_v = backend.download(&warm_logits).unwrap().to_f32_vec().unwrap();
+        assert!(cosine_similarity(&full_v, &warm_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &warm_v) < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for `P0-2`, `P1-3`, and `P1-4`:
+    /// 1) `Qwen35Model` attaches `VisionEncoder` when `vision_config` + `model.visual.*` exist.
+    /// 2) `prefill_multimodal` sets exact `rope_delta = next_mrope_pos - seq_len` (`-2` for a 2x2 image),
+    ///    so post-image `decode_step` uses exact continuous RoPE position `6` (matching explicit
+    ///    `mrope_pos_ids = [[6, 6, 6]]` bit-for-bit, NOT jumped to `8`!).
+    /// 3) `prefill_multimodal_preprocessed` with `prefill_chunk_size = 3` matches unchunked prefill bit-for-bit!
+    #[test]
+    fn multimodal_qwen35_rope_delta_decode_and_chunked_preprocessed_parity() {
+        let dir = std::env::temp_dir().join(format!("velta_qwen35_mm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (vocab, hidden, inter, heads, kv_heads, head_dim) = (32, 16, 24, 4, 2, 8);
+        let (lin_kh, lin_vh, lin_kd, lin_vd, conv_k) = (2, 4, 4, 4, 4);
+        let conv_dim = 2 * lin_kh * lin_kd + lin_vh * lin_vd;
+        let val_dim = lin_vh * lin_vd;
+        let (v_h, v_inter, v_patch, v_merge, img_tok) = (16, 24, 4, 2, 31u32);
+
+        let cfg_json = format!(
+            r#"{{
+            "model_type": "qwen3_5",
+            "tie_word_embeddings": true,
+            "image_token_id": {img_tok},
+            "vision_config": {{
+                "depth": 1,
+                "hidden_size": {v_h},
+                "intermediate_size": {v_inter},
+                "num_heads": 4,
+                "patch_size": {v_patch},
+                "spatial_merge_size": {v_merge},
+                "out_hidden_size": {hidden},
+                "in_channels": 3,
+                "image_token_id": {img_tok}
+            }},
+            "text_config": {{
+                "model_type": "qwen3_5_text",
+                "vocab_size": {vocab},
+                "hidden_size": {hidden},
+                "intermediate_size": {inter},
+                "num_hidden_layers": 2,
+                "num_attention_heads": {heads},
+                "num_key_value_heads": {kv_heads},
+                "head_dim": {head_dim},
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {{
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 1.0,
+                    "rope_type": "mrope",
+                    "mrope_section": [2, 1, 1],
+                    "mrope_interleaved": true
+                }},
+                "layer_types": ["linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": {conv_k},
+                "linear_num_key_heads": {lin_kh},
+                "linear_num_value_heads": {lin_vh},
+                "linear_key_head_dim": {lin_kd},
+                "linear_value_head_dim": {lin_vd}
+            }}
+        }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let p = "model.language_model.";
+        let merged_dim = v_merge * v_merge * v_h;
+        let owned: Vec<(String, HostTensor)> = vec![
+            (format!("{p}embed_tokens.weight"), det_tensor(vec![vocab, hidden], 11, 0.25, DType::F32)),
+            (format!("{p}layers.0.input_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_qkv.weight"), det_tensor(vec![conv_dim, hidden], 101, 0.15, DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_z.weight"), det_tensor(vec![val_dim, hidden], 102, 0.15, DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_b.weight"), det_tensor(vec![lin_vh, hidden], 103, 0.15, DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_a.weight"), det_tensor(vec![lin_vh, hidden], 104, 0.15, DType::F32)),
+            (format!("{p}layers.0.linear_attn.conv1d.weight"), det_tensor(vec![conv_dim, 1, conv_k], 105, 0.15, DType::F32)),
+            (format!("{p}layers.0.linear_attn.A_log"), det_tensor(vec![lin_vh], 106, 0.3, DType::F32)),
+            (format!("{p}layers.0.linear_attn.dt_bias"), det_tensor(vec![lin_vh], 107, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.norm.weight"), ones_tensor(vec![lin_vd], DType::F32)),
+            (format!("{p}layers.0.linear_attn.out_proj.weight"), det_tensor(vec![hidden, val_dim], 108, 0.15, DType::F32)),
+            (format!("{p}layers.0.post_attention_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.0.mlp.gate_proj.weight"), det_tensor(vec![inter, hidden], 109, 0.15, DType::F32)),
+            (format!("{p}layers.0.mlp.up_proj.weight"), det_tensor(vec![inter, hidden], 110, 0.15, DType::F32)),
+            (format!("{p}layers.0.mlp.down_proj.weight"), det_tensor(vec![hidden, inter], 111, 0.15, DType::F32)),
+            (format!("{p}layers.1.input_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.1.self_attn.q_proj.weight"), det_tensor(vec![2 * heads * head_dim, hidden], 201, 0.15, DType::F32)),
+            (format!("{p}layers.1.self_attn.k_proj.weight"), det_tensor(vec![kv_heads * head_dim, hidden], 202, 0.15, DType::F32)),
+            (format!("{p}layers.1.self_attn.v_proj.weight"), det_tensor(vec![kv_heads * head_dim, hidden], 203, 0.15, DType::F32)),
+            (format!("{p}layers.1.self_attn.o_proj.weight"), det_tensor(vec![hidden, heads * head_dim], 204, 0.15, DType::F32)),
+            (format!("{p}layers.1.self_attn.q_norm.weight"), HostTensor::zeros(vec![head_dim], DType::F32)),
+            (format!("{p}layers.1.self_attn.k_norm.weight"), HostTensor::zeros(vec![head_dim], DType::F32)),
+            (format!("{p}layers.1.post_attention_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.1.mlp.gate_proj.weight"), det_tensor(vec![inter, hidden], 205, 0.15, DType::F32)),
+            (format!("{p}layers.1.mlp.up_proj.weight"), det_tensor(vec![inter, hidden], 206, 0.15, DType::F32)),
+            (format!("{p}layers.1.mlp.down_proj.weight"), det_tensor(vec![hidden, inter], 207, 0.15, DType::F32)),
+            (format!("{p}norm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            // Visual tower with LayerNorm bias!
+            ("model.visual.patch_embed.proj.weight".into(), det_tensor(vec![v_h, 3, v_patch, v_patch], 901, 0.15, DType::F32)),
+            ("model.visual.pos_embed.weight".into(), det_tensor(vec![16, v_h], 902, 0.1, DType::F32)),
+            ("model.visual.blocks.0.norm1.weight".into(), ones_tensor(vec![v_h], DType::F32)),
+            ("model.visual.blocks.0.norm1.bias".into(), det_tensor(vec![v_h], 903, 0.05, DType::F32)),
+            ("model.visual.blocks.0.attn.qkv.weight".into(), det_tensor(vec![3 * v_h, v_h], 904, 0.15, DType::F32)),
+            ("model.visual.blocks.0.attn.proj.weight".into(), det_tensor(vec![v_h, v_h], 905, 0.15, DType::F32)),
+            ("model.visual.blocks.0.norm2.weight".into(), ones_tensor(vec![v_h], DType::F32)),
+            ("model.visual.blocks.0.norm2.bias".into(), det_tensor(vec![v_h], 906, 0.05, DType::F32)),
+            ("model.visual.blocks.0.mlp.linear_fc1.weight".into(), det_tensor(vec![v_inter, v_h], 907, 0.15, DType::F32)),
+            ("model.visual.blocks.0.mlp.linear_fc2.weight".into(), det_tensor(vec![v_h, v_inter], 908, 0.15, DType::F32)),
+            ("model.visual.merger.norm.weight".into(), ones_tensor(vec![v_h], DType::F32)),
+            ("model.visual.merger.norm.bias".into(), det_tensor(vec![v_h], 909, 0.05, DType::F32)),
+            ("model.visual.merger.linear_fc1.weight".into(), det_tensor(vec![merged_dim, merged_dim], 910, 0.15, DType::F32)),
+            ("model.visual.merger.linear_fc2.weight".into(), det_tensor(vec![hidden, merged_dim], 911, 0.15, DType::F32)),
+        ];
+        let refs: Vec<(&str, &HostTensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_safetensors(&dir.join("model.safetensors"), &refs).unwrap();
+
+        let backend = CpuMockBackend::new(DType::F32);
+        let model = LoadedModel::load(&dir, &backend, &QuantConfig::default(), 64, false).unwrap();
+        assert!(matches!(model, LoadedModel::Qwen35(_)));
+        assert!(model.vision_encoder().is_some());
+
+        let m_chunk = LoadedModel::load_with_options(
+            &dir,
+            &backend,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                prefill_chunk_size: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let img = DecodedImage {
+            width: 16,
+            height: 16,
+            rgb: (0..16 * 16 * 3).map(|i| ((i * 17 + 3) % 256) as u8).collect(),
+        };
+        let prep = preprocess_patches(&img, v_patch, v_merge, 1024).unwrap();
+        // 8 tokens: 2 text + 4 image (2x2 grid -> advances MRoPE by 2!) + 2 text => next_mrope_pos = 6, rope_delta = -2!
+        let prompt = vec![2u32, 5, img_tok, img_tok, img_tok, img_tok, 9, 12];
+
+        let mut st_full = model.new_state(&backend, 64).unwrap();
+        let l_full = backend
+            .download(&model.prefill_multimodal(&backend, &prompt, std::slice::from_ref(&img), &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(st_full.seq_len(), 8);
+        assert_eq!(st_full.rope_delta(), -2);
+        assert_eq!(st_full.next_rope_pos(), 6);
+
+        // Single-pass `prefill_multimodal_preprocessed` with `prefill_chunk_size = 3` matches bit-for-bit!
+        let mut st_chunk = m_chunk.new_state(&backend, 64).unwrap();
+        let l_chunk = backend
+            .download(&m_chunk.prefill_multimodal_preprocessed(&backend, &prompt, std::slice::from_ref(&prep), &mut st_chunk).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(st_chunk.rope_delta(), -2);
+        assert_eq!(st_chunk.next_rope_pos(), 6);
+        assert!(cosine_similarity(&l_full, &l_chunk) > 0.999999);
+        assert!(max_abs_err(&l_full, &l_chunk) < 1e-5);
+
+        // Post-image decode step MUST use continuous RoPE pos 6 (NOT jumped to seq_len=8)!
+        let next_tok = 17u32;
+        let dec_v = backend
+            .download(&model.decode_step(&backend, next_tok, &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(st_full.seq_len(), 9);
+        assert_eq!(st_full.next_rope_pos(), 7);
+
+        // Compare against explicit `mrope_pos_ids = &[[6, 6, 6]]` on an identical post-prefill state!
+        let mut st_explicit = model.new_state(&backend, 64).unwrap();
+        let _ = model.prefill_multimodal(&backend, &prompt, std::slice::from_ref(&img), &mut st_explicit).unwrap();
+        let id_dev = backend.upload(&HostTensor::from_i64(vec![1], &[next_tok as i64]).unwrap()).unwrap();
+        let emb_1 = backend.embedding(&model.as_unified().embed_tokens, &id_dev).unwrap();
+        let h_pos6 = model
+            .as_unified()
+            .forward_hidden_with_embeds(&backend, emb_1.clone(), Some(&[next_tok]), Some(&[[6, 6, 6]]), &mut st_explicit, None)
+            .unwrap();
+        let ref_pos6_v = backend
+            .download(&model.project_hidden_logits(&backend, &h_pos6).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&dec_v, &ref_pos6_v) < 1e-6, "post-image decode MUST use exact RoPE pos=6");
+
+        // Verify pos=8 would produce strictly DIFFERENT logits (proving `rope_delta` actually changed RoPE!)
+        let mut st_wrong8 = model.new_state(&backend, 64).unwrap();
+        let _ = model.prefill_multimodal(&backend, &prompt, &[img], &mut st_wrong8).unwrap();
+        let h_pos8 = model
+            .as_unified()
+            .forward_hidden_with_embeds(&backend, emb_1, Some(&[next_tok]), Some(&[[8, 8, 8]]), &mut st_wrong8, None)
+            .unwrap();
+        let wrong_pos8_v = backend
+            .download(&model.project_hidden_logits(&backend, &h_pos8).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&dec_v, &wrong_pos8_v) > 1e-4, "pos=6 and pos=8 logits must differ");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for `P0-4` & `P1-2`:
+    /// Real HF Nemotron-H checkpoint with 2-matrix ReLU² (`up_proj + down_proj`, NO `gate_proj`),
+    /// plural `shared_experts`, tied `backbone.embeddings.weight`, and `estimate_non_expert_hbm_bytes`
+    /// properly skipping `.mixer.experts.` and `.ple.` while accounting for tied `backbone.embeddings.weight`.
+    #[test]
+    fn nemotron_h_hf_relu2_mlp_plural_shared_experts_and_budget_estimate() {
+        use crate::archs::unified::estimate_non_expert_hbm_bytes;
+        use crate::weights::SafetensorsLoader;
+
+        let dir = std::env::temp_dir().join(format!("velta_nemotron_relu2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (vocab, hidden, inter, moe_inter, num_experts) = (32, 16, 24, 16, 4);
+        let cfg_json = format!(
+            r#"{{
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "vocab_size": {vocab},
+            "hidden_size": {hidden},
+            "intermediate_size": {inter},
+            "moe_intermediate_size": {moe_inter},
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 4,
+            "hybrid_override_pattern": "* E -",
+            "num_experts": {num_experts},
+            "num_experts_per_tok": 2,
+            "norm_topk_prob": true,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true
+        }}"#
+        );
+        std::fs::write(dir.join("config.json"), &cfg_json).unwrap();
+
+        let mut owned: Vec<(String, HostTensor)> = vec![
+            ("backbone.embeddings.weight".into(), det_tensor(vec![vocab, hidden], 1, 0.25, DType::F32)),
+            // Layer 0 ('*'): Attention
+            ("backbone.layers.0.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+            ("backbone.layers.0.mixer.q_proj.weight".into(), det_tensor(vec![16, hidden], 10, 0.15, DType::F32)),
+            ("backbone.layers.0.mixer.k_proj.weight".into(), det_tensor(vec![8, hidden], 11, 0.15, DType::F32)),
+            ("backbone.layers.0.mixer.v_proj.weight".into(), det_tensor(vec![8, hidden], 12, 0.15, DType::F32)),
+            ("backbone.layers.0.mixer.o_proj.weight".into(), det_tensor(vec![hidden, 16], 13, 0.15, DType::F32)),
+            // Layer 1 ('E'): 2-matrix ReLU² SparseMoE + plural `shared_experts` (NO `gate_proj`!)
+            ("backbone.layers.1.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+            ("backbone.layers.1.mixer.gate.weight".into(), det_tensor(vec![num_experts, hidden], 20, 0.2, DType::F32)),
+            ("backbone.layers.1.mixer.shared_experts.up_proj.weight".into(), det_tensor(vec![moe_inter, hidden], 21, 0.15, DType::F32)),
+            ("backbone.layers.1.mixer.shared_experts.down_proj.weight".into(), det_tensor(vec![hidden, moe_inter], 22, 0.15, DType::F32)),
+            // Layer 2 ('-'): 2-matrix ReLU² Dense MLP (NO `gate_proj`!)
+            ("backbone.layers.2.norm.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+            ("backbone.layers.2.mixer.up_proj.weight".into(), det_tensor(vec![inter, hidden], 30, 0.15, DType::F32)),
+            ("backbone.layers.2.mixer.down_proj.weight".into(), det_tensor(vec![hidden, inter], 31, 0.15, DType::F32)),
+            ("backbone.norm_f.weight".into(), ones_tensor(vec![hidden], DType::F32)),
+        ];
+        for e in 0..num_experts {
+            let eb = 100 + (e as u64) * 5;
+            owned.push((format!("backbone.layers.1.mixer.experts.{e}.up_proj.weight"), det_tensor(vec![moe_inter, hidden], eb + 1, 0.15, DType::F32)));
+            owned.push((format!("backbone.layers.1.mixer.experts.{e}.down_proj.weight"), det_tensor(vec![hidden, moe_inter], eb + 2, 0.15, DType::F32)));
+        }
+        let refs: Vec<(&str, &HostTensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_safetensors(&dir.join("model.safetensors"), &refs).unwrap();
+
+        // Verify `estimate_non_expert_hbm_bytes` skips `.mixer.experts.` AND includes tied `backbone.embeddings.weight`!
+        let cfg = ModelConfig::from_json_str(&cfg_json).unwrap();
+        let loader = SafetensorsLoader::open(&dir).unwrap();
+        let est = estimate_non_expert_hbm_bytes(&loader, &cfg, "backbone.", 4, None, false, false);
+        let total_all_aligned: usize = loader
+            .tensor_names()
+            .iter()
+            .map(|n| crate::core::offload::align_up_256(loader.tensor_info(n).unwrap().byte_len))
+            .sum();
+        let experts_aligned: usize = loader
+            .tensor_names()
+            .iter()
+            .filter(|n| n.contains(".mixer.experts."))
+            .map(|n| crate::core::offload::align_up_256(loader.tensor_info(n).unwrap().byte_len))
+            .sum();
+        let tied_emb_aligned = crate::core::offload::align_up_256(
+            loader.tensor_info("backbone.embeddings.weight").unwrap().byte_len,
+        );
+        assert_eq!(est, total_all_aligned - experts_aligned + tied_emb_aligned);
+
+        let backend = CpuMockBackend::new(DType::F32);
+        let model = LoadedModel::load(&dir, &backend, &QuantConfig::default(), 64, false).unwrap();
+        assert!(matches!(model, LoadedModel::NemotronH(_)));
+        assert!(matches!(model.as_unified().layers[2].channel_mixer, crate::primitives::ChannelMixer::Relu2(_)));
+
+        let seq = vec![1u32, 6, 11, 14, 3, 9];
+        let mut st_full = model.new_state(&backend, 64).unwrap();
+        let full_v = backend
+            .download(&model.prefill(&backend, &seq, &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        let mut st_inc = model.new_state(&backend, 64).unwrap();
+        let _ = model.prefill(&backend, &seq[..3], &mut st_inc).unwrap();
+        let mut last = None;
+        for &tok in &seq[3..] {
+            last = Some(model.decode_step(&backend, tok, &mut st_inc).unwrap());
+        }
+        let inc_v = backend.download(&last.unwrap()).unwrap().to_f32_vec().unwrap();
+        assert!(cosine_similarity(&full_v, &inc_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &inc_v) < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::core::backend::{BackendTensor, LinearWeight, OpBackend};
 use crate::core::offload::{OffloadTelemetry, PinnedExpertWeights, StagedExpertWeights};
+use crate::core::tensor::HostTensor;
 use crate::error::{InferError, InferResult};
 
 /// Dense SwiGLU feed-forward channel mixer: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
@@ -30,35 +31,69 @@ impl SwiGluMlp {
     }
 }
 
-/// Physical placement of a single MoE expert: either HBM-resident or offloaded to page-locked Host RAM.
+/// 2-matrix ReLU² feed-forward channel mixer (Nemotron-H standard): `down_proj(relu(up_proj(x))^2)`.
+#[derive(Clone)]
+pub struct Relu2Mlp {
+    pub up_proj: LinearWeight,
+    pub down_proj: LinearWeight,
+}
+
+impl Relu2Mlp {
+    pub fn forward(&self, backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendTensor> {
+        let up = self.up_proj.forward(backend, x)?;
+        let vals = backend.download(&up)?.to_f32_vec()?;
+        let act_vals: Vec<f32> = vals
+            .into_iter()
+            .map(|v| {
+                let r = v.max(0.0);
+                r * r
+            })
+            .collect();
+        let act = backend.upload(&HostTensor::from_f32(
+            up.shape().to_vec(),
+            &act_vals,
+            x.dtype(),
+        )?)?;
+        self.down_proj.forward(backend, &act)
+    }
+}
+
+/// Physical placement of a single MoE expert: either HBM-resident (`SwiGlu` or 2-matrix `Relu2`)
+/// or offloaded to page-locked Host RAM.
 #[derive(Clone)]
 pub enum ExpertPlacement {
     Resident(SwiGluMlp),
+    ResidentRelu2(Relu2Mlp),
     Offloaded(Box<PinnedExpertWeights>),
 }
 
 impl ExpertPlacement {
     pub fn is_resident(&self) -> bool {
-        matches!(self, ExpertPlacement::Resident(_))
+        matches!(
+            self,
+            ExpertPlacement::Resident(_) | ExpertPlacement::ResidentRelu2(_)
+        )
     }
 
     pub fn as_offloaded(&self) -> Option<&PinnedExpertWeights> {
         match self {
             ExpertPlacement::Offloaded(p) => Some(p),
-            ExpertPlacement::Resident(_) => None,
+            ExpertPlacement::Resident(_) | ExpertPlacement::ResidentRelu2(_) => None,
         }
     }
 }
 
 /// Unified channel mixer abstraction across dense Transformers, Sparse MoE models,
 /// and interleaved Mamba-2 / Attention / MoE blocks (e.g., Nemotron-H where some layers
-/// have no FFN at all).
+/// use 2-matrix ReLU² MLP or have no FFN at all).
 #[derive(Clone)]
 pub enum ChannelMixer {
     /// No channel mixer on this layer (returns zeros so residual `h + 0 = h` is an exact identity).
     None,
     /// Dense SwiGLU feed-forward network.
     Dense(Box<SwiGluMlp>),
+    /// Dense 2-matrix ReLU² feed-forward network (`down_proj(relu(up_proj(x))^2)`).
+    Relu2(Box<Relu2Mlp>),
     /// Sparse Mixture-of-Experts with optional shared expert, sigmoid gate, aux-loss-free bias, and offloading.
     SparseMoe(Box<SparseMoe>),
 }
@@ -72,6 +107,7 @@ impl ChannelMixer {
         match self {
             ChannelMixer::None => backend.zeros(x.shape(), x.dtype()),
             ChannelMixer::Dense(mlp) => mlp.forward(backend, x),
+            ChannelMixer::Relu2(mlp) => mlp.forward(backend, x),
             ChannelMixer::SparseMoe(moe) => moe.forward(backend, x),
         }
     }
@@ -80,7 +116,7 @@ impl ChannelMixer {
 /// Sparse Mixture-of-Experts (MoE) channel mixer supporting:
 /// - On-NPU `aclnnMoeGatingTopKSoftmaxV2` routing (downloading ONLY tiny `[S, top_k]` routing table),
 /// - Aux-loss-free score correction bias (`router_bias`, DeepSeek-V3 / Nemotron-H standard),
-/// - Always-active `shared_expert` with optional scalar `shared_expert_gate` (`sigmoid(x @ w) * shared_out`),
+/// - Always-active `shared_expert` (SwiGLU or 2-matrix ReLU²) with optional scalar `shared_expert_gate`,
 /// - Per-expert token batching during Prefill (each active expert runs at most once per prefill),
 /// - Dual-stream double-buffered async PCIe prefetching for cold experts in page-locked Host RAM.
 #[derive(Clone)]
@@ -88,6 +124,7 @@ pub struct SparseMoe {
     pub router: LinearWeight,
     pub experts: Vec<ExpertPlacement>,
     pub shared_expert: Option<Box<SwiGluMlp>>,
+    pub shared_expert_relu2: Option<Box<Relu2Mlp>>,
     pub shared_expert_gate: Option<LinearWeight>,
     /// Aux-loss-free score correction bias (`len == experts.len()`): added to routing probabilities
     /// strictly for top-K expert selection while retaining original unbiased probabilities for weighting.
@@ -239,8 +276,26 @@ impl SparseMoe {
 
         // 1. Execute all HBM-resident active experts on compute stream.
         for &exp_id in &resident_active {
-            if let ExpertPlacement::Resident(ref mlp) = self.experts[exp_id] {
-                run_expert_and_accumulate(backend, mlp, x, &out, &expert_assignments[exp_id])?;
+            match &self.experts[exp_id] {
+                ExpertPlacement::Resident(mlp) => {
+                    run_expert_fn_and_accumulate(
+                        backend,
+                        |b, inp| mlp.forward(b, inp),
+                        x,
+                        &out,
+                        &expert_assignments[exp_id],
+                    )?;
+                }
+                ExpertPlacement::ResidentRelu2(mlp) => {
+                    run_expert_fn_and_accumulate(
+                        backend,
+                        |b, inp| mlp.forward(b, inp),
+                        x,
+                        &out,
+                        &expert_assignments[exp_id],
+                    )?;
+                }
+                ExpertPlacement::Offloaded(_) => {}
             }
         }
 
@@ -274,9 +329,9 @@ impl SparseMoe {
                 self.telemetry
                     .record_offload_transfer(cur_pinned.total_bytes());
                 let mlp = SwiGluMlp::from_staged(staged);
-                let run_res = run_expert_and_accumulate(
+                let run_res = run_expert_fn_and_accumulate(
                     backend,
-                    &mlp,
+                    |b, inp| mlp.forward(b, inp),
                     x,
                     &out,
                     &expert_assignments[exp_id],
@@ -297,9 +352,15 @@ impl SparseMoe {
             }
         }
 
-        // 3. Optional always-active shared expert (with optional sigmoid gate).
-        if let Some(ref shared) = self.shared_expert {
-            let mut shared_y = shared.forward(backend, x)?;
+        // 3. Optional always-active shared expert (SwiGLU or 2-matrix ReLU², with optional sigmoid gate).
+        let shared_y_opt = if let Some(ref shared) = self.shared_expert {
+            Some(shared.forward(backend, x)?)
+        } else if let Some(ref shared_r2) = self.shared_expert_relu2 {
+            Some(shared_r2.forward(backend, x)?)
+        } else {
+            None
+        };
+        if let Some(mut shared_y) = shared_y_opt {
             if let Some(ref gate_lin) = self.shared_expert_gate {
                 let gate_logits = gate_lin.forward(backend, x)?;
                 let gate_sig = backend.sigmoid(&gate_logits)?;
@@ -312,20 +373,23 @@ impl SparseMoe {
     }
 }
 
-/// Run one SwiGLU expert on all tokens assigned to it and accumulate weighted rows into `out`.
-fn run_expert_and_accumulate(
+/// Run one expert forward closure on all tokens assigned to it and accumulate weighted rows into `out`.
+fn run_expert_fn_and_accumulate<F>(
     backend: &dyn OpBackend,
-    mlp: &SwiGluMlp,
+    eval_fn: F,
     x: &BackendTensor,
     out: &BackendTensor,
     assignments: &[(usize, f32)],
-) -> InferResult<()> {
+) -> InferResult<()>
+where
+    F: Fn(&dyn OpBackend, &BackendTensor) -> InferResult<BackendTensor>,
+{
     let seq_len = x.shape()[0];
 
     // Fast Decode path (`S == 1`): zero gather, zero slice, fused scaled add!
     if seq_len == 1 && assignments.len() == 1 {
         let weight = assignments[0].1;
-        let exp_y = mlp.forward(backend, x)?;
+        let exp_y = eval_fn(backend, x)?;
         backend.inplace_add_scaled(out, &exp_y, weight)?;
         return Ok(());
     }
@@ -334,18 +398,18 @@ fn run_expert_and_accumulate(
     if assignments.len() == 1 {
         let (tok_idx, weight) = assignments[0];
         let tok_in = backend.slice_dim0(x, tok_idx, 1)?;
-        let exp_y = mlp.forward(backend, &tok_in)?;
+        let exp_y = eval_fn(backend, &tok_in)?;
         let tok_out = backend.slice_dim0(out, tok_idx, 1)?;
         backend.inplace_add_scaled(&tok_out, &exp_y, weight)?;
         return Ok(());
     }
 
     // Batched multi-token prefill path: gather all tokens routed to this expert into ONE
-    // contiguous `[M, H]` matrix so gate/up/down execute as single batched GEMMs, then
+    // contiguous `[M, H]` matrix so projections execute as single batched GEMMs, then
     // fuse weight scaling directly into `aclnnInplaceAdd(alpha=weight)` (zero `muls` launches!).
     let tok_indices: Vec<usize> = assignments.iter().map(|&(t, _)| t).collect();
     let batch_in = backend.gather_rows(x, &tok_indices)?;
-    let batch_y = mlp.forward(backend, &batch_in)?;
+    let batch_y = eval_fn(backend, &batch_in)?;
     for (row_i, &(tok_idx, weight)) in assignments.iter().enumerate() {
         let y_row = backend.slice_dim0(&batch_y, row_i, 1)?;
         let dst_row = backend.slice_dim0(out, tok_idx, 1)?;
@@ -467,6 +531,7 @@ mod tests {
             router: router.clone(),
             experts: res_experts,
             shared_expert: None,
+            shared_expert_relu2: None,
             shared_expert_gate: None,
             router_bias: None,
             top_k: 3,
@@ -479,6 +544,7 @@ mod tests {
             router: router.clone(),
             experts: mix_experts.clone(),
             shared_expert: None,
+            shared_expert_relu2: None,
             shared_expert_gate: None,
             router_bias: None,
             top_k: 3,
@@ -491,6 +557,7 @@ mod tests {
             router,
             experts: mix_experts,
             shared_expert: None,
+            shared_expert_relu2: None,
             shared_expert_gate: None,
             router_bias: None,
             top_k: 3,
@@ -601,6 +668,7 @@ mod tests {
             router: router.clone(),
             experts: placements,
             shared_expert: Some(Box::new(shared_mlp.clone())),
+            shared_expert_relu2: None,
             shared_expert_gate: Some(shared_gate.clone()),
             router_bias: Some(router_bias.clone()),
             top_k: 2,

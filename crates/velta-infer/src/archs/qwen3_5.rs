@@ -11,22 +11,26 @@ use crate::archs::LoadOptions;
 use crate::core::backend::OpBackend;
 use crate::error::{InferError, InferResult};
 use crate::primitives::{ChannelMixer, TokenMixer};
+use crate::vision::VisionEncoder;
 use crate::weights::QuantConfig;
 
-/// Hybrid Qwen3.5 model combining `GatedDeltaNet` linear-attention layers and `GqaAttention`
-/// full-attention layers per `config.layer_types`, assembled onto [`UnifiedModel`].
-pub struct Qwen35Model(pub UnifiedModel);
+/// Hybrid Qwen3.5 model combining `GatedDeltaNet` linear-attention layers, `GqaAttention`
+/// full-attention layers, and optional multimodal [`VisionEncoder`], assembled onto [`UnifiedModel`].
+pub struct Qwen35Model {
+    pub inner: UnifiedModel,
+    pub vision: Option<VisionEncoder>,
+}
 
 impl Deref for Qwen35Model {
     type Target = UnifiedModel;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
 impl DerefMut for Qwen35Model {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.inner
     }
 }
 
@@ -141,12 +145,20 @@ impl Qwen35Model {
             config.rms_norm_eps,
             config.rms_norm_add_one,
         )?;
+        let vision = VisionEncoder::try_load(
+            &mut loader,
+            &config,
+            backend,
+            quant_cfg,
+            pre_quant,
+            cache.as_mut(),
+        )?;
         loader.release_scratch();
         if let Some(c) = cache {
             c.finish()?;
         }
 
-        let unified = UnifiedModel::assemble(
+        let inner = UnifiedModel::assemble(
             config,
             embed_tokens,
             layers,
@@ -158,6 +170,6 @@ impl Qwen35Model {
             max_seq_len,
             opts,
         )?;
-        Ok(Self(unified))
+        Ok(Self { inner, vision })
     }
 }

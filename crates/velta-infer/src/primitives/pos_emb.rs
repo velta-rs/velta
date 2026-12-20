@@ -20,6 +20,13 @@ pub enum RopeScaling {
         mscale: Option<f64>,
         mscale_all_dim: Option<f64>,
     },
+    /// HuggingFace Llama-3.1 / 3.2 wavelength-based smooth RoPE frequency scaling.
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_pos: usize,
+    },
 }
 
 /// Precomputed Rotary Positional Embedding (`cos` / `sin`) tables on device.
@@ -154,6 +161,50 @@ fn compute_inv_freq_and_mscale(
                 _ => yarn_get_mscale(factor, 1.0),
             };
             Ok((inv_freq, attention_factor))
+        }
+        RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_pos,
+        } => {
+            if !factor.is_finite() || factor < 1.0 {
+                return Err(InferError::Config(format!(
+                    "invalid Llama3 RoPE factor={factor} (must be finite and >= 1.0)"
+                )));
+            }
+            if original_max_pos == 0 {
+                return Err(InferError::Config(
+                    "invalid Llama3 RoPE original_max_pos=0 (must be > 0)".into(),
+                ));
+            }
+            if !low_freq_factor.is_finite()
+                || !high_freq_factor.is_finite()
+                || low_freq_factor <= 0.0
+                || high_freq_factor <= low_freq_factor
+            {
+                return Err(InferError::Config(format!(
+                    "invalid Llama3 RoPE freq factors: low={low_freq_factor}, high={high_freq_factor}"
+                )));
+            }
+            let old_ctx = original_max_pos as f64;
+            let low_freq_wavelen = old_ctx / low_freq_factor;
+            let high_freq_wavelen = old_ctx / high_freq_factor;
+            let mut inv_freq = Vec::with_capacity(half);
+            for &base_f in &base_inv_freq {
+                let wavelen = 2.0 * PI / base_f;
+                let f = if wavelen < high_freq_wavelen {
+                    base_f
+                } else if wavelen > low_freq_wavelen {
+                    base_f / factor
+                } else {
+                    let smooth = (old_ctx / wavelen - low_freq_factor)
+                        / (high_freq_factor - low_freq_factor);
+                    (1.0 - smooth) * (base_f / factor) + smooth * base_f
+                };
+                inv_freq.push(f);
+            }
+            Ok((inv_freq, 1.0))
         }
     }
 }
@@ -573,5 +624,53 @@ mod tests {
             .unwrap();
         assert_eq!(b.download(&c1d).unwrap().data, b.download(&ci).unwrap().data);
         assert_eq!(b.download(&s1d).unwrap().data, b.download(&si).unwrap().data);
+    }
+
+    #[test]
+    fn llama3_wavelength_rope_scaling_matches_hf_exact() {
+        let b = CpuMockBackend::new(DType::F32);
+        // Real Llama-3.2-1B / 3B parameters: theta=500000, head_dim=64, factor=32, low=1, high=4, orig=8192
+        let base = RopeTable::new(&b, 64, 64, 500_000.0, 1.0).unwrap();
+        let llama3 = RopeTable::new_with_scaling(
+            &b,
+            64,
+            64,
+            500_000.0,
+            1.0,
+            RopeScaling::Llama3 {
+                factor: 32.0,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_pos: 8192,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(llama3.mscale(), 1.0);
+        let base_f = base.inv_freq();
+        let l3_f = llama3.inv_freq();
+        let old_ctx = 8192.0f64;
+        let low_wl = old_ctx / 1.0;
+        let high_wl = old_ctx / 4.0;
+
+        let mut saw_high = false;
+        let mut saw_mid = false;
+        let mut saw_low = false;
+        for (&bf, &lf) in base_f.iter().zip(l3_f.iter()) {
+            let wl = 2.0 * PI / bf;
+            if wl < high_wl {
+                saw_high = true;
+                assert!((lf - bf).abs() < 1e-15);
+            } else if wl > low_wl {
+                saw_low = true;
+                assert!((lf - bf / 32.0).abs() < 1e-15);
+            } else {
+                saw_mid = true;
+                let smooth = (old_ctx / wl - 1.0) / (4.0 - 1.0);
+                let expected = (1.0 - smooth) * (bf / 32.0) + smooth * bf;
+                assert!((lf - expected).abs() < 1e-15);
+            }
+        }
+        assert!(saw_high && saw_mid && saw_low, "expected all 3 wavelength regimes");
     }
 }
