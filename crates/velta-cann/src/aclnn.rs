@@ -105,7 +105,7 @@ fn fractal_nz_storage_dims(shape: &[i64], dtype: DType) -> CannResult<Vec<i64>> 
     // DaVinci Cube 32-byte fractal line width (`c0 * elem_bytes == 32`).
     let c0: i64 = match dtype {
         DType::I4 | DType::F4E2M1 => 64,
-        DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => 32,
+        DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => 32,
         DType::F16 | DType::BF16 => 16,
         DType::F32 | DType::I32 => 8,
         DType::I64 => 4,
@@ -167,7 +167,7 @@ fn capacity_elems_for_bytes(byte_len: usize, dtype: DType) -> CannResult<usize> 
     match dtype {
         DType::F32 | DType::I32 => Ok(byte_len / 4),
         DType::F16 | DType::BF16 => Ok(byte_len / 2),
-        DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => Ok(byte_len),
+        DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => Ok(byte_len),
         DType::I64 => Ok(byte_len / 8),
         DType::I4 | DType::F4E2M1 => byte_len.checked_mul(2).ok_or_else(|| {
             CannError::InvalidShape(format!(

@@ -1,6 +1,6 @@
 //! Runtime `dlopen` loader for `libascendcl.so`, `libnnopbase.so`, and `libopapi.so`.
 
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::fmt;
 use std::sync::Arc;
 
@@ -47,6 +47,18 @@ pub(crate) struct RuntimeFns {
     pub aclrt_memset: AclrtMemsetFn,
     pub aclrt_memset_async: AclrtMemsetAsyncFn,
     pub aclrt_get_mem_info: AclrtGetMemInfoFn,
+    pub aclrt_get_soc_name: Option<AclrtGetSocNameFn>,
+}
+
+/// Optional Ascend 950PR quant operator availability probed via `dlsym` only.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Probe950Flags {
+    pub has_dynamic_quant: bool,
+    pub has_quant_batch_matmul_v3: bool,
+    pub has_quant_matmul_v4: bool,
+    pub has_add_rms_norm_dynamic_mx_quant: bool,
+    pub has_swiglu_mx_quant: bool,
+    pub has_grouped_matmul_mx_quant: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +132,7 @@ pub(crate) struct CannLibraries {
     pub graph: Option<GraphFns>,
     pub meta: MetaFns,
     pub aclnn: AclnnFns,
+    pub probe_950: Probe950Flags,
     _opapi: Library,
     _nnopbase: Library,
     _ascendcl: Library,
@@ -226,6 +239,10 @@ unsafe fn load_required<T: Copy>(
 
 unsafe fn load_optional<T: Copy>(lib: &Library, symbol_cstr: &'static [u8]) -> Option<T> {
     lib.get::<T>(symbol_cstr).ok().map(|sym| *sym)
+}
+
+unsafe fn has_symbol(lib: &Library, symbol_cstr: &'static [u8]) -> bool {
+    lib.get::<*const c_void>(symbol_cstr).is_ok()
 }
 
 unsafe fn load_op_pair<W: Copy>(
@@ -384,6 +401,7 @@ impl CannLibraries {
                     b"aclrtGetMemInfo\0",
                     "aclrtGetMemInfo",
                 )?,
+                aclrt_get_soc_name: load_optional(&ascendcl, b"aclrtGetSocName\0"),
             };
 
             let graph = (|| {
@@ -575,11 +593,33 @@ impl CannLibraries {
                 ),
             };
 
+            let probe_950 = Probe950Flags {
+                has_dynamic_quant: has_symbol(&opapi, b"aclnnDynamicQuantGetWorkspaceSize\0"),
+                has_quant_batch_matmul_v3: has_symbol(
+                    &opapi,
+                    b"aclnnQuantBatchMatmulV3GetWorkspaceSize\0",
+                ),
+                has_quant_matmul_v4: has_symbol(&opapi, b"aclnnQuantMatmulV4GetWorkspaceSize\0"),
+                has_add_rms_norm_dynamic_mx_quant: has_symbol(
+                    &opapi,
+                    b"aclnnAddRmsNormDynamicMxQuantGetWorkspaceSize\0",
+                ),
+                has_swiglu_mx_quant: has_symbol(&opapi, b"aclnnSwigluMxQuantGetWorkspaceSize\0"),
+                has_grouped_matmul_mx_quant: has_symbol(
+                    &opapi,
+                    b"aclnnGroupedMatmulActivationQuantWeightNzGetWorkspaceSize\0",
+                ) || has_symbol(
+                    &opapi,
+                    b"aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize\0",
+                ),
+            };
+
             Ok(Arc::new(Self {
                 runtime,
                 graph,
                 meta,
                 aclnn,
+                probe_950,
                 _opapi: opapi,
                 _nnopbase: nnopbase,
                 _ascendcl: ascendcl,
@@ -603,6 +643,12 @@ impl CannLibraries {
             has_weight_quant_batch_matmul_nz,
             has_moe_gating_top_k_softmax_v2,
             has_grouped_matmul_v4,
+            has_dynamic_quant: self.probe_950.has_dynamic_quant,
+            has_quant_batch_matmul_v3: self.probe_950.has_quant_batch_matmul_v3,
+            has_quant_matmul_v4: self.probe_950.has_quant_matmul_v4,
+            has_add_rms_norm_dynamic_mx_quant: self.probe_950.has_add_rms_norm_dynamic_mx_quant,
+            has_swiglu_mx_quant: self.probe_950.has_swiglu_mx_quant,
+            has_grouped_matmul_mx_quant: self.probe_950.has_grouped_matmul_mx_quant,
             ops: vec![
                 ("aclnnMm", self.aclnn.mm.is_some()),
                 ("aclnnMatmul", self.aclnn.matmul.is_some()),

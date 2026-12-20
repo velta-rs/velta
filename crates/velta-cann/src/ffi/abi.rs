@@ -91,6 +91,7 @@ pub type AclrtMemsetFn = unsafe extern "C" fn(*mut c_void, usize, i32, usize) ->
 pub type AclrtMemsetAsyncFn =
     unsafe extern "C" fn(*mut c_void, usize, i32, usize, *mut c_void) -> i32;
 pub type AclrtGetMemInfoFn = unsafe extern "C" fn(i32, *mut usize, *mut usize) -> i32;
+pub type AclrtGetSocNameFn = unsafe extern "C" fn() -> *const c_char;
 
 // AclGraph (`aclmdlRI*` in `libascendcl.so`)
 pub type AclmdlRICaptureBeginFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;

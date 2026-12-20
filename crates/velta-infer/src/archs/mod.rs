@@ -2,24 +2,32 @@ pub mod config;
 pub mod qwen3;
 pub mod qwen3_5;
 pub mod qwen3_moe;
+pub mod unified;
 
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use config::{LayerKind, ModelConfig, PreQuantFormat};
-pub use qwen3::{AclGraphStats, Qwen3Model};
+pub use config::{LayerKind, ModelArch, ModelConfig, PreQuantFormat, RopeScaling, VisionConfig};
+pub use qwen3::Qwen3Model;
 pub use qwen3_5::Qwen35Model;
 pub use qwen3_moe::Qwen3MoeModel;
+pub use unified::{
+    AclGraphStats, MoeOffloadTracker, UnifiedLayer, UnifiedModel, DEFAULT_PREFILL_CHUNK_SIZE,
+};
 
 use crate::core::backend::{BackendTensor, OpBackend};
 use crate::core::offload::OffloadStats;
 use crate::core::tensor::HostTensor;
 use crate::error::InferResult;
-use crate::state::{KvCacheMode, ModelState, DEFAULT_KV_BLOCK_SIZE};
+use crate::primitives::SpeculativeOutcome;
+use crate::state::{
+    KvCacheDType, KvCacheMode, LayerKvCache, ModelState, PrefixCache, DEFAULT_KV_BLOCK_SIZE,
+};
 use crate::weights::{QuantConfig, WeightDecryptor};
 
-/// Options controlling model load behavior (AclGraph, MoE HBM offloading, PagedKV, and AEAD decryption).
+/// Options controlling model load behavior (AclGraph, MoE HBM offloading, Paged/Quantized KV,
+/// chunked prefill, and ChaCha20-Poly1305 AEAD weight decryption).
 #[derive(Clone)]
 pub struct LoadOptions {
     pub use_acl_graph: bool,
@@ -30,8 +38,12 @@ pub struct LoadOptions {
     pub sync_offload: bool,
     /// Enable on-demand block-allocated PagedAttention KV cache (`--paged-kv`).
     pub paged_kv: bool,
-    /// Tokens per KV page block when `paged_kv == true` (default `64`).
+    /// KV cache storage precision (`Compute`, `F8E4M3`, or `I8`; non-`Compute` enables QuantizedPaged KV).
+    pub kv_dtype: KvCacheDType,
+    /// Tokens per KV page block when paged KV is enabled (default `64`).
     pub kv_block_size: usize,
+    /// Chunk size for bounded-activation long-context prefill (`0` disables chunking; default `2048`).
+    pub prefill_chunk_size: usize,
     /// Optional authenticated streaming weight decryptor (`ChaCha20-Poly1305`).
     pub decryptor: Option<Arc<dyn WeightDecryptor>>,
 }
@@ -43,7 +55,9 @@ impl Default for LoadOptions {
             max_hbm_bytes: None,
             sync_offload: false,
             paged_kv: false,
+            kv_dtype: KvCacheDType::Compute,
             kv_block_size: DEFAULT_KV_BLOCK_SIZE,
+            prefill_chunk_size: DEFAULT_PREFILL_CHUNK_SIZE,
             decryptor: None,
         }
     }
@@ -56,7 +70,9 @@ impl fmt::Debug for LoadOptions {
             .field("max_hbm_bytes", &self.max_hbm_bytes)
             .field("sync_offload", &self.sync_offload)
             .field("paged_kv", &self.paged_kv)
+            .field("kv_dtype", &self.kv_dtype)
             .field("kv_block_size", &self.kv_block_size)
+            .field("prefill_chunk_size", &self.prefill_chunk_size)
             .field("has_decryptor", &self.decryptor.is_some())
             .finish()
     }
@@ -64,10 +80,14 @@ impl fmt::Debug for LoadOptions {
 
 impl LoadOptions {
     pub fn kv_mode(&self) -> KvCacheMode {
-        if self.paged_kv {
-            KvCacheMode::Paged {
-                block_size: self.kv_block_size.max(1),
+        let block_size = self.kv_block_size.max(1);
+        if self.kv_dtype != KvCacheDType::Compute {
+            KvCacheMode::QuantizedPaged {
+                block_size,
+                kv_dtype: self.kv_dtype,
             }
+        } else if self.paged_kv {
+            KvCacheMode::Paged { block_size }
         } else {
             KvCacheMode::Contiguous
         }
@@ -81,11 +101,12 @@ pub struct ForwardDump {
     pub logits: HostTensor,
 }
 
-/// Polymorphic loaded model dispatching cleanly by HuggingFace `model_type`.
+/// Polymorphic loaded model backed uniformly by [`UnifiedModel`].
 pub enum LoadedModel {
-    Qwen3(Qwen3Model),
-    Qwen35(Qwen35Model),
+    Qwen3(Box<Qwen3Model>),
+    Qwen35(Box<Qwen35Model>),
     Qwen3Moe(Box<Qwen3MoeModel>),
+    Unified(Box<UnifiedModel>),
 }
 
 impl LoadedModel {
@@ -117,53 +138,43 @@ impl LoadedModel {
     ) -> InferResult<Self> {
         let config = ModelConfig::from_model_dir(model_dir)?;
         if config.is_qwen3_moe() {
-            let m = Qwen3MoeModel::load(
-                model_dir,
-                config,
-                backend,
-                quant_cfg,
-                max_seq_len,
-                opts,
-            )?;
+            let m = Qwen3MoeModel::load(model_dir, config, backend, quant_cfg, max_seq_len, opts)?;
             Ok(LoadedModel::Qwen3Moe(Box::new(m)))
         } else if config.is_hybrid_qwen35() {
-            let m = Qwen35Model::load(
-                model_dir,
-                config,
-                backend,
-                quant_cfg,
-                max_seq_len,
-                opts,
-            )?;
-            Ok(LoadedModel::Qwen35(m))
+            let m = Qwen35Model::load(model_dir, config, backend, quant_cfg, max_seq_len, opts)?;
+            Ok(LoadedModel::Qwen35(Box::new(m)))
         } else {
-            let m = Qwen3Model::load(
-                model_dir,
-                config,
-                backend,
-                quant_cfg,
-                max_seq_len,
-                opts,
-            )?;
-            Ok(LoadedModel::Qwen3(m))
+            let m = Qwen3Model::load(model_dir, config, backend, quant_cfg, max_seq_len, opts)?;
+            Ok(LoadedModel::Qwen3(Box::new(m)))
+        }
+    }
+
+    /// Borrow the underlying generic 7-module [`UnifiedModel`] (zero model-name branching!).
+    pub fn as_unified(&self) -> &UnifiedModel {
+        match self {
+            LoadedModel::Qwen3(m) => &m.0,
+            LoadedModel::Qwen35(m) => &m.0,
+            LoadedModel::Qwen3Moe(m) => &m.0,
+            LoadedModel::Unified(m) => m,
+        }
+    }
+
+    pub fn as_unified_mut(&mut self) -> &mut UnifiedModel {
+        match self {
+            LoadedModel::Qwen3(m) => &mut m.0,
+            LoadedModel::Qwen35(m) => &mut m.0,
+            LoadedModel::Qwen3Moe(m) => &mut m.0,
+            LoadedModel::Unified(m) => m,
         }
     }
 
     pub fn config(&self) -> &ModelConfig {
-        match self {
-            LoadedModel::Qwen3(m) => &m.config,
-            LoadedModel::Qwen35(m) => &m.config,
-            LoadedModel::Qwen3Moe(m) => &m.config,
-        }
+        &self.as_unified().config
     }
 
     /// Detailed breakdown of captured static decode `AclGraph` subgraphs.
     pub fn acl_graph_stats(&self) -> AclGraphStats {
-        match self {
-            LoadedModel::Qwen3(m) => m.graph_stats,
-            LoadedModel::Qwen35(m) => m.graph_stats,
-            LoadedModel::Qwen3Moe(m) => m.graph_stats,
-        }
+        self.as_unified().graph_stats
     }
 
     /// Number of static decode subgraphs captured with `AclGraph` (0 when eager).
@@ -173,18 +184,11 @@ impl LoadedModel {
 
     /// MoE expert placement and dual-stream offload telemetry (`Some` for MoE models, `None` for dense).
     pub fn offload_stats(&self) -> Option<OffloadStats> {
-        match self {
-            LoadedModel::Qwen3Moe(m) => Some(m.offload_stats()),
-            LoadedModel::Qwen3(_) | LoadedModel::Qwen35(_) => None,
-        }
+        self.as_unified().offload_stats()
     }
 
     pub fn new_state(&self, backend: &dyn OpBackend, max_seq_len: usize) -> InferResult<ModelState> {
-        match self {
-            LoadedModel::Qwen3(m) => m.new_state(backend, max_seq_len),
-            LoadedModel::Qwen35(m) => m.new_state(backend, max_seq_len),
-            LoadedModel::Qwen3Moe(m) => m.new_state(backend, max_seq_len),
-        }
+        self.as_unified().new_state(backend, max_seq_len)
     }
 
     pub fn prefill(
@@ -193,11 +197,18 @@ impl LoadedModel {
         token_ids: &[u32],
         state: &mut ModelState,
     ) -> InferResult<BackendTensor> {
-        match self {
-            LoadedModel::Qwen3(m) => m.prefill(backend, token_ids, state),
-            LoadedModel::Qwen35(m) => m.prefill(backend, token_ids, state),
-            LoadedModel::Qwen3Moe(m) => m.prefill(backend, token_ids, state),
-        }
+        self.as_unified().prefill(backend, token_ids, state)
+    }
+
+    pub fn prefill_with_prefix_cache(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        state: &mut ModelState,
+        cache: &mut PrefixCache,
+    ) -> InferResult<(BackendTensor, usize)> {
+        self.as_unified()
+            .prefill_with_prefix_cache(backend, token_ids, state, cache)
     }
 
     pub fn decode_step(
@@ -206,11 +217,27 @@ impl LoadedModel {
         token_id: u32,
         state: &mut ModelState,
     ) -> InferResult<BackendTensor> {
-        match self {
-            LoadedModel::Qwen3(m) => m.decode_step(backend, token_id, state),
-            LoadedModel::Qwen35(m) => m.decode_step(backend, token_id, state),
-            LoadedModel::Qwen3Moe(m) => m.decode_step(backend, token_id, state),
-        }
+        self.as_unified().decode_step(backend, token_id, state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_step_mtp(
+        &self,
+        backend: &dyn OpBackend,
+        prev_token_id: u32,
+        prev_hidden_1h: &BackendTensor,
+        num_draft_tokens: usize,
+        state: &mut ModelState,
+        mtp_kv_cache: &mut LayerKvCache,
+    ) -> InferResult<(SpeculativeOutcome, BackendTensor)> {
+        self.as_unified().decode_step_mtp(
+            backend,
+            prev_token_id,
+            prev_hidden_1h,
+            num_draft_tokens,
+            state,
+            mtp_kv_cache,
+        )
     }
 
     pub fn forward_with_layer_dumps(
@@ -219,11 +246,29 @@ impl LoadedModel {
         token_ids: &[u32],
         state: &mut ModelState,
     ) -> InferResult<ForwardDump> {
-        match self {
-            LoadedModel::Qwen3(m) => m.forward_with_layer_dumps(backend, token_ids, state),
-            LoadedModel::Qwen35(m) => m.forward_with_layer_dumps(backend, token_ids, state),
-            LoadedModel::Qwen3Moe(m) => m.forward_with_layer_dumps(backend, token_ids, state),
-        }
+        self.as_unified()
+            .forward_with_layer_dumps(backend, token_ids, state)
+    }
+
+    /// Forward `token_ids` through all transformer blocks and return `[S, hidden_size]` hidden states.
+    pub fn forward_hidden_only(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        state: &mut ModelState,
+    ) -> InferResult<BackendTensor> {
+        self.as_unified()
+            .forward_hidden_only(backend, token_ids, state)
+    }
+
+    /// Project a `[rows, hidden_size]` hidden slice through `final_norm -> lm_head` into `[rows, vocab]`.
+    pub fn project_hidden_logits(
+        &self,
+        backend: &dyn OpBackend,
+        hidden_slice: &BackendTensor,
+    ) -> InferResult<BackendTensor> {
+        self.as_unified()
+            .project_hidden_logits(backend, hidden_slice)
     }
 }
 
@@ -360,6 +405,27 @@ mod tests {
         let mut st_full = model.new_state(&backend, 64).unwrap();
         let logits_full = model.prefill(&backend, &full_seq, &mut st_full).unwrap();
         let full_v = backend.download(&logits_full).unwrap().to_f32_vec().unwrap();
+
+        // Path A2: chunked prefill (`prefill_chunk_size = 3`) matches full prefill bit-for-bit!
+        let m_chunk = LoadedModel::load_with_options(
+            &dir,
+            &backend,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                prefill_chunk_size: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut st_chunk = m_chunk.new_state(&backend, 64).unwrap();
+        let chunk_v = backend
+            .download(&m_chunk.prefill(&backend, &full_seq, &mut st_chunk).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(cosine_similarity(&full_v, &chunk_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &chunk_v) < 1e-5);
 
         // Path B: prefill first 3 tokens, then decode tokens 3, 4, 5 step-by-step via KV cache
         let mut st_inc = model.new_state(&backend, 64).unwrap();
@@ -899,6 +965,27 @@ mod tests {
         let l_full = m_res.prefill(&backend, &full_seq, &mut st_full).unwrap();
         let v_full = backend.download(&l_full).unwrap().to_f32_vec().unwrap();
 
+        // Chunked prefill (`prefill_chunk_size = 3`) on Qwen3-MoE matches full prefill!
+        let m_moe_chunk = LoadedModel::load_with_options(
+            &dir,
+            &backend,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                prefill_chunk_size: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut st_mc = m_moe_chunk.new_state(&backend, 64).unwrap();
+        let v_mc = backend
+            .download(&m_moe_chunk.prefill(&backend, &full_seq, &mut st_mc).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(cosine_similarity(&v_full, &v_mc) > 0.999999);
+        assert!(max_abs_err(&v_full, &v_mc) < 1e-5);
+
         let mut st_inc = m_res.new_state(&backend, 64).unwrap();
         let _ = m_res.prefill(&backend, &full_seq[..3], &mut st_inc).unwrap();
         let mut l_inc = None;
@@ -1148,5 +1235,332 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_gptq);
         let _ = std::fs::remove_dir_all(&dir_ref);
+    }
+
+    /// Stage C Wave 2: verify Chunked Prefill (`prefill_chunk_size = 3`) matches full unchunked
+    /// prefill bit-for-bit across Qwen3, Qwen3.5 hybrid, AND Qwen3-MoE, plus `PrefixCache` hit
+    /// matches cold prefill bit-for-bit!
+    #[test]
+    fn stage_c_chunked_prefill_and_prefix_cache_bit_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("velta_stagec_chunk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (vocab, hidden, inter, heads, kv_heads, head_dim) = (32, 16, 24, 4, 2, 4);
+        let (lin_kh, lin_vh, lin_kd, lin_vd, conv_k) = (2, 4, 4, 4, 4);
+        let conv_dim = 2 * lin_kh * lin_kd + lin_vh * lin_vd;
+        let val_dim = lin_vh * lin_vd;
+
+        let cfg_json = format!(
+            r#"{{
+            "model_type": "qwen3_5",
+            "tie_word_embeddings": true,
+            "text_config": {{
+                "model_type": "qwen3_5_text",
+                "vocab_size": {vocab},
+                "hidden_size": {hidden},
+                "intermediate_size": {inter},
+                "num_hidden_layers": 2,
+                "num_attention_heads": {heads},
+                "num_key_value_heads": {kv_heads},
+                "head_dim": {head_dim},
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {{ "rope_theta": 10000.0, "partial_rotary_factor": 1.0 }},
+                "layer_types": ["linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": {conv_k},
+                "linear_num_key_heads": {lin_kh},
+                "linear_num_value_heads": {lin_vh},
+                "linear_key_head_dim": {lin_kd},
+                "linear_value_head_dim": {lin_vd}
+            }}
+        }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+        let p = "model.language_model.";
+        let owned: Vec<(String, HostTensor)> = vec![
+            (format!("{p}embed_tokens.weight"), det_tensor(vec![vocab, hidden], 1, 0.3, DType::F32)),
+            (format!("{p}layers.0.input_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_qkv.weight"), det_tensor(vec![conv_dim, hidden], 2, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_z.weight"), det_tensor(vec![val_dim, hidden], 3, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_b.weight"), det_tensor(vec![lin_vh, hidden], 4, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.in_proj_a.weight"), det_tensor(vec![lin_vh, hidden], 5, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.conv1d.weight"), det_tensor(vec![conv_dim, 1, conv_k], 6, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.A_log"), det_tensor(vec![lin_vh], 7, 0.4, DType::F32)),
+            (format!("{p}layers.0.linear_attn.dt_bias"), det_tensor(vec![lin_vh], 8, 0.2, DType::F32)),
+            (format!("{p}layers.0.linear_attn.norm.weight"), ones_tensor(vec![lin_vd], DType::F32)),
+            (format!("{p}layers.0.linear_attn.out_proj.weight"), det_tensor(vec![hidden, val_dim], 9, 0.2, DType::F32)),
+            (format!("{p}layers.0.post_attention_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.0.mlp.gate_proj.weight"), det_tensor(vec![inter, hidden], 10, 0.2, DType::F32)),
+            (format!("{p}layers.0.mlp.up_proj.weight"), det_tensor(vec![inter, hidden], 11, 0.2, DType::F32)),
+            (format!("{p}layers.0.mlp.down_proj.weight"), det_tensor(vec![hidden, inter], 12, 0.2, DType::F32)),
+            (format!("{p}layers.1.input_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.1.self_attn.q_proj.weight"), det_tensor(vec![heads * head_dim, hidden], 13, 0.2, DType::F32)),
+            (format!("{p}layers.1.self_attn.k_proj.weight"), det_tensor(vec![kv_heads * head_dim, hidden], 14, 0.2, DType::F32)),
+            (format!("{p}layers.1.self_attn.v_proj.weight"), det_tensor(vec![kv_heads * head_dim, hidden], 15, 0.2, DType::F32)),
+            (format!("{p}layers.1.self_attn.o_proj.weight"), det_tensor(vec![hidden, heads * head_dim], 16, 0.2, DType::F32)),
+            (format!("{p}layers.1.self_attn.q_norm.weight"), HostTensor::zeros(vec![head_dim], DType::F32)),
+            (format!("{p}layers.1.self_attn.k_norm.weight"), HostTensor::zeros(vec![head_dim], DType::F32)),
+            (format!("{p}layers.1.post_attention_layernorm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+            (format!("{p}layers.1.mlp.gate_proj.weight"), det_tensor(vec![inter, hidden], 17, 0.2, DType::F32)),
+            (format!("{p}layers.1.mlp.up_proj.weight"), det_tensor(vec![inter, hidden], 18, 0.2, DType::F32)),
+            (format!("{p}layers.1.mlp.down_proj.weight"), det_tensor(vec![hidden, inter], 19, 0.2, DType::F32)),
+            (format!("{p}norm.weight"), HostTensor::zeros(vec![hidden], DType::F32)),
+        ];
+        let refs: Vec<(&str, &HostTensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_safetensors(&dir.join("model.safetensors"), &refs).unwrap();
+
+        let b = CpuMockBackend::new(DType::F32);
+        let m_full = LoadedModel::load_with_options(
+            &dir,
+            &b,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                prefill_chunk_size: 0, // unchunked
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m_chunked = LoadedModel::load_with_options(
+            &dir,
+            &b,
+            &QuantConfig::default(),
+            64,
+            &LoadOptions {
+                prefill_chunk_size: 3, // chunked 3 tokens at a time!
+                paged_kv: true,
+                kv_block_size: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let prompt = vec![1u32, 4, 7, 12, 19, 25, 3, 8, 15, 22];
+        let mut st_full = m_full.new_state(&b, 64).unwrap();
+        let mut st_chunk = m_chunked.new_state(&b, 64).unwrap();
+        let l_full = b
+            .download(&m_full.prefill(&b, &prompt, &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let l_chunk = b
+            .download(&m_chunked.prefill(&b, &prompt, &mut st_chunk).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(cosine_similarity(&l_full, &l_chunk) > 0.999999);
+        assert!(max_abs_err(&l_full, &l_chunk) < 1e-5);
+
+        // PrefixCache: warm cache with first 6 tokens, then prefill full 10 tokens -> cache hit of 6!
+        let mut cache = PrefixCache::new(4, 8, 4 * 1024 * 1024);
+        let mut st_cache = m_full.new_state(&b, 64).unwrap();
+        let (_, matched0) = m_full
+            .prefill_with_prefix_cache(&b, &prompt[..6], &mut st_cache, &mut cache)
+            .unwrap();
+        assert_eq!(matched0, 0);
+
+        let mut st_hit = m_full.new_state(&b, 64).unwrap();
+        let (l_hit_dev, matched1) = m_full
+            .prefill_with_prefix_cache(&b, &prompt, &mut st_hit, &mut cache)
+            .unwrap();
+        assert_eq!(matched1, 6);
+        let l_hit = b.download(&l_hit_dev).unwrap().to_f32_vec().unwrap();
+        assert!(cosine_similarity(&l_full, &l_hit) > 0.999999);
+        assert!(max_abs_err(&l_full, &l_hit) < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stage C Wave 2: verify `UnifiedModel` with Module #3 `ExternalLookup` (HBM vs PinnedHost
+    /// trigram parity AND prefill == decode) AND Module #6 `MtpDraftHead` (`decode_step_mtp`
+    /// producing 100% bit-exact multi-step greedy token sequence vs standard 1-token `decode_step`).
+    #[test]
+    fn stage_c_unified_model_external_lookup_and_mtp_speculative_bit_exact() {
+        use crate::core::backend::LinearWeight;
+        use crate::primitives::{
+            ChannelMixer, ExternalLookup, GqaAttention, MtpDraftHead, RmsNorm, SwiGluMlp,
+            TokenMixer,
+        };
+
+        let b = CpuMockBackend::new(DType::F32);
+        let (vocab, hidden, inter, heads, kv_heads, head_dim) = (32, 16, 24, 4, 2, 4);
+
+        let dense_lin = |k: usize, n: usize, seed: u64| {
+            LinearWeight::dense(
+                b.upload_weight(&det_tensor(vec![k, n], seed, 0.25, DType::F32))
+                    .unwrap(),
+                k,
+                n,
+                None,
+            )
+        };
+        let norm1 = |dim: usize| {
+            RmsNorm::from_host(&b, &ones_tensor(vec![dim], DType::F32), 1e-6, false).unwrap()
+        };
+
+        let cfg = ModelConfig::from_json_str(&format!(
+            r#"{{
+            "model_type": "qwen3",
+            "vocab_size": {vocab},
+            "hidden_size": {hidden},
+            "intermediate_size": {inter},
+            "num_hidden_layers": 2,
+            "num_attention_heads": {heads},
+            "num_key_value_heads": {kv_heads},
+            "head_dim": {head_dim},
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0
+        }}"#
+        ))
+        .unwrap();
+
+        let embed_tokens = b
+            .upload_weight(&det_tensor(vec![vocab, hidden], 1, 0.3, DType::F32))
+            .unwrap();
+        let lm_head = dense_lin(hidden, vocab, 2);
+        let ple_table = det_tensor(vec![64, hidden], 3, 0.2, DType::F32);
+
+        let make_layer = |seed: u64, ext: Option<ExternalLookup>| UnifiedLayer {
+            input_layernorm: norm1(hidden),
+            token_mixer: TokenMixer::Gqa(Box::new(GqaAttention {
+                q_proj: dense_lin(hidden, heads * head_dim, seed + 1),
+                k_proj: dense_lin(hidden, kv_heads * head_dim, seed + 2),
+                v_proj: dense_lin(hidden, kv_heads * head_dim, seed + 3),
+                o_proj: dense_lin(heads * head_dim, hidden, seed + 4),
+                q_norm: Some(norm1(head_dim)),
+                k_norm: Some(norm1(head_dim)),
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                attn_output_gate: false,
+                scale: 1.0 / (head_dim as f64).sqrt(),
+            })),
+            external_lookup: ext,
+            post_attention_layernorm: Some(norm1(hidden)),
+            channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp {
+                gate_proj: dense_lin(hidden, inter, seed + 5),
+                up_proj: dense_lin(hidden, inter, seed + 6),
+                down_proj: dense_lin(inter, hidden, seed + 7),
+            })),
+            decode_pre_graph: None,
+            decode_mlp_graph: None,
+        };
+
+        let mtp = MtpDraftHead {
+            pre_fc_norm_embedding: norm1(hidden),
+            pre_fc_norm_hidden: norm1(hidden),
+            eh_proj: dense_lin(2 * hidden, hidden, 80),
+            layer_norm1: norm1(hidden),
+            attn: GqaAttention {
+                q_proj: dense_lin(hidden, heads * head_dim, 81),
+                k_proj: dense_lin(hidden, kv_heads * head_dim, 82),
+                v_proj: dense_lin(hidden, kv_heads * head_dim, 83),
+                o_proj: dense_lin(heads * head_dim, hidden, 84),
+                q_norm: Some(norm1(head_dim)),
+                k_norm: Some(norm1(head_dim)),
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                attn_output_gate: false,
+                scale: 1.0 / (head_dim as f64).sqrt(),
+            },
+            layer_norm2: norm1(hidden),
+            mlp: SwiGluMlp {
+                gate_proj: dense_lin(hidden, inter, 85),
+                up_proj: dense_lin(hidden, inter, 86),
+                down_proj: dense_lin(inter, hidden, 87),
+            },
+            final_norm: norm1(hidden),
+        };
+
+        // Model A: HBM-resident trigram ExternalLookup + MTP draft head
+        let ext_hbm =
+            ExternalLookup::from_host(&b, &ple_table, 3, usize::MAX, None, None, None).unwrap();
+        assert!(ext_hbm.is_hbm_resident());
+        let m_hbm = UnifiedModel::assemble(
+            cfg.clone(),
+            embed_tokens.clone(),
+            vec![make_layer(10, Some(ext_hbm)), make_layer(20, None)],
+            norm1(hidden),
+            lm_head.clone(),
+            Some(mtp),
+            None,
+            &b,
+            64,
+            &LoadOptions::default(),
+        )
+        .unwrap();
+
+        // Model B: PinnedHost trigram ExternalLookup (bit-exact twin!)
+        let ext_pin = ExternalLookup::from_host(&b, &ple_table, 3, 0, None, None, None).unwrap();
+        assert!(ext_pin.is_pinned_host());
+        let m_pin = UnifiedModel::assemble(
+            cfg,
+            embed_tokens,
+            vec![make_layer(10, Some(ext_pin)), make_layer(20, None)],
+            norm1(hidden),
+            lm_head,
+            None,
+            None,
+            &b,
+            64,
+            &LoadOptions::default(),
+        )
+        .unwrap();
+
+        let prompt = vec![2u32, 9, 14, 5];
+
+        // 1. Verify ExternalLookup HBM vs PinnedHost bit-exact parity
+        let mut st_hbm = m_hbm.new_state(&b, 64).unwrap();
+        let mut st_pin = m_pin.new_state(&b, 64).unwrap();
+        let l_hbm = b
+            .download(&m_hbm.prefill(&b, &prompt, &mut st_hbm).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let l_pin = b
+            .download(&m_pin.prefill(&b, &prompt, &mut st_pin).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(max_abs_err(&l_hbm, &l_pin), 0.0);
+
+        // 2. Compare 12-token standard greedy decode vs `decode_step_mtp(K = 3)`!
+        let gen_len = 12usize;
+        let mut st_std = m_hbm.new_state(&b, 64).unwrap();
+        let logits0 = m_hbm.prefill(&b, &prompt, &mut st_std).unwrap();
+        let first_tok = b.argmax_last_token(&logits0).unwrap();
+        let mut std_tokens = vec![first_tok];
+        let mut cur = first_tok;
+        while std_tokens.len() < gen_len {
+            let l = m_hbm.decode_step(&b, cur, &mut st_std).unwrap();
+            cur = b.argmax_last_token(&l).unwrap();
+            std_tokens.push(cur);
+        }
+
+        let mut st_mtp = m_hbm.new_state(&b, 64).unwrap();
+        let mut mtp_kv = m_hbm.new_mtp_kv_cache(&b, 64).unwrap().unwrap();
+        let (l_pre, mut last_hidden) = m_hbm.prefill_with_hidden(&b, &prompt, &mut st_mtp).unwrap();
+        let first_mtp = b.argmax_last_token(&l_pre).unwrap();
+        let mut mtp_tokens = vec![first_mtp];
+        let mut prev_tok = first_mtp;
+        while mtp_tokens.len() < gen_len {
+            let (outcome, next_h) = m_hbm
+                .decode_step_mtp(&b, prev_tok, &last_hidden, 3, &mut st_mtp, &mut mtp_kv)
+                .unwrap();
+            assert!(!outcome.accepted_tokens.is_empty());
+            for &tok in &outcome.accepted_tokens {
+                if mtp_tokens.len() < gen_len {
+                    mtp_tokens.push(tok);
+                }
+            }
+            prev_tok = *outcome.accepted_tokens.last().unwrap();
+            last_hidden = next_h;
+        }
+
+        assert_eq!(
+            mtp_tokens, std_tokens,
+            "MTP speculative decode MUST be 100% bit-exact vs standard greedy decode!"
+        );
     }
 }

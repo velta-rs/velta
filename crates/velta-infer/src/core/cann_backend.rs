@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use velta_cann::{
     AclGraph, CannError, CannResult, CannRuntime, CaptureMode, DeviceBuffer, Event, Format,
-    HostPinnedBuf, Stream, TensorView, WeightArena, WorkspaceArena,
+    HardwareProfile, HostPinnedBuf, SocFamily, Stream, TensorView, WeightArena, WorkspaceArena,
 };
 
 use crate::core::backend::{moe_topk_gating_f32_rows, BackendTensor, CapturedGraph, OpBackend};
@@ -32,6 +32,8 @@ static WARNED_NZ_DENSE_FALLBACK: AtomicBool = AtomicBool::new(false);
 static WARNED_NZ_QUANT_FALLBACK: AtomicBool = AtomicBool::new(false);
 static WARNED_MOE_GATING_FALLBACK: AtomicBool = AtomicBool::new(false);
 static WARNED_PAGED_FALLBACK: AtomicBool = AtomicBool::new(false);
+static WARNED_FP8_FALLBACK: AtomicBool = AtomicBool::new(false);
+static WARNED_MXFP4_FALLBACK: AtomicBool = AtomicBool::new(false);
 /// Cached CANN 9.2.1 PagedAttention mode: 0 = unprobed, 1 = BSND, 2 = BSH, 3 = gather fallback.
 static PAGED_ATTN_MODE: AtomicU8 = AtomicU8::new(0);
 
@@ -141,6 +143,7 @@ pub struct CannBackend {
     has_causal_conv_update: bool,
     has_gdn: bool,
     has_moe_gating_top_k_softmax_v2: bool,
+    hardware_profile: HardwareProfile,
 }
 
 impl Drop for CannBackend {
@@ -177,6 +180,7 @@ impl CannBackend {
         };
         let workspace = WorkspaceArena::new(&rt, ws_init)?;
         let report = rt.probe_symbols();
+        let hardware_profile = rt.hardware_profile();
         let has_trans_matmul_weight = report.has_trans_matmul_weight;
         let has_matmul_weight_nz = report.has_matmul_weight_nz;
         let has_wqbm_nz = report.has_weight_quant_batch_matmul_nz;
@@ -252,6 +256,7 @@ impl CannBackend {
             has_causal_conv_update,
             has_gdn,
             has_moe_gating_top_k_softmax_v2,
+            hardware_profile,
         })
     }
 
@@ -276,7 +281,7 @@ impl CannBackend {
         let (k, n) = (shape[0], shape[1]);
         let c0: usize = match dtype {
             DType::I4 | DType::F4E2M1 => 64,
-            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => 32,
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => 32,
             DType::F16 | DType::BF16 => 16,
             DType::F32 | DType::I32 => 8,
             DType::I64 => 4,
@@ -294,6 +299,11 @@ impl CannBackend {
 
     pub fn runtime(&self) -> &CannRuntime {
         &self.rt
+    }
+
+    /// Returns the probed Ascend SoC family & operator capability profile (`910B4` vs `950PR`).
+    pub fn hardware_profile(&self) -> &HardwareProfile {
+        &self.hardware_profile
     }
 
     pub fn workspace_stats(&self) -> (usize, usize, usize) {
@@ -576,6 +586,20 @@ impl OpBackend for CannBackend {
         self.enable_nz
             && self.has_trans_matmul_weight
             && (self.has_matmul_weight_nz || self.has_wqbm_nz)
+    }
+
+    fn supports_fp32_gdn(&self) -> bool {
+        self.hardware_profile.supports_fp32_gdn_default
+    }
+
+    fn supports_native_fp8_block(&self) -> bool {
+        // TODO(Stage B 950PR Day-1): wire native aclnnQuantMatmul/FP8 once 950 ABI headers are harvested.
+        false
+    }
+
+    fn supports_native_mxfp4(&self) -> bool {
+        matches!(self.hardware_profile.soc_family, SocFamily::Ascend950)
+            && self.hardware_profile.has_mxfp4_quant_ops
     }
 
     fn upload_weight(&self, host: &HostTensor) -> InferResult<BackendTensor> {
@@ -1260,6 +1284,144 @@ impl OpBackend for CannBackend {
         self.reshape(&out2d, &out_shape)
     }
 
+    fn linear_fp8_block(
+        &self,
+        x: &BackendTensor,
+        weight_kn: &BackendTensor,
+        scale_kn: &BackendTensor,
+        block_k: usize,
+        block_n: usize,
+        bias: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor> {
+        // Safe dual-generation dispatch: dequantize FP8 block weights into compute dtype on
+        // Ascend 910B4 (or until 950PR native block-FP8 kernel ABI is verified on silicon).
+        if !WARNED_FP8_FALLBACK.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[velta INFO] linear_fp8_block using safe dequant->dense fallback on {} (soc_family={})",
+                self.device_name(),
+                self.hardware_profile.soc_family
+            );
+        }
+        let xsh = x.shape();
+        let wsh = weight_kn.shape();
+        let ssh = scale_kn.shape();
+        if xsh.is_empty() || wsh.len() != 2 || ssh.len() != 2 || block_k == 0 || block_n == 0 {
+            return Err(InferError::Shape(format!(
+                "linear_fp8_block invalid shapes x={xsh:?}, w={wsh:?}, scale={ssh:?}, block=({block_k},{block_n})"
+            )));
+        }
+        if weight_kn.dtype() != DType::F8E4M3FN {
+            return Err(InferError::DType(format!(
+                "linear_fp8_block requires F8E4M3FN weight, got {:?}",
+                weight_kn.dtype()
+            )));
+        }
+        let (k, n) = (wsh[0], wsh[1]);
+        if *xsh.last().unwrap() != k {
+            return Err(InferError::Shape(format!(
+                "linear_fp8_block x last dim != K ({xsh:?} vs {wsh:?})"
+            )));
+        }
+        let expected_scale = [k.div_ceil(block_k), n.div_ceil(block_n)];
+        if ssh != expected_scale {
+            return Err(InferError::Shape(format!(
+                "linear_fp8_block scale shape {ssh:?} != expected {expected_scale:?}"
+            )));
+        }
+        let w_host = self.download(weight_kn)?;
+        let s_host = self.download(scale_kn)?;
+        let deq = crate::weights::quant::dequantize_fp8_block_kn(&w_host, &s_host, block_k, block_n)?;
+        let w_dense = self.upload(&HostTensor::from_f32(vec![k, n], &deq, x.dtype())?)?;
+        self.linear(x, &w_dense, bias)
+    }
+
+    fn linear_mxfp4(
+        &self,
+        x: &BackendTensor,
+        weight_kn: &BackendTensor,
+        scale_kn: &BackendTensor,
+        group_size: usize,
+        bias: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor> {
+        let xsh = x.shape();
+        let wsh = weight_kn.shape();
+        let ssh = scale_kn.shape();
+        if xsh.is_empty() || wsh.len() != 2 || ssh.len() != 2 || group_size == 0 {
+            return Err(InferError::Shape(format!(
+                "linear_mxfp4 invalid shapes x={xsh:?}, w={wsh:?}, scale={ssh:?}, group_size={group_size}"
+            )));
+        }
+        if weight_kn.dtype() != DType::F4E2M1 {
+            return Err(InferError::DType(format!(
+                "linear_mxfp4 requires F4E2M1 weight, got {:?}",
+                weight_kn.dtype()
+            )));
+        }
+        if !matches!(scale_kn.dtype(), DType::F8E8M0 | DType::U8) {
+            return Err(InferError::DType(format!(
+                "linear_mxfp4 requires F8E8M0 or U8 scale, got {:?}",
+                scale_kn.dtype()
+            )));
+        }
+        let (k, n) = (wsh[0], wsh[1]);
+        if *xsh.last().unwrap() != k || !k.is_multiple_of(group_size) || !(k * n).is_multiple_of(2) {
+            return Err(InferError::Shape(format!(
+                "linear_mxfp4 mismatched dims x={xsh:?}, w={wsh:?}, group_size={group_size}"
+            )));
+        }
+        let expected_scale = [k / group_size, n];
+        if ssh != expected_scale {
+            return Err(InferError::Shape(format!(
+                "linear_mxfp4 scale shape {ssh:?} != expected {expected_scale:?}"
+            )));
+        }
+        let m = x.num_elems() / k;
+
+        // On Ascend 950PR, try native CANN `aclnnWeightQuantBatchMatmulV2` with F4E2M1 + F8E8M0 first!
+        if matches!(self.hardware_profile.soc_family, SocFamily::Ascend950) {
+            let x2d = self.reshape(x, &[m, k])?;
+            let out2d = self.alloc_view(&[m, n], x.dtype())?;
+            let xv = x2d.as_cann()?;
+            let wv = weight_kn.as_cann()?;
+            let sv = scale_kn.as_cann()?;
+            let bv = bias.map(|b| b.as_cann()).transpose()?;
+            let outv = out2d.as_cann()?;
+            let native_res = self.with_ws(|ws| {
+                self.rt.ops().weight_quant_batch_matmul_v2(
+                    xv,
+                    wv,
+                    sv,
+                    None,
+                    None,
+                    None,
+                    bv,
+                    group_size as i32,
+                    outv,
+                    ws,
+                    self.rt.default_stream(),
+                )
+            });
+            if native_res.is_ok() {
+                let mut out_shape = xsh[..xsh.len() - 1].to_vec();
+                out_shape.push(n);
+                return self.reshape(&out2d, &out_shape);
+            }
+        }
+
+        if !WARNED_MXFP4_FALLBACK.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[velta INFO] linear_mxfp4 using safe dequant->dense fallback on {} (soc_family={})",
+                self.device_name(),
+                self.hardware_profile.soc_family
+            );
+        }
+        let w_host = self.download(weight_kn)?;
+        let s_host = self.download(scale_kn)?;
+        let deq = crate::weights::quant::dequantize_mxfp4_kn(&w_host, &s_host, group_size)?;
+        let w_dense = self.upload(&HostTensor::from_f32(vec![k, n], &deq, x.dtype())?)?;
+        self.linear(x, &w_dense, bias)
+    }
+
     fn silu(&self, x: &BackendTensor) -> InferResult<BackendTensor> {
         let out = self.alloc_view(x.shape(), x.dtype())?;
         let xv = x.as_cann()?;
@@ -1687,10 +1849,14 @@ impl OpBackend for CannBackend {
         scale: f32,
     ) -> InferResult<BackendTensor> {
         if self.has_gdn {
-            // On Ascend 910B4 (CANN 9.2.1), `aclnnChunkGatedDeltaRule` requires BF16/FP16
-            // `initial_state` & `final_state` (FP32 state is Ascend950-only). Cast on-NPU via
-            // `aclnnCast` before/after so 100% of prefill executes natively on NPU.
-            let state_dt = q.dtype();
+            // Auto-dispatch GDN state dtype by SoC capability:
+            // - Ascend 950PR (`supports_fp32_gdn_default == true`): native FP32 `ssm_state`!
+            // - Ascend 910B4 (`supports_fp32_gdn_default == false`): cast on-NPU to/from BF16!
+            let state_dt = if self.hardware_profile.supports_fp32_gdn_default {
+                ssm_state.dtype()
+            } else {
+                q.dtype()
+            };
             let init_st = self.cast(ssm_state, state_dt)?;
             let seq_len = q.shape()[0] as i32;
             let seq_t = self.upload(&HostTensor::from_i32(vec![1], &[seq_len])?)?;
@@ -1763,10 +1929,14 @@ impl OpBackend for CannBackend {
         scale: f32,
     ) -> InferResult<BackendTensor> {
         if self.has_gdn {
-            // Cast `ssm_state` to BF16 on-NPU for 910B4 `aclnnRecurrentGatedDeltaRule`,
-            // then cast updated state back to `ssm_state` (`F32`) on-NPU via `aclnnCast`.
-            let state_dt = q.dtype();
-            let state_bf16 = if ssm_state.dtype() == state_dt {
+            // Auto-dispatch GDN decode state dtype by SoC capability (FP32 on Ascend 950PR,
+            // BF16 on Ascend 910B4 via on-NPU `aclnnCast`).
+            let state_dt = if self.hardware_profile.supports_fp32_gdn_default {
+                ssm_state.dtype()
+            } else {
+                q.dtype()
+            };
+            let state_work = if ssm_state.dtype() == state_dt {
                 let copy = self.alloc_view(ssm_state.shape(), state_dt)?;
                 self.rt.d2d_async(
                     &copy.as_cann()?.buf,
@@ -1782,7 +1952,7 @@ impl OpBackend for CannBackend {
             let kv = k.as_cann()?;
             let vv = v.as_cann()?;
             let bv = beta.as_cann()?;
-            let sbfv = state_bf16.as_cann()?;
+            let swv = state_work.as_cann()?;
             let gv = g.as_cann()?;
             let ov = out.as_cann()?;
             let res = self.with_ws(|ws| {
@@ -1791,7 +1961,7 @@ impl OpBackend for CannBackend {
                     kv,
                     vv,
                     bv,
-                    sbfv,
+                    swv,
                     Some(&self.i32_one_1),
                     Some(&self.i32_zero_1),
                     Some(gv),
@@ -1808,11 +1978,11 @@ impl OpBackend for CannBackend {
                     let stv = ssm_state.as_cann()?;
                     if ssm_state.dtype() == state_dt {
                         self.rt
-                            .d2d_async(&stv.buf, &sbfv.buf, self.rt.default_stream())?;
+                            .d2d_async(&stv.buf, &swv.buf, self.rt.default_stream())?;
                     } else {
                         self.with_ws(|ws| {
                             self.rt.ops().cast(
-                                sbfv,
+                                swv,
                                 ssm_state.dtype().to_cann(),
                                 stv,
                                 ws,

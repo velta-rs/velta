@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::core::backend::{
-    BackendTensor, CpuBuffer, DenseLinearData, LinearWeight, QuantLinearData,
+    BackendTensor, CpuBuffer, DenseLinearData, Fp8BlockLinearData, LinearWeight, Mxfp4LinearData,
+    QuantLinearData,
 };
 use crate::core::tensor::{DType, Layout};
 use crate::error::{InferError, InferResult};
@@ -43,6 +44,23 @@ pub enum PackedLinearDesc {
         weight_kn: PackedTensorSlice,
         scale: PackedTensorSlice,
         offset: Option<PackedTensorSlice>,
+        bias: Option<PackedTensorSlice>,
+        group_size: usize,
+        in_features: usize,
+        out_features: usize,
+    },
+    Fp8Block {
+        weight_kn: PackedTensorSlice,
+        scale_kn: PackedTensorSlice,
+        bias: Option<PackedTensorSlice>,
+        block_k: usize,
+        block_n: usize,
+        in_features: usize,
+        out_features: usize,
+    },
+    Mxfp4 {
+        weight_kn: PackedTensorSlice,
+        scale_kn: PackedTensorSlice,
         bias: Option<PackedTensorSlice>,
         group_size: usize,
         in_features: usize,
@@ -242,6 +260,54 @@ fn reconstruct_cpu_linear(
                 bias: b,
             })))
         }
+        PackedLinearDesc::Fp8Block {
+            weight_kn,
+            scale_kn,
+            bias,
+            block_k,
+            block_n,
+            in_features,
+            out_features,
+        } => {
+            let w = slice_cpu_tensor(slot, weight_kn)?;
+            let sc = slice_cpu_tensor(slot, scale_kn)?;
+            let b = bias
+                .as_ref()
+                .map(|bs| slice_cpu_tensor(slot, bs))
+                .transpose()?;
+            Ok(LinearWeight::Fp8Block(Box::new(Fp8BlockLinearData {
+                weight_kn: w,
+                scale_kn: sc,
+                block_k: *block_k,
+                block_n: *block_n,
+                in_features: *in_features,
+                out_features: *out_features,
+                bias: b,
+            })))
+        }
+        PackedLinearDesc::Mxfp4 {
+            weight_kn,
+            scale_kn,
+            bias,
+            group_size,
+            in_features,
+            out_features,
+        } => {
+            let w = slice_cpu_tensor(slot, weight_kn)?;
+            let sc = slice_cpu_tensor(slot, scale_kn)?;
+            let b = bias
+                .as_ref()
+                .map(|bs| slice_cpu_tensor(slot, bs))
+                .transpose()?;
+            Ok(LinearWeight::Mxfp4(Box::new(Mxfp4LinearData {
+                weight_kn: w,
+                scale_kn: sc,
+                group_size: *group_size,
+                in_features: *in_features,
+                out_features: *out_features,
+                bias: b,
+            })))
+        }
     }
 }
 
@@ -318,6 +384,54 @@ fn reconstruct_cann_linear(
                 weight_kn: w,
                 scale: sc,
                 offset: off,
+                group_size: *group_size,
+                in_features: *in_features,
+                out_features: *out_features,
+                bias: b,
+            })))
+        }
+        PackedLinearDesc::Fp8Block {
+            weight_kn,
+            scale_kn,
+            bias,
+            block_k,
+            block_n,
+            in_features,
+            out_features,
+        } => {
+            let w = slice_cann_tensor(slot, weight_kn)?;
+            let sc = slice_cann_tensor(slot, scale_kn)?;
+            let b = bias
+                .as_ref()
+                .map(|bs| slice_cann_tensor(slot, bs))
+                .transpose()?;
+            Ok(LinearWeight::Fp8Block(Box::new(Fp8BlockLinearData {
+                weight_kn: w,
+                scale_kn: sc,
+                block_k: *block_k,
+                block_n: *block_n,
+                in_features: *in_features,
+                out_features: *out_features,
+                bias: b,
+            })))
+        }
+        PackedLinearDesc::Mxfp4 {
+            weight_kn,
+            scale_kn,
+            bias,
+            group_size,
+            in_features,
+            out_features,
+        } => {
+            let w = slice_cann_tensor(slot, weight_kn)?;
+            let sc = slice_cann_tensor(slot, scale_kn)?;
+            let b = bias
+                .as_ref()
+                .map(|bs| slice_cann_tensor(slot, bs))
+                .transpose()?;
+            Ok(LinearWeight::Mxfp4(Box::new(Mxfp4LinearData {
+                weight_kn: w,
+                scale_kn: sc,
                 group_size: *group_size,
                 in_features: *in_features,
                 out_features: *out_features,

@@ -27,6 +27,8 @@ pub enum DType {
     F8E8M0,
     /// Native packed 4-bit MXFP4 float (`ACL_FLOAT4_E2M1 = 40`, 2 elements per byte).
     F4E2M1,
+    /// IEEE/OCP 8-bit floating point E4M3FN (`ACL_FLOAT8_E4M3FN = 36`, 1 byte per element).
+    F8E4M3FN,
 }
 
 impl DType {
@@ -37,7 +39,7 @@ impl DType {
         match self {
             DType::F32 | DType::I32 => num_elems * 4,
             DType::F16 | DType::BF16 => num_elems * 2,
-            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => num_elems,
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => num_elems,
             DType::I64 => num_elems * 8,
             DType::I4 | DType::F4E2M1 => num_elems.div_ceil(2),
         }
@@ -48,7 +50,9 @@ impl DType {
         match self {
             DType::F32 | DType::I32 => num_elems.checked_mul(4),
             DType::F16 | DType::BF16 => num_elems.checked_mul(2),
-            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => Some(num_elems),
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => {
+                Some(num_elems)
+            }
             DType::I64 => num_elems.checked_mul(8),
             DType::I4 | DType::F4E2M1 => Some(num_elems.div_ceil(2)),
         }
@@ -68,6 +72,7 @@ impl DType {
             DType::I4 => abi::ACL_INT4,
             DType::F8E8M0 => abi::ACL_FLOAT8_E8M0,
             DType::F4E2M1 => abi::ACL_FLOAT4_E2M1,
+            DType::F8E4M3FN => abi::ACL_FLOAT8_E4M3FN,
         }
     }
 }
@@ -105,6 +110,12 @@ pub struct SymbolReport {
     pub has_weight_quant_batch_matmul_nz: bool,
     pub has_moe_gating_top_k_softmax_v2: bool,
     pub has_grouped_matmul_v4: bool,
+    pub has_dynamic_quant: bool,
+    pub has_quant_batch_matmul_v3: bool,
+    pub has_quant_matmul_v4: bool,
+    pub has_add_rms_norm_dynamic_mx_quant: bool,
+    pub has_swiglu_mx_quant: bool,
+    pub has_grouped_matmul_mx_quant: bool,
     pub ops: Vec<(&'static str, bool)>,
 }
 
@@ -117,7 +128,7 @@ impl SymbolReport {
             .is_some_and(|(_, ok)| *ok)
     }
 
-    /// Returns the list of unavailable ACLNN operator names.
+    /// Returns the list of unavailable baseline ACLNN operator names.
     pub fn missing_ops(&self) -> Vec<&'static str> {
         self.ops
             .iter()
@@ -125,7 +136,7 @@ impl SymbolReport {
             .collect()
     }
 
-    /// Number of available ACLNN operators.
+    /// Number of available baseline CANN 9.2.1 ACLNN operators.
     pub fn available_count(&self) -> usize {
         self.ops.iter().filter(|(_, ok)| *ok).count()
     }
@@ -135,7 +146,7 @@ impl SymbolReport {
         self.available_count()
     }
 
-    /// Total number of probed ACLNN operators.
+    /// Total number of probed baseline CANN 9.2.1 ACLNN operators.
     pub fn total_count(&self) -> usize {
         self.ops.len()
     }
@@ -143,6 +154,21 @@ impl SymbolReport {
     /// Alias for [`SymbolReport::total_count`].
     pub fn total_ops(&self) -> usize {
         self.total_count()
+    }
+
+    /// Returns the optional Ascend 950PR quantization operator probe results (`dlsym` probe only).
+    pub fn probe_950_ops(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            ("aclnnDynamicQuant", self.has_dynamic_quant),
+            ("aclnnQuantBatchMatmulV3", self.has_quant_batch_matmul_v3),
+            ("aclnnQuantMatmulV4", self.has_quant_matmul_v4),
+            (
+                "aclnnAddRmsNormDynamicMxQuant",
+                self.has_add_rms_norm_dynamic_mx_quant,
+            ),
+            ("aclnnSwigluMxQuant", self.has_swiglu_mx_quant),
+            ("aclnnGroupedMatmulMxQuant", self.has_grouped_matmul_mx_quant),
+        ]
     }
 }
 
@@ -159,7 +185,139 @@ impl fmt::Display for SymbolReport {
         if !missing.is_empty() {
             writeln!(f, "  Missing ops: {}", missing.join(", "))?;
         }
+        let ops_950 = self.probe_950_ops();
+        let avail_950 = ops_950.iter().filter(|(_, ok)| *ok).count();
+        writeln!(f, "  950PR optional quant ops: {avail_950}/{}", ops_950.len())?;
         Ok(())
+    }
+}
+
+/// Ascend NPU SoC generation family detected at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SocFamily {
+    Ascend910B,
+    Ascend950,
+    Ascend310P,
+    Unknown,
+}
+
+impl fmt::Display for SocFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SocFamily::Ascend910B => f.write_str("Ascend910B"),
+            SocFamily::Ascend950 => f.write_str("Ascend950"),
+            SocFamily::Ascend310P => f.write_str("Ascend310P"),
+            SocFamily::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+/// Classifies an Ascend SoC family from optional `aclrtGetSocName()` output and HBM capacity.
+///
+/// Matches known SoC name prefixes first (case-insensitive) and falls back to HBM capacity
+/// (`>= 96 GiB` -> `SocFamily::Ascend950`) when the SoC name is unavailable.
+pub fn classify_soc_family(soc_name: Option<&str>, hbm_total_bytes: usize) -> SocFamily {
+    if let Some(raw) = soc_name {
+        let upper = raw.trim().to_ascii_uppercase();
+        if !upper.is_empty() {
+            if upper.contains("950") {
+                return SocFamily::Ascend950;
+            }
+            if upper.contains("910B") || upper.contains("910C") || upper.contains("910_93") {
+                return SocFamily::Ascend910B;
+            }
+            if upper.contains("310P") {
+                return SocFamily::Ascend310P;
+            }
+        }
+    }
+
+    const GIB_96: usize = 96 * 1024 * 1024 * 1024;
+    if hbm_total_bytes >= GIB_96 {
+        SocFamily::Ascend950
+    } else {
+        SocFamily::Unknown
+    }
+}
+
+/// Hardware and operator capability snapshot returned by [`CannRuntime::hardware_profile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareProfile {
+    pub soc_name: Option<String>,
+    pub soc_family: SocFamily,
+    pub device_id: i32,
+    pub hbm_free_bytes: usize,
+    pub hbm_total_bytes: usize,
+    pub has_acl_graph: bool,
+    pub has_fractal_nz: bool,
+    pub has_moe_ops: bool,
+    pub has_gdn_ops: bool,
+    pub has_fp8_quant_ops: bool,
+    pub has_mxfp4_quant_ops: bool,
+    pub supports_fp32_gdn_default: bool,
+}
+
+impl HardwareProfile {
+    /// Builds a [`HardwareProfile`] from probed SoC name, HBM info, and symbol report.
+    pub fn from_probe(
+        device_id: i32,
+        soc_name: Option<String>,
+        mem: MemInfo,
+        report: &SymbolReport,
+    ) -> Self {
+        let soc_family = classify_soc_family(soc_name.as_deref(), mem.total_bytes);
+        let has_fractal_nz = report.has_trans_matmul_weight && report.has_matmul_weight_nz;
+        let has_moe_ops = report.has_moe_gating_top_k_softmax_v2 && report.has_grouped_matmul_v4;
+        let has_gdn_ops = report.has_op("aclnnChunkGatedDeltaRule")
+            && report.has_op("aclnnRecurrentGatedDeltaRule");
+        let is_950 = matches!(soc_family, SocFamily::Ascend950);
+        // `aclnnDynamicQuant`/`aclnnQuantBatchMatmulV3` also exist on 910B4 for INT8 W8A8;
+        // native FP8 & MXFP4 quant paths require Ascend 950 hardware (raw SymbolReport stays unfiltered).
+        let has_fp8_quant_ops = is_950
+            && report.has_dynamic_quant
+            && (report.has_quant_batch_matmul_v3 || report.has_quant_matmul_v4);
+        let has_mxfp4_quant_ops = is_950
+            && (report.has_add_rms_norm_dynamic_mx_quant
+                || report.has_swiglu_mx_quant
+                || report.has_grouped_matmul_mx_quant);
+        let supports_fp32_gdn_default = is_950;
+
+        Self {
+            soc_name,
+            soc_family,
+            device_id,
+            hbm_free_bytes: mem.free_bytes,
+            hbm_total_bytes: mem.total_bytes,
+            has_acl_graph: report.acl_graph,
+            has_fractal_nz,
+            has_moe_ops,
+            has_gdn_ops,
+            has_fp8_quant_ops,
+            has_mxfp4_quant_ops,
+            supports_fp32_gdn_default,
+        }
+    }
+}
+
+impl fmt::Display for HardwareProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.soc_name.as_deref().unwrap_or("unknown");
+        write!(
+            f,
+            "Ascend dev={} soc={} family={} HBM={:.1}/{:.1}GiB graph={} nz={} moe={} gdn={} fp8={} mxfp4={} fp32_gdn={}",
+            self.device_id,
+            name,
+            self.soc_family,
+            self.hbm_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.hbm_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.has_acl_graph,
+            self.has_fractal_nz,
+            self.has_moe_ops,
+            self.has_gdn_ops,
+            self.has_fp8_quant_ops,
+            self.has_mxfp4_quant_ops,
+            self.supports_fp32_gdn_default
+        )
     }
 }
 
@@ -606,6 +764,22 @@ impl CannRuntime {
     /// Reports which optional AclGraph and ACLNN symbols are available in the loaded libraries.
     pub fn probe_symbols(&self) -> SymbolReport {
         self.ctx.probe_symbols()
+    }
+
+    /// Queries the SoC model name via optional `aclrtGetSocName()` if exported by `libascendcl.so`.
+    pub fn soc_name(&self) -> Option<String> {
+        self.ctx.soc_name()
+    }
+
+    /// Probes SoC family, HBM memory, and operator availability into a [`HardwareProfile`].
+    pub fn hardware_profile(&self) -> HardwareProfile {
+        let soc_name = self.soc_name();
+        let mem = self.mem_info().unwrap_or(MemInfo {
+            free_bytes: 0,
+            total_bytes: 0,
+        });
+        let report = self.probe_symbols();
+        HardwareProfile::from_probe(self.device_id(), soc_name, mem, &report)
     }
 }
 

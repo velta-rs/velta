@@ -3,7 +3,11 @@ name = "velta-cann"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Safe Rust runtime, dual-arena allocator, ACLNN operator bindings, and AclGraph wrapper for Huawei Ascend CANN 9.x via runtime dlopen"
+repository.workspace = true
+readme = "README.md"
+description = "Safe Rust runtime, dual-arena allocator, verified ACLNN operator bindings, and AclGraph wrapper for Huawei Ascend CANN 9.x via runtime dlopen"
+keywords = ["ascend", "cann", "npu", "ffi", "inference"]
+categories = ["hardware-support", "api-bindings", "science"]
 
 [dependencies]
 libloading = "0.8"

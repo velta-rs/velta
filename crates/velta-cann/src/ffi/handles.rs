@@ -1,6 +1,6 @@
 //! Safe `pub(crate)` RAII wrappers over raw CANN runtime, memory, stream, event, and AclGraph handles.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -148,6 +148,22 @@ impl DeviceContext {
 
     pub(crate) fn probe_symbols(&self) -> SymbolReport {
         self.libs.probe_symbols()
+    }
+
+    pub(crate) fn soc_name(&self) -> Option<String> {
+        let func = self.libs.runtime.aclrt_get_soc_name?;
+        // SAFETY: `aclrtGetSocName()` takes no parameters and returns a static NUL-terminated
+        // C string owned by `libascendcl.so`, or null if unavailable.
+        let ptr = unsafe { func() };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is a non-null NUL-terminated static C string from AscendCL.
+        let name = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        (!name.is_empty()).then_some(name)
     }
 
     pub(crate) fn create_stream(self: &Arc<Self>) -> CannResult<RawStream> {

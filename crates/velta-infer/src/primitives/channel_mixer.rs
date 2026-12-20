@@ -50,21 +50,123 @@ impl ExpertPlacement {
     }
 }
 
+/// Unified channel mixer abstraction across dense Transformers, Sparse MoE models,
+/// and interleaved Mamba-2 / Attention / MoE blocks (e.g., Nemotron-H where some layers
+/// have no FFN at all).
+#[derive(Clone)]
+pub enum ChannelMixer {
+    /// No channel mixer on this layer (returns zeros so residual `h + 0 = h` is an exact identity).
+    None,
+    /// Dense SwiGLU feed-forward network.
+    Dense(Box<SwiGluMlp>),
+    /// Sparse Mixture-of-Experts with optional shared expert, sigmoid gate, aux-loss-free bias, and offloading.
+    SparseMoe(Box<SparseMoe>),
+}
+
+impl ChannelMixer {
+    pub fn is_none(&self) -> bool {
+        matches!(self, ChannelMixer::None)
+    }
+
+    pub fn forward(&self, backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendTensor> {
+        match self {
+            ChannelMixer::None => backend.zeros(x.shape(), x.dtype()),
+            ChannelMixer::Dense(mlp) => mlp.forward(backend, x),
+            ChannelMixer::SparseMoe(moe) => moe.forward(backend, x),
+        }
+    }
+}
+
 /// Sparse Mixture-of-Experts (MoE) channel mixer supporting:
 /// - On-NPU `aclnnMoeGatingTopKSoftmaxV2` routing (downloading ONLY tiny `[S, top_k]` routing table),
+/// - Aux-loss-free score correction bias (`router_bias`, DeepSeek-V3 / Nemotron-H standard),
+/// - Always-active `shared_expert` with optional scalar `shared_expert_gate` (`sigmoid(x @ w) * shared_out`),
 /// - Per-expert token batching during Prefill (each active expert runs at most once per prefill),
 /// - Dual-stream double-buffered async PCIe prefetching for cold experts in page-locked Host RAM.
 #[derive(Clone)]
 pub struct SparseMoe {
     pub router: LinearWeight,
     pub experts: Vec<ExpertPlacement>,
-    pub shared_expert: Option<SwiGluMlp>,
+    pub shared_expert: Option<Box<SwiGluMlp>>,
     pub shared_expert_gate: Option<LinearWeight>,
+    /// Aux-loss-free score correction bias (`len == experts.len()`): added to routing probabilities
+    /// strictly for top-K expert selection while retaining original unbiased probabilities for weighting.
+    pub router_bias: Option<Vec<f32>>,
     pub top_k: usize,
     pub norm_topk_prob: bool,
     /// When `true`, forces synchronous H2D transfer baseline (zero overlap) for A/B benchmarking.
     pub sync_offload: bool,
     pub telemetry: Arc<OffloadTelemetry>,
+}
+
+/// Aux-loss-free top-K routing (DeepSeek-V3 / Nemotron-H standard):
+/// 1. Computes unbiased softmax probabilities `p = softmax(logits)` in `f64`.
+/// 2. Selects top-`k` experts by descending biased score `p[e] + bias[e]` (tie-breaking by smaller `e`).
+/// 3. Weights selected experts strictly by their original unbiased probabilities `p[e]`
+///    (optionally renormalized to sum to `1.0` when `norm_topk_prob == true`).
+pub fn route_with_score_bias(
+    logits: &[f32],
+    seq_len: usize,
+    num_experts: usize,
+    top_k: usize,
+    norm_topk_prob: bool,
+    bias: &[f32],
+) -> InferResult<Vec<Vec<(usize, f32)>>> {
+    if logits.len() != seq_len * num_experts {
+        return Err(InferError::Shape(format!(
+            "route_with_score_bias logits len {} != {seq_len} * {num_experts}",
+            logits.len()
+        )));
+    }
+    if bias.len() != num_experts {
+        return Err(InferError::Shape(format!(
+            "route_with_score_bias bias len {} != num_experts {num_experts}",
+            bias.len()
+        )));
+    }
+    let k = top_k.min(num_experts);
+    let mut out = Vec::with_capacity(seq_len);
+    for r in 0..seq_len {
+        let row = &logits[r * num_experts..(r + 1) * num_experts];
+        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mut probs = vec![0.0f64; num_experts];
+        let mut sum_exp = 0.0f64;
+        for (e, &v) in row.iter().enumerate() {
+            let p = ((v as f64) - max_v).exp();
+            probs[e] = p;
+            sum_exp += p;
+        }
+        let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+        for p in &mut probs {
+            *p *= inv_sum;
+        }
+
+        // Rank by biased score `probs[e] + bias[e]` while preserving original `probs[e]` for weighting.
+        let mut ranked: Vec<(usize, f64)> = probs
+            .iter()
+            .enumerate()
+            .map(|(e, &p)| (e, p + (bias[e] as f64)))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut selected: Vec<(usize, f32)> = Vec::with_capacity(k);
+        let mut sel_sum = 0.0f64;
+        for &(e, _) in ranked.iter().take(k) {
+            sel_sum += probs[e];
+            selected.push((e, probs[e] as f32));
+        }
+        if norm_topk_prob && sel_sum > 0.0 {
+            for (_, w) in &mut selected {
+                *w = ((*w as f64) / sel_sum) as f32;
+            }
+        }
+        out.push(selected);
+    }
+    Ok(out)
 }
 
 impl SparseMoe {
@@ -83,11 +185,20 @@ impl SparseMoe {
         }
 
         let router_logits = self.router.forward(backend, x)?;
-        let routing = backend.moe_topk_gating(
-            &router_logits,
-            self.top_k.min(num_experts),
-            self.norm_topk_prob,
-        )?;
+        let eff_top_k = self.top_k.min(num_experts);
+        let routing = if let Some(ref bias) = self.router_bias {
+            let logits_f32 = backend.download(&router_logits)?.to_f32_vec()?;
+            route_with_score_bias(
+                &logits_f32,
+                seq_len,
+                num_experts,
+                eff_top_k,
+                self.norm_topk_prob,
+                bias,
+            )?
+        } else {
+            backend.moe_topk_gating(&router_logits, eff_top_k, self.norm_topk_prob)?
+        };
 
         // Group token assignments per expert so each active expert executes at most once
         // (batched across all tokens routed to it during prefill; single-token during decode).
@@ -357,6 +468,7 @@ mod tests {
             experts: res_experts,
             shared_expert: None,
             shared_expert_gate: None,
+            router_bias: None,
             top_k: 3,
             norm_topk_prob: true,
             sync_offload: false,
@@ -368,6 +480,7 @@ mod tests {
             experts: mix_experts.clone(),
             shared_expert: None,
             shared_expert_gate: None,
+            router_bias: None,
             top_k: 3,
             norm_topk_prob: true,
             sync_offload: false,
@@ -379,6 +492,7 @@ mod tests {
             experts: mix_experts,
             shared_expert: None,
             shared_expert_gate: None,
+            router_bias: None,
             top_k: 3,
             norm_topk_prob: true,
             sync_offload: true,
@@ -402,5 +516,181 @@ mod tests {
         assert!(hits_a > 0 && bytes_a > 0);
         assert_eq!(hits_a, hits_s);
         assert_eq!(bytes_a, bytes_s);
+    }
+
+    #[test]
+    fn sparse_moe_shared_expert_gate_router_bias_and_channel_mixer_exact_parity() {
+        let b = CpuMockBackend::new(DType::F32);
+        let hidden = 8usize;
+        let inter = 12usize;
+        let shared_inter = 10usize;
+        let num_experts = 4usize;
+        let seq_len = 3usize;
+
+        let router_w = det_host(vec![hidden, num_experts], 101, 0.5);
+        let router = LinearWeight::dense(
+            b.upload_weight(&router_w).unwrap(),
+            hidden,
+            num_experts,
+            None,
+        );
+
+        let mut expert_mlps = Vec::new();
+        let mut placements = Vec::new();
+        for e in 0..num_experts {
+            let seed = 200 + (e as u64) * 17;
+            let mlp = SwiGluMlp {
+                gate_proj: LinearWeight::dense(
+                    b.upload_weight(&det_host(vec![hidden, inter], seed + 1, 0.3))
+                        .unwrap(),
+                    hidden,
+                    inter,
+                    None,
+                ),
+                up_proj: LinearWeight::dense(
+                    b.upload_weight(&det_host(vec![hidden, inter], seed + 2, 0.3))
+                        .unwrap(),
+                    hidden,
+                    inter,
+                    None,
+                ),
+                down_proj: LinearWeight::dense(
+                    b.upload_weight(&det_host(vec![inter, hidden], seed + 3, 0.3))
+                        .unwrap(),
+                    inter,
+                    hidden,
+                    None,
+                ),
+            };
+            placements.push(ExpertPlacement::Resident(mlp.clone()));
+            expert_mlps.push(mlp);
+        }
+
+        let shared_mlp = SwiGluMlp {
+            gate_proj: LinearWeight::dense(
+                b.upload_weight(&det_host(vec![hidden, shared_inter], 501, 0.3))
+                    .unwrap(),
+                hidden,
+                shared_inter,
+                None,
+            ),
+            up_proj: LinearWeight::dense(
+                b.upload_weight(&det_host(vec![hidden, shared_inter], 502, 0.3))
+                    .unwrap(),
+                hidden,
+                shared_inter,
+                None,
+            ),
+            down_proj: LinearWeight::dense(
+                b.upload_weight(&det_host(vec![shared_inter, hidden], 503, 0.3))
+                    .unwrap(),
+                shared_inter,
+                hidden,
+                None,
+            ),
+        };
+        let shared_gate_w = det_host(vec![hidden, 1], 504, 0.6);
+        let shared_gate =
+            LinearWeight::dense(b.upload_weight(&shared_gate_w).unwrap(), hidden, 1, None);
+
+        // Strong bias on expert 3 forces expert 3 into top-2 selection, while weighting still uses
+        // the original unbiased softmax probability `probs[3]`!
+        let router_bias = vec![0.0f32, 0.0, 0.0, 2.0];
+
+        let moe = SparseMoe {
+            router: router.clone(),
+            experts: placements,
+            shared_expert: Some(Box::new(shared_mlp.clone())),
+            shared_expert_gate: Some(shared_gate.clone()),
+            router_bias: Some(router_bias.clone()),
+            top_k: 2,
+            norm_topk_prob: true,
+            sync_offload: false,
+            telemetry: Arc::new(OffloadTelemetry::new()),
+        };
+
+        let x_host = det_host(vec![seq_len, hidden], 777, 0.6);
+        let x = b.upload(&x_host).unwrap();
+
+        // Execute via unified ChannelMixer::SparseMoe
+        let mixer_moe = ChannelMixer::SparseMoe(Box::new(moe));
+        let y_actual = b
+            .download(&mixer_moe.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        // Independent manual FP32/FP64 reference:
+        let logits = b
+            .download(&router.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let routing = route_with_score_bias(&logits, seq_len, num_experts, 2, true, &router_bias).unwrap();
+        // Verify expert 3 was indeed promoted to rank 0 for every token by router_bias
+        for tok_routes in &routing {
+            assert_eq!(tok_routes[0].0, 3);
+            let sum_w: f32 = tok_routes.iter().map(|&(_, w)| w).sum();
+            assert!((sum_w - 1.0).abs() < 1e-6);
+        }
+
+        let mut expert_outs = Vec::new();
+        for mlp in &expert_mlps {
+            expert_outs.push(
+                b.download(&mlp.forward(&b, &x).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap(),
+            );
+        }
+        let shared_raw = b
+            .download(&shared_mlp.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let gate_raw = b
+            .download(&shared_gate.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        let mut y_ref = vec![0.0f32; seq_len * hidden];
+        for t in 0..seq_len {
+            let gate_sig = 1.0f32 / (1.0f32 + (-gate_raw[t]).exp());
+            for h in 0..hidden {
+                let mut acc = 0.0f32;
+                for &(e_id, w) in &routing[t] {
+                    acc += w * expert_outs[e_id][t * hidden + h];
+                }
+                acc += gate_sig * shared_raw[t * hidden + h];
+                y_ref[t * hidden + h] = acc;
+            }
+        }
+
+        assert!(
+            max_abs_err(&y_actual, &y_ref) < 1e-5,
+            "shared+gate+bias max_abs_err={}",
+            max_abs_err(&y_actual, &y_ref)
+        );
+        assert!(cosine_similarity(&y_actual, &y_ref) > 0.999999);
+
+        // Verify ChannelMixer::None returns exact zeros and ChannelMixer::Dense matches SwiGluMlp
+        let mixer_none = ChannelMixer::None;
+        assert!(mixer_none.is_none());
+        let y_none = b
+            .download(&mixer_none.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(y_none.iter().all(|&v| v == 0.0));
+
+        let mixer_dense = ChannelMixer::Dense(Box::new(shared_mlp));
+        assert!(!mixer_dense.is_none());
+        let y_dense = b
+            .download(&mixer_dense.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(max_abs_err(&y_dense, &shared_raw), 0.0);
     }
 }

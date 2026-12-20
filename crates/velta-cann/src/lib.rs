@@ -25,8 +25,8 @@ pub use arena::{WeightArena, WorkspaceArena};
 pub use error::{CannError, CannResult};
 pub use graph::{AclGraph, CaptureMode};
 pub use runtime::{
-    create_mock_buffer_for_test, CannRuntime, DType, DeviceBuffer, Event, Format, HostPinnedBuf,
-    MemInfo, Stream, SymbolReport,
+    classify_soc_family, create_mock_buffer_for_test, CannRuntime, DType, DeviceBuffer, Event,
+    Format, HardwareProfile, HostPinnedBuf, MemInfo, SocFamily, Stream, SymbolReport,
 };
 
 #[cfg(test)]

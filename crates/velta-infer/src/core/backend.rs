@@ -207,16 +207,46 @@ pub struct QuantLinearData {
     pub bias: Option<BackendTensor>,
 }
 
-/// Linear projection weight supporting dense `[K, N]` and per-group W4A16/W8A16 `[K, N]`.
+/// Boxed payload for block-wise FP8 E4M3FN linear projections (`[K, N]` `F8E4M3FN` + `[Gk, Gn]` `F32`).
+#[derive(Clone)]
+pub struct Fp8BlockLinearData {
+    /// Contiguous `[K, N]` weight matrix in `DType::F8E4M3FN`.
+    pub weight_kn: BackendTensor,
+    /// Contiguous `[ceil(K / block_k), ceil(N / block_n)]` `DType::F32` block scales (`w_hat = fp8 * scale`).
+    pub scale_kn: BackendTensor,
+    pub block_k: usize,
+    pub block_n: usize,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub bias: Option<BackendTensor>,
+}
+
+/// Boxed payload for OCP MXFP4 linear projections (`[K, N]` `F4E2M1` + `[K / group_size, N]` `F8E8M0`).
+#[derive(Clone)]
+pub struct Mxfp4LinearData {
+    /// Contiguous `[K, N]` packed 2-per-byte weight matrix in `DType::F4E2M1`.
+    pub weight_kn: BackendTensor,
+    /// Contiguous `[K / group_size, N]` exponent scale matrix in `DType::F8E8M0`.
+    pub scale_kn: BackendTensor,
+    /// Microscaling block size (OCP standard `32`).
+    pub group_size: usize,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub bias: Option<BackendTensor>,
+}
+
+/// Linear projection weight supporting dense `[K, N]`, per-group W4A16/W8A16, block FP8 E4M3FN,
+/// and OCP MXFP4 (`F4E2M1 + F8E8M0`).
 ///
-/// NOTE: Both dense and quantized 2D weights are pre-transposed from PyTorch/HF `[N, K]`
-/// into contiguous `[K, N]` during streaming weight load so `aclnnMm` and
-/// `aclnnWeightQuantBatchMatmulV2/V3` execute with peak Cube utilization and zero
-/// non-contiguous stride pitfalls.
+/// NOTE: All 2D weights are pre-transposed from PyTorch/HF `[N, K]` into contiguous `[K, N]`
+/// during streaming weight load so `aclnnMm` and quantized matmul kernels execute with peak
+/// Cube utilization and zero non-contiguous stride pitfalls.
 #[derive(Clone)]
 pub enum LinearWeight {
     Dense(Box<DenseLinearData>),
     QuantW4A16(Box<QuantLinearData>),
+    Fp8Block(Box<Fp8BlockLinearData>),
+    Mxfp4(Box<Mxfp4LinearData>),
 }
 
 impl LinearWeight {
@@ -238,6 +268,8 @@ impl LinearWeight {
         match self {
             LinearWeight::Dense(d) => d.in_features,
             LinearWeight::QuantW4A16(q) => q.in_features,
+            LinearWeight::Fp8Block(f) => f.in_features,
+            LinearWeight::Mxfp4(m) => m.in_features,
         }
     }
 
@@ -245,6 +277,8 @@ impl LinearWeight {
         match self {
             LinearWeight::Dense(d) => d.out_features,
             LinearWeight::QuantW4A16(q) => q.out_features,
+            LinearWeight::Fp8Block(f) => f.out_features,
+            LinearWeight::Mxfp4(m) => m.out_features,
         }
     }
 
@@ -259,6 +293,21 @@ impl LinearWeight {
                 q.offset.as_ref(),
                 q.group_size,
                 q.bias.as_ref(),
+            ),
+            LinearWeight::Fp8Block(f) => backend.linear_fp8_block(
+                x,
+                &f.weight_kn,
+                &f.scale_kn,
+                f.block_k,
+                f.block_n,
+                f.bias.as_ref(),
+            ),
+            LinearWeight::Mxfp4(m) => backend.linear_mxfp4(
+                x,
+                &m.weight_kn,
+                &m.scale_kn,
+                m.group_size,
+                m.bias.as_ref(),
             ),
         }
     }
@@ -282,6 +331,24 @@ pub trait OpBackend: Send + Sync {
 
     /// Returns `true` when 2D matmul weights should be pre-packed into Ascend `FractalNZ` layout.
     fn prefer_nz_weights(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when this hardware natively supports FP32 GatedDeltaRule recurrent state
+    /// (true on CPU & Ascend 950PR; false on Ascend 910B4 which requires BF16 GDN state).
+    fn supports_fp32_gdn(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` when this backend executes `LinearWeight::Fp8Block` natively without
+    /// load-time BF16 dequantization (true on CPU mock & Ascend 950PR; false on Ascend 910B4).
+    fn supports_native_fp8_block(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when this backend executes `LinearWeight::Mxfp4` natively without
+    /// load-time BF16 dequantization (true on CPU mock & Ascend 950PR; false on Ascend 910B4).
+    fn supports_native_mxfp4(&self) -> bool {
         false
     }
 
@@ -433,6 +500,31 @@ pub trait OpBackend: Send + Sync {
         weight_kn: &BackendTensor,
         scale: &BackendTensor,
         offset: Option<&BackendTensor>,
+        group_size: usize,
+        bias: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor>;
+
+    /// Block-wise FP8 E4M3FN matmul: `x [..., K]`, `weight_kn [K, N]` (`F8E4M3FN`),
+    /// `scale_kn [ceil(K/block_k), ceil(N/block_n)]` (`F32`, `w_hat = fp8 * scale`), optional `bias [N]`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_fp8_block(
+        &self,
+        x: &BackendTensor,
+        weight_kn: &BackendTensor,
+        scale_kn: &BackendTensor,
+        block_k: usize,
+        block_n: usize,
+        bias: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor>;
+
+    /// OCP MXFP4 matmul: `x [..., K]`, `weight_kn [K, N]` (`F4E2M1`), `scale_kn [K/group_size, N]`
+    /// (`F8E8M0`, `w_hat = f4e2m1 * e8m0`), optional `bias [N]`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_mxfp4(
+        &self,
+        x: &BackendTensor,
+        weight_kn: &BackendTensor,
+        scale_kn: &BackendTensor,
         group_size: usize,
         bias: Option<&BackendTensor>,
     ) -> InferResult<BackendTensor>;

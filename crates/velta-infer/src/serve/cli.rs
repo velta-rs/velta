@@ -5,17 +5,18 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::archs::{LoadOptions, LoadedModel};
+use crate::archs::{LoadOptions, LoadedModel, DEFAULT_PREFILL_CHUNK_SIZE};
 use crate::core::backend::OpBackend;
 use crate::core::cann_backend::CannBackend;
 use crate::core::cpu_mock::CpuMockBackend;
 use crate::core::tensor::{cosine_similarity, max_abs_err, DType, HostTensor};
 use crate::error::{InferError, InferResult};
 use crate::golden::{verify_against_golden, GoldenFile};
+use crate::serve::ppl::evaluate_perplexity;
 use crate::serve::sampler::{Sampler, SamplingParams};
 use crate::serve::server::{run_http_server, ServeEngine, ServeHandle, DEFAULT_MAX_CONCURRENCY};
 use crate::serve::tokenizer::{format_chatml, BpeTokenizer, ChatMessage};
-use crate::state::DEFAULT_KV_BLOCK_SIZE;
+use crate::state::{KvCacheDType, DEFAULT_KV_BLOCK_SIZE};
 use crate::weights::{
     encrypt_model_dir, is_encrypted_model_dir, load_key_from_env, ChaCha20WeightDecryptor,
     QuantConfig, QuantScheme, WeightDecryptor,
@@ -47,6 +48,23 @@ impl QuantArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum KvDTypeArg {
+    Compute,
+    Fp8,
+    I8,
+}
+
+impl KvDTypeArg {
+    pub fn to_kv_dtype(self) -> KvCacheDType {
+        match self {
+            KvDTypeArg::Compute => KvCacheDType::Compute,
+            KvDTypeArg::Fp8 => KvCacheDType::F8E4M3,
+            KvDTypeArg::I8 => KvCacheDType::I8,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "velta",
@@ -60,12 +78,60 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Probe Ascend NPU devices, HBM, CANN symbols, AclGraph, BF16 aclnnMm, and optional MXFP4
+    /// Probe Ascend NPU devices, HBM, CANN symbols, AclGraph, BF16 aclnnMm, MXFP4, and 950PR ops
     Doctor {
         #[arg(long, default_value_t = 0)]
         device: i32,
         #[arg(long, default_value_t = false)]
         mxfp4: bool,
+        #[arg(long, default_value_t = false)]
+        probe_950: bool,
+    },
+
+    /// Hardware microbenchmarks: HBM D2D bandwidth, BF16 GEMM, W4A16 decode/prefill, AclGraph replay
+    Microbench {
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        #[arg(long, default_value_t = 64)]
+        size_mb: usize,
+    },
+
+    /// Evaluate exact sliding-window cross-entropy and perplexity (PPL) on a text file or string
+    EvalPpl {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long, default_value_t = 512)]
+        stride: usize,
+        #[arg(long, default_value_t = 2048)]
+        max_seq_len: usize,
+        #[arg(long, value_enum, default_value_t = QuantArg::None)]
+        quant: QuantArg,
+        #[arg(long, default_value_t = 128)]
+        group_size: usize,
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+        #[arg(long, default_value_t = false)]
+        paged_kv: bool,
+        #[arg(long, value_enum, default_value_t = KvDTypeArg::Compute)]
+        kv_dtype: KvDTypeArg,
+        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE)]
+        prefill_chunk_size: usize,
+        #[arg(long, default_value_t = false)]
+        acl_graph: bool,
+        #[arg(long, default_value_t = false)]
+        nz: bool,
+        #[arg(long)]
+        key_env: Option<String>,
     },
 
     /// Stream-encrypt a safetensors model directory with ChaCha20-Poly1305 AEAD (key read from env)
@@ -112,6 +178,10 @@ pub enum Command {
         nz: bool,
         #[arg(long, default_value_t = false)]
         paged_kv: bool,
+        #[arg(long, value_enum, default_value_t = KvDTypeArg::Compute)]
+        kv_dtype: KvDTypeArg,
+        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE)]
+        prefill_chunk_size: usize,
         #[arg(long)]
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
@@ -144,6 +214,10 @@ pub enum Command {
         nz: bool,
         #[arg(long, default_value_t = false)]
         paged_kv: bool,
+        #[arg(long, value_enum, default_value_t = KvDTypeArg::Compute)]
+        kv_dtype: KvDTypeArg,
+        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE)]
+        prefill_chunk_size: usize,
         #[arg(long)]
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
@@ -206,6 +280,10 @@ pub enum Command {
         nz: bool,
         #[arg(long, default_value_t = false)]
         paged_kv: bool,
+        #[arg(long, value_enum, default_value_t = KvDTypeArg::Compute)]
+        kv_dtype: KvDTypeArg,
+        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE)]
+        prefill_chunk_size: usize,
         #[arg(long)]
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
@@ -244,10 +322,13 @@ fn build_quant_config(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_load_options(
     model_dir: &Path,
     use_acl_graph: bool,
     paged_kv: bool,
+    kv_dtype: KvCacheDType,
+    prefill_chunk_size: usize,
     max_hbm_gib: Option<f64>,
     sync_offload: bool,
     key_env: Option<&str>,
@@ -275,7 +356,9 @@ fn build_load_options(
         max_hbm_bytes,
         sync_offload,
         paged_kv,
+        kv_dtype,
         kv_block_size: DEFAULT_KV_BLOCK_SIZE,
+        prefill_chunk_size,
         decryptor,
     })
 }
@@ -302,7 +385,62 @@ fn create_backend(kind: BackendArg, device_id: i32, enable_nz: bool) -> InferRes
 
 pub fn run_cli(cli: Cli) -> InferResult<()> {
     match cli.command {
-        Command::Doctor { device, mxfp4 } => cmd_doctor(device, mxfp4),
+        Command::Doctor {
+            device,
+            mxfp4,
+            probe_950,
+        } => cmd_doctor(device, mxfp4, probe_950),
+        Command::Microbench {
+            backend,
+            device,
+            iters,
+            size_mb,
+        } => cmd_microbench(backend, device, iters, size_mb),
+        Command::EvalPpl {
+            model,
+            text_file,
+            text,
+            stride,
+            max_seq_len,
+            quant,
+            group_size,
+            backend,
+            device,
+            paged_kv,
+            kv_dtype,
+            prefill_chunk_size,
+            acl_graph,
+            nz,
+            key_env,
+        } => {
+            if acl_graph {
+                eprintln!(
+                    "[velta INFO] eval-ppl runs prefill windows only; skipping unused S=1 decode AclGraph capture"
+                );
+            }
+            cmd_eval_ppl(
+                &model,
+                text_file.as_deref(),
+                text.as_deref(),
+                stride,
+                max_seq_len,
+                quant,
+                group_size,
+                backend,
+                device,
+                build_load_options(
+                    &model,
+                    false,
+                    paged_kv,
+                    kv_dtype.to_kv_dtype(),
+                    prefill_chunk_size,
+                    None,
+                    false,
+                    key_env.as_deref(),
+                )?,
+                nz,
+            )
+        }
         Command::Encrypt {
             model,
             out,
@@ -325,6 +463,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             acl_graph,
             nz,
             paged_kv,
+            kv_dtype,
+            prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
             key_env,
@@ -349,6 +489,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 &model,
                 acl_graph,
                 paged_kv,
+                kv_dtype.to_kv_dtype(),
+                prefill_chunk_size,
                 max_hbm_gib,
                 sync_offload,
                 key_env.as_deref(),
@@ -367,6 +509,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             acl_graph,
             nz,
             paged_kv,
+            kv_dtype,
+            prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
             key_env,
@@ -382,6 +526,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 &model,
                 acl_graph,
                 paged_kv,
+                kv_dtype.to_kv_dtype(),
+                prefill_chunk_size,
                 max_hbm_gib,
                 sync_offload,
                 key_env.as_deref(),
@@ -413,6 +559,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 &model,
                 false,
                 paged_kv,
+                KvCacheDType::Compute,
+                DEFAULT_PREFILL_CHUNK_SIZE,
                 max_hbm_gib,
                 sync_offload,
                 key_env.as_deref(),
@@ -432,6 +580,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             acl_graph,
             nz,
             paged_kv,
+            kv_dtype,
+            prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
             key_env,
@@ -449,6 +599,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 &model,
                 acl_graph,
                 paged_kv,
+                kv_dtype.to_kv_dtype(),
+                prefill_chunk_size,
                 max_hbm_gib,
                 sync_offload,
                 key_env.as_deref(),
@@ -478,7 +630,7 @@ fn cmd_encrypt(src_dir: &Path, dst_dir: &Path, key_env: &str) -> InferResult<()>
     Ok(())
 }
 
-fn cmd_doctor(device_id: i32, probe_mxfp4: bool) -> InferResult<()> {
+fn cmd_doctor(device_id: i32, probe_mxfp4: bool, probe_950: bool) -> InferResult<()> {
     println!("=== Velta Doctor (Ascend CANN Diagnostics) ===");
     let cann = match CannBackend::new(device_id, DType::BF16) {
         Ok(b) => b,
@@ -492,8 +644,10 @@ fn cmd_doctor(device_id: i32, probe_mxfp4: bool) -> InferResult<()> {
     let dev_count = cann.runtime().device_count()?;
     let (free_b, total_b) = cann.mem_info()?;
     let report = cann.runtime().probe_symbols();
+    let profile = cann.hardware_profile();
 
     println!("Device      : {} (visible count: {dev_count})", cann.device_name());
+    println!("Profile     : {profile}");
     println!(
         "HBM Memory  : {:.1} MiB free / {:.1} MiB total",
         free_b as f64 / (1024.0 * 1024.0),
@@ -501,6 +655,35 @@ fn cmd_doctor(device_id: i32, probe_mxfp4: bool) -> InferResult<()> {
     );
     println!("AclGraph    : {}", if report.acl_graph { "SUPPORTED" } else { "NOT FOUND" });
     println!("{report}");
+
+    if probe_950 {
+        println!("--- Ascend 950PR Readiness Probe ---");
+        println!("SoC Family            : {}", profile.soc_family);
+        println!(
+            "SoC Name              : {}",
+            profile.soc_name.as_deref().unwrap_or("unknown")
+        );
+        println!(
+            "HBM Capacity          : {:.2} GiB free / {:.2} GiB total",
+            profile.hbm_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            profile.hbm_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+        println!(
+            "CANN 9.2.1 Baseline   : {}/{} ops",
+            report.available_count(),
+            report.total_count()
+        );
+        println!("supports_fp32_gdn     : {}", profile.supports_fp32_gdn_default);
+        println!("has_fp8_quant_ops     : {}", profile.has_fp8_quant_ops);
+        println!("has_mxfp4_quant_ops   : {}", profile.has_mxfp4_quant_ops);
+        println!("950PR Symbol Probes   :");
+        for (name, found) in report.probe_950_ops() {
+            println!(
+                "  {name:<32} : {}",
+                if found { "FOUND" } else { "MISSING" }
+            );
+        }
+    }
 
     // BF16 aclnnMm self-test (64x128 @ 128x64) vs CPU f64 reference
     let (m, k, n) = (64usize, 128usize, 64usize);
@@ -540,7 +723,7 @@ fn cmd_doctor(device_id: i32, probe_mxfp4: bool) -> InferResult<()> {
             "doctor BF16 aclnnMm self-test failed: cosine={cos:.6} < 0.9995"
         )));
     }
-    if probe_mxfp4 {
+    if probe_mxfp4 || probe_950 {
         match cann.probe_mxfp4() {
             Ok(()) => {
                 println!(
@@ -555,6 +738,299 @@ fn cmd_doctor(device_id: i32, probe_mxfp4: bool) -> InferResult<()> {
         }
     }
     println!("Doctor Result: PASS");
+    Ok(())
+}
+
+fn cmd_microbench(
+    backend_arg: BackendArg,
+    device: i32,
+    iters: usize,
+    size_mb: usize,
+) -> InferResult<()> {
+    if iters == 0 {
+        return Err(InferError::Config("--iters must be >= 1".into()));
+    }
+    if size_mb == 0 {
+        return Err(InferError::Config("--size-mb must be >= 1".into()));
+    }
+
+    let backend = create_backend(backend_arg, device, false)?;
+    let dt = backend.compute_dtype();
+    let dt_bytes = dt.elem_size_bytes().unwrap_or(2);
+    let is_cpu = backend.device_name().contains("CpuMock");
+
+    println!("=== Velta Hardware Microbench ===");
+    println!(
+        "Device       : {} (dtype={dt:?}, iters={iters})",
+        backend.device_name()
+    );
+
+    // 1. HBM / Device D2D Bandwidth
+    let d2d_bytes = size_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| InferError::Config("--size-mb overflow".into()))?;
+    let src = backend.zeros(&[d2d_bytes], DType::U8)?;
+    let dst = backend.alloc(&[d2d_bytes], DType::U8)?;
+    for _ in 0..2 {
+        backend.copy_slice(&dst, 0, &src, 0, d2d_bytes)?;
+    }
+    backend.sync()?;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        backend.copy_slice(&dst, 0, &src, 0, d2d_bytes)?;
+    }
+    backend.sync()?;
+    let d2d_s = t0.elapsed().as_secs_f64().max(1e-9);
+    // D2D copies read `d2d_bytes` + write `d2d_bytes` => 2x bytes traffic on HBM.
+    let d2d_gbps = (2.0 * (d2d_bytes as f64) * (iters as f64)) / d2d_s / 1e9;
+    println!(
+        "HBM D2D Copy : {size_mb} MiB x {iters} in {:.2} ms | {:.2} GB/s",
+        d2d_s * 1000.0,
+        d2d_gbps
+    );
+    drop(src);
+    drop(dst);
+    backend.sync()?;
+
+    // 2. Dense BF16/compute GEMM (chunked <= 8 iters per sync so peak temp HBM stays <= 256 MiB
+    //    and outputs remain live during timed `sync()`, keeping `aclrtFree` outside the timer!)
+    let (m_gemm, k_gemm, n_gemm) = if is_cpu {
+        (128usize, 256usize, 256usize)
+    } else {
+        (4096usize, 4096usize, 4096usize)
+    };
+    let a = backend.zeros(&[m_gemm, k_gemm], dt)?;
+    let b_w = backend.zeros(&[k_gemm, n_gemm], dt)?;
+    for _ in 0..2 {
+        let _ = backend.linear(&a, &b_w, None)?;
+    }
+    backend.sync()?;
+    let mut gemm_s = 0.0f64;
+    let mut rem = iters;
+    while rem > 0 {
+        let batch = rem.min(8);
+        let mut outs = Vec::with_capacity(batch);
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            outs.push(backend.linear(&a, &b_w, None)?);
+        }
+        backend.sync()?;
+        gemm_s += t0.elapsed().as_secs_f64();
+        drop(outs);
+        backend.sync()?;
+        rem -= batch;
+    }
+    let gemm_s = gemm_s.max(1e-9);
+    let gemm_tflops = (2.0
+        * (m_gemm as f64)
+        * (k_gemm as f64)
+        * (n_gemm as f64)
+        * (iters as f64))
+        / gemm_s
+        / 1e12;
+    println!(
+        "{dt:?} GEMM   : {m_gemm}x{k_gemm}x{n_gemm} in {:.2} ms | {:.2} TFLOPS",
+        gemm_s * 1000.0,
+        gemm_tflops
+    );
+    drop(a);
+    drop(b_w);
+    backend.sync()?;
+
+    // 3. W4A16 Decode (1xKxN) & Prefill (MxKxN)
+    let (m_pre, k_w4, n_w4, gs) = if is_cpu {
+        (32usize, 256usize, 256usize, 64usize)
+    } else {
+        (128usize, 4096usize, 4096usize, 128usize)
+    };
+    let groups = k_w4 / gs;
+    let w_i4 = backend.zeros(&[k_w4, n_w4], DType::I4)?;
+    let scale_host = HostTensor::from_f32(vec![groups, n_w4], &vec![0.05f32; groups * n_w4], dt)?;
+    let scale = backend.upload(&scale_host)?;
+
+    let x_dec = backend.zeros(&[1, k_w4], dt)?;
+    for _ in 0..2 {
+        let _ = backend.linear_w4a16(&x_dec, &w_i4, &scale, None, gs, None)?;
+    }
+    backend.sync()?;
+    let mut w4_dec_s = 0.0f64;
+    let mut rem = iters;
+    while rem > 0 {
+        let batch = rem.min(16);
+        let mut outs = Vec::with_capacity(batch);
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            outs.push(backend.linear_w4a16(&x_dec, &w_i4, &scale, None, gs, None)?);
+        }
+        backend.sync()?;
+        w4_dec_s += t0.elapsed().as_secs_f64();
+        drop(outs);
+        backend.sync()?;
+        rem -= batch;
+    }
+    let w4_dec_s = w4_dec_s.max(1e-9);
+    let eff_bytes = (k_w4 * n_w4) / 2 + groups * n_w4 * dt_bytes + (k_w4 + n_w4) * dt_bytes;
+    let w4_dec_gbps = ((eff_bytes as f64) * (iters as f64)) / w4_dec_s / 1e9;
+    println!(
+        "W4A16 Decode : 1x{k_w4}x{n_w4} (g={gs}) in {:.2} ms | {:.2} GB/s effective",
+        w4_dec_s * 1000.0,
+        w4_dec_gbps
+    );
+
+    let x_pre = backend.zeros(&[m_pre, k_w4], dt)?;
+    for _ in 0..2 {
+        let _ = backend.linear_w4a16(&x_pre, &w_i4, &scale, None, gs, None)?;
+    }
+    backend.sync()?;
+    let mut w4_pre_s = 0.0f64;
+    let mut rem = iters;
+    while rem > 0 {
+        let batch = rem.min(16);
+        let mut outs = Vec::with_capacity(batch);
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            outs.push(backend.linear_w4a16(&x_pre, &w_i4, &scale, None, gs, None)?);
+        }
+        backend.sync()?;
+        w4_pre_s += t0.elapsed().as_secs_f64();
+        drop(outs);
+        backend.sync()?;
+        rem -= batch;
+    }
+    let w4_pre_s = w4_pre_s.max(1e-9);
+    let w4_pre_tflops = (2.0
+        * (m_pre as f64)
+        * (k_w4 as f64)
+        * (n_w4 as f64)
+        * (iters as f64))
+        / w4_pre_s
+        / 1e12;
+    println!(
+        "W4A16 Prefill: {m_pre}x{k_w4}x{n_w4} (g={gs}) in {:.2} ms | {:.2} TFLOPS",
+        w4_pre_s * 1000.0,
+        w4_pre_tflops
+    );
+    drop(x_dec);
+    drop(x_pre);
+    drop(w_i4);
+    drop(scale);
+    backend.sync()?;
+
+    // 4. AclGraph Capture + Replay Overhead
+    if backend.supports_graph_capture() {
+        let dim = 1024usize;
+        let g_a = backend.zeros(&[1, dim], dt)?;
+        let g_b = backend.zeros(&[1, dim], dt)?;
+        let g_out = backend.alloc(&[1, dim], dt)?;
+        // Warmup 1 eager step before capture
+        let sum = backend.add(&g_a, &g_b)?;
+        backend.copy_slice(&g_out, 0, &sum, 0, dim)?;
+        backend.sync()?;
+
+        let mut body = || -> InferResult<()> {
+            let s = backend.add(&g_a, &g_b)?;
+            backend.copy_slice(&g_out, 0, &s, 0, dim)?;
+            Ok(())
+        };
+        let t_cap = Instant::now();
+        let captured = backend.capture_graph(&mut body)?;
+        let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+        if let Some(graph) = captured {
+            let replay_iters = (iters * 10).max(100);
+            for _ in 0..2 {
+                backend.execute_graph(&graph)?;
+            }
+            backend.sync()?;
+            let t_rep = Instant::now();
+            for _ in 0..replay_iters {
+                backend.execute_graph(&graph)?;
+            }
+            backend.sync()?;
+            let rep_us = (t_rep.elapsed().as_secs_f64() * 1e6) / (replay_iters as f64);
+            println!(
+                "AclGraph     : capture={cap_ms:.2} ms | replay={rep_us:.2} us/graph ({replay_iters} iters)"
+            );
+        } else {
+            println!("AclGraph     : capture returned None (Eager fallback)");
+        }
+        backend.sync()?;
+    } else {
+        println!("AclGraph     : UNSUPPORTED on {}", backend.device_name());
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_eval_ppl(
+    model_dir: &Path,
+    text_file: Option<&Path>,
+    text_inline: Option<&str>,
+    stride: usize,
+    max_seq_len: usize,
+    quant: QuantArg,
+    group_size: usize,
+    backend_arg: BackendArg,
+    device: i32,
+    load_opts: LoadOptions,
+    nz: bool,
+) -> InferResult<()> {
+    let input_text = match (text_file, text_inline) {
+        (Some(path), None) => std::fs::read_to_string(path).map_err(|e| {
+            InferError::Runtime(format!(
+                "failed to read --text-file {}: {e}",
+                path.display()
+            ))
+        })?,
+        (None, Some(s)) => s.to_string(),
+        (Some(_), Some(_)) => {
+            return Err(InferError::Config(
+                "specify either --text-file or --text, not both".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(InferError::Config(
+                "eval-ppl requires either --text-file <PATH> or --text <STRING>".into(),
+            ));
+        }
+    };
+
+    let tokenizer = BpeTokenizer::from_model_dir(model_dir)?;
+    let tokens = tokenizer.encode(&input_text)?;
+    if tokens.len() < 2 {
+        return Err(InferError::Runtime(format!(
+            "eval-ppl input tokenized to only {} token(s); need >= 2",
+            tokens.len()
+        )));
+    }
+
+    let backend = create_backend(backend_arg, device, nz)?;
+    let quant_cfg = build_quant_config(model_dir, quant, group_size, load_opts.decryptor.is_some());
+    let t_load = Instant::now();
+    let model = LoadedModel::load_with_options(
+        model_dir,
+        backend.as_ref(),
+        &quant_cfg,
+        max_seq_len,
+        &load_opts,
+    )?;
+    backend.sync()?;
+    let load_s = t_load.elapsed().as_secs_f64();
+
+    let rep = evaluate_perplexity(&model, backend.as_ref(), &tokens, max_seq_len, stride)?;
+
+    println!("=== Velta Perplexity Evaluation ===");
+    println!("Device       : {}", backend.device_name());
+    println!("Load time    : {load_s:.2} s");
+    println!(
+        "Input tokens : {} (max_seq_len={max_seq_len}, stride={stride}, windows={})",
+        tokens.len(),
+        rep.windows
+    );
+    println!("tokens       : {}", rep.tokens_evaluated);
+    println!("mean_nll     : {:.6}", rep.mean_nll);
+    println!("ppl          : {:.4}", rep.ppl);
+    println!("elapsed_s    : {:.2}", rep.elapsed_s);
     Ok(())
 }
 
@@ -729,7 +1205,12 @@ fn cmd_bench(
     println!("AclGraph     : {}", model.acl_graph_stats());
     println!(
         "KV Cache     : {}",
-        if load_opts.paged_kv {
+        if load_opts.kv_dtype != KvCacheDType::Compute {
+            format!(
+                "QuantizedPaged (dtype={:?}, block_size={})",
+                load_opts.kv_dtype, load_opts.kv_block_size
+            )
+        } else if load_opts.paged_kv {
             format!("Paged (block_size={})", load_opts.kv_block_size)
         } else {
             "Contiguous BNSD".into()
@@ -861,4 +1342,98 @@ fn cmd_serve(
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_http_server(host, port, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_stage_b_subcommands() {
+        let doc = Cli::try_parse_from(["velta", "doctor", "--probe-950"]).unwrap();
+        assert!(matches!(
+            doc.command,
+            Command::Doctor {
+                probe_950: true,
+                ..
+            }
+        ));
+
+        let mb = Cli::try_parse_from([
+            "velta",
+            "microbench",
+            "--backend",
+            "cpu",
+            "--iters",
+            "3",
+            "--size-mb",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mb.command,
+            Command::Microbench {
+                iters: 3,
+                size_mb: 2,
+                ..
+            }
+        ));
+
+        let ppl = Cli::try_parse_from([
+            "velta",
+            "eval-ppl",
+            "--model",
+            "/tmp/m",
+            "--text",
+            "hello world",
+            "--stride",
+            "256",
+            "--max-seq-len",
+            "1024",
+            "--paged-kv",
+            "--acl-graph",
+            "--nz",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ppl.command,
+            Command::EvalPpl {
+                stride: 256,
+                max_seq_len: 1024,
+                paged_kv: true,
+                acl_graph: true,
+                nz: true,
+                ..
+            }
+        ));
+
+        let run_c = Cli::try_parse_from([
+            "velta",
+            "run",
+            "--model",
+            "/tmp/m",
+            "--prompt",
+            "hi",
+            "--kv-dtype",
+            "fp8",
+            "--prefill-chunk-size",
+            "512",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_c.command,
+            Command::Run {
+                kv_dtype: KvDTypeArg::Fp8,
+                prefill_chunk_size: 512,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn microbench_runs_cleanly_on_cpu_mock() {
+        cmd_microbench(BackendArg::Cpu, 0, 2, 1).unwrap();
+        assert!(cmd_microbench(BackendArg::Cpu, 0, 0, 1).is_err());
+        assert!(cmd_microbench(BackendArg::Cpu, 0, 1, 0).is_err());
+    }
 }

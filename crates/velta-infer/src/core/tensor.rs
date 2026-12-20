@@ -18,6 +18,8 @@ pub enum DType {
     F8E8M0,
     /// Native packed 4-bit MXFP4 float (`ACL_FLOAT4_E2M1 = 40`, 2 elements per byte).
     F4E2M1,
+    /// IEEE/OCP 8-bit floating point E4M3FN (`ACL_FLOAT8_E4M3FN = 36`, 1 byte per element).
+    F8E4M3FN,
 }
 
 impl DType {
@@ -25,7 +27,7 @@ impl DType {
     pub fn byte_len(self, num_elems: usize) -> usize {
         match self {
             DType::I4 | DType::F4E2M1 => num_elems.div_ceil(2),
-            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => num_elems,
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => num_elems,
             DType::BF16 | DType::F16 => num_elems * 2,
             DType::F32 | DType::I32 => num_elems * 4,
             DType::I64 => num_elems * 8,
@@ -36,7 +38,7 @@ impl DType {
     pub fn elem_size_bytes(self) -> Option<usize> {
         match self {
             DType::I4 | DType::F4E2M1 => None,
-            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => Some(1),
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => Some(1),
             DType::BF16 | DType::F16 => Some(2),
             DType::F32 | DType::I32 => Some(4),
             DType::I64 => Some(8),
@@ -54,6 +56,7 @@ impl DType {
             "BOOL" => Ok(DType::Bool),
             "I32" => Ok(DType::I32),
             "I64" => Ok(DType::I64),
+            "F8_E4M3" | "F8_E4M3FN" => Ok(DType::F8E4M3FN),
             other => Err(InferError::DType(format!(
                 "unsupported safetensors dtype: {other}"
             ))),
@@ -71,6 +74,7 @@ impl DType {
             DType::Bool => Ok("BOOL"),
             DType::I32 => Ok("I32"),
             DType::I64 => Ok("I64"),
+            DType::F8E4M3FN => Ok("F8_E4M3"),
             DType::I4 | DType::F8E8M0 | DType::F4E2M1 => Err(InferError::DType(format!(
                 "{self:?} cannot be serialized directly as safetensors dtype"
             ))),
@@ -91,6 +95,7 @@ impl DType {
             DType::I4 => velta_cann::DType::I4,
             DType::F8E8M0 => velta_cann::DType::F8E8M0,
             DType::F4E2M1 => velta_cann::DType::F4E2M1,
+            DType::F8E4M3FN => velta_cann::DType::F8E4M3FN,
         }
     }
 
@@ -108,6 +113,7 @@ impl DType {
             velta_cann::DType::I4 => Ok(DType::I4),
             velta_cann::DType::F8E8M0 => Ok(DType::F8E8M0),
             velta_cann::DType::F4E2M1 => Ok(DType::F4E2M1),
+            velta_cann::DType::F8E4M3FN => Ok(DType::F8E4M3FN),
         }
     }
 
@@ -125,6 +131,7 @@ impl DType {
             DType::Bool => 8,
             DType::F8E8M0 => 9,
             DType::F4E2M1 => 10,
+            DType::F8E4M3FN => 11,
         }
     }
 
@@ -141,6 +148,7 @@ impl DType {
             8 => Ok(DType::Bool),
             9 => Ok(DType::F8E8M0),
             10 => Ok(DType::F4E2M1),
+            11 => Ok(DType::F8E4M3FN),
             _ => Err(InferError::DType(format!("invalid dtype tag: {tag}"))),
         }
     }
@@ -151,6 +159,7 @@ impl DType {
         match self {
             DType::BF16 => bf16::from_f32(v).to_f32(),
             DType::F16 => f16::from_f32(v).to_f32(),
+            DType::F8E4M3FN => f8e4m3fn_to_f32(f32_to_f8e4m3fn(v)),
             _ => v,
         }
     }
@@ -255,6 +264,21 @@ impl HostTensor {
                 let mut out = Vec::with_capacity(elems * 2);
                 for &v in values {
                     out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+                }
+                out
+            }
+            DType::F8E4M3FN => values.iter().map(|&v| f32_to_f8e4m3fn(v)).collect(),
+            DType::F8E8M0 => values.iter().map(|&v| f32_to_e8m0(v)).collect(),
+            DType::F4E2M1 => {
+                let mut out = vec![0u8; elems.div_ceil(2)];
+                for i in (0..elems).step_by(2) {
+                    let lo = f32_to_f4e2m1(values[i]);
+                    let hi = if i + 1 < elems {
+                        f32_to_f4e2m1(values[i + 1])
+                    } else {
+                        0
+                    };
+                    out[i / 2] = pack_f4e2m1_pair(lo, hi);
                 }
                 out
             }
@@ -400,10 +424,17 @@ impl HostTensor {
                 }
                 Ok(out)
             }
-            DType::F8E8M0 | DType::F4E2M1 => Err(InferError::DType(format!(
-                "to_f32_vec does not decode raw MXFP4/E8M0 dtype {:?}",
-                self.dtype
-            ))),
+            DType::F8E4M3FN => Ok(self.data.iter().map(|&b| f8e4m3fn_to_f32(b)).collect()),
+            DType::F8E8M0 => Ok(self.data.iter().map(|&b| e8m0_to_f32(b)).collect()),
+            DType::F4E2M1 => {
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let (lo, hi) = unpack_f4e2m1_pair(self.data[i / 2]);
+                    let nib = if i.is_multiple_of(2) { lo } else { hi };
+                    out.push(f4e2m1_to_f32(nib));
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -525,6 +556,201 @@ pub fn pack_signed_i4(a: i8, b: i8) -> u8 {
     lo | (hi << 4)
 }
 
+/// Exact OCP/IEEE FP8 E4M3FN (`1 sign | 4 exp (bias=7) | 3 mantissa`, no Inf, `0x7F`/`0xFF` NaN) -> `f32`.
+#[inline]
+pub fn f8e4m3fn_to_f32(b: u8) -> f32 {
+    let sign = (b >> 7) & 1;
+    let exp = (b >> 3) & 0x0F;
+    let mant = b & 0x07;
+    if exp == 15 && mant == 7 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return if sign == 1 { -0.0 } else { 0.0 };
+        }
+        // Subnormal: (-1)^sign * 2^(-6) * (mant / 8) = (-1)^sign * mant * 2^(-9)
+        let v = (mant as f32) * (1.0 / 512.0);
+        return if sign == 1 { -v } else { v };
+    }
+    let f32_bits = ((sign as u32) << 31) | (((exp as u32) + 120) << 23) | ((mant as u32) << 20);
+    f32::from_bits(f32_bits)
+}
+
+/// Exact `f32` -> OCP/IEEE FP8 E4M3FN (`round-to-nearest-even`, saturating finite overflow/Inf to `±448.0`, NaN -> `0x7F`/`0xFF`).
+#[inline]
+pub fn f32_to_f8e4m3fn(v: f32) -> u8 {
+    let bits = v.to_bits();
+    let sign_bit = ((bits >> 24) & 0x80) as u8;
+    if v.is_nan() {
+        return sign_bit | 0x7F;
+    }
+    let abs_v = v.abs();
+    if abs_v == 0.0 {
+        return sign_bit;
+    }
+    if abs_v >= 448.0 {
+        return sign_bit | 0x7E;
+    }
+    // Subnormal range: abs_v < 2^(-6) = 0.015625
+    if abs_v < 0.015625 {
+        let scaled = abs_v * 512.0; // in (0.0, 8.0)
+        let q = scaled.round_ties_even() as u8;
+        if q >= 8 {
+            return sign_bit | 0x08; // rounded up to minimum normal (exp=1, mant=0)
+        }
+        return sign_bit | q;
+    }
+    // Normal range: 2^(-6) <= abs_v < 448.0
+    let f_exp = (((bits >> 23) & 0xFF) as i32) - 127; // -6..=8
+    let f_mant = bits & 0x007F_FFFF;
+    let m3 = f_mant >> 20;
+    let rem = f_mant & 0x000F_FFFF;
+    let round_up = rem > 0x0008_0000 || (rem == 0x0008_0000 && (m3 & 1) == 1);
+    let mut e = (f_exp + 7) as u8;
+    let mut m = (m3 as u8) + u8::from(round_up);
+    if m == 8 {
+        m = 0;
+        e += 1;
+    }
+    if e > 15 || (e == 15 && m >= 7) {
+        sign_bit | 0x7E
+    } else {
+        sign_bit | (e << 3) | m
+    }
+}
+
+/// Exact 16-entry OCP MXFP4 (`E2M1`) lookup table.
+const F4E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Exact OCP MXFP4 `E2M1` 4-bit nibble -> `f32`.
+#[inline]
+pub fn f4e2m1_to_f32(nibble: u8) -> f32 {
+    F4E2M1_LUT[(nibble & 0x0F) as usize]
+}
+
+/// Exact `f32` -> OCP MXFP4 `E2M1` 4-bit nibble (`round-to-nearest-even`, saturating to `±6.0`).
+#[inline]
+pub fn f32_to_f4e2m1(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0;
+    }
+    let sign = if v.is_sign_negative() { 0x08u8 } else { 0x00u8 };
+    let a = v.abs();
+    // Exact ties-to-even boundaries between [0.0(0), 0.5(1), 1.0(2), 1.5(3), 2.0(4), 3.0(5), 4.0(6), 6.0(7)]
+    let code = if a <= 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a <= 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a <= 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a <= 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | code
+}
+
+/// Pack two 4-bit `F4E2M1` nibbles into one byte (low nibble = `lo`, high nibble = `hi`).
+#[inline]
+pub fn pack_f4e2m1_pair(lo: u8, hi: u8) -> u8 {
+    (lo & 0x0F) | ((hi & 0x0F) << 4)
+}
+
+/// Unpack one byte into `(low_nibble, high_nibble)` `F4E2M1` codes.
+#[inline]
+pub fn unpack_f4e2m1_pair(byte: u8) -> (u8, u8) {
+    (byte & 0x0F, (byte >> 4) & 0x0F)
+}
+
+/// Exact OCP MX `E8M0` unsigned exponent scale (bias = 127, `0xFF` = NaN) -> `f32`.
+#[inline]
+pub fn e8m0_to_f32(b: u8) -> f32 {
+    if b == 0xFF {
+        return f32::NAN;
+    }
+    if b == 0 {
+        // 2^(-127) exact IEEE f32 subnormal
+        return f32::from_bits(0x0040_0000);
+    }
+    f32::from_bits((b as u32) << 23)
+}
+
+/// Exact `f32` -> OCP MX `E8M0` unsigned exponent scale (nearest power of 2, bias = 127, `0xFF` = NaN).
+#[inline]
+pub fn f32_to_e8m0(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0xFF;
+    }
+    let a = v.abs();
+    if a == 0.0 {
+        return 0x00;
+    }
+    if a.is_infinite() {
+        return 0xFE;
+    }
+    let bits = a.to_bits();
+    let raw_exp = (bits >> 23) & 0xFF;
+    let mant = bits & 0x007F_FFFF;
+    if raw_exp == 0 {
+        // f32 subnormals have value `mant * 2^-149`.
+        // `e8m0=0x00` is `2^-127` (`mant = 0x0040_0000`), `e8m0=0x01` is `2^-126` (`raw_exp = 1`).
+        // Geometric midpoint `2^-127 * sqrt(2)` corresponds to `mant = 4194304 * sqrt(2) = 5931641.6` -> `0x005A_827A`.
+        return if mant >= 0x005A_827A { 0x01 } else { 0x00 };
+    }
+    if raw_exp >= 254 {
+        return 0xFE;
+    }
+    // Nearest power-of-2 threshold: sqrt(2) - 1 = 0.41421356 -> 0x0035_04F3 in 23-bit mantissa.
+    if mant >= 0x0035_04F3 {
+        ((raw_exp + 1).min(254)) as u8
+    } else {
+        raw_exp as u8
+    }
+}
+
+/// Exact `f32` -> OCP MX `E8M0` ceiling power-of-2 scale (`2^(e-127) >= |v|`, bias = 127, `0xFF` = NaN).
+///
+/// Preferred when computing shared MXFP4 block scales from `max_abs / 6.0` so peak group values
+/// never clip against the `±6.0` E2M1 ceiling.
+#[inline]
+pub fn f32_to_e8m0_ceil(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0xFF;
+    }
+    let a = v.abs();
+    if a == 0.0 {
+        return 0x00;
+    }
+    if a.is_infinite() {
+        return 0xFE;
+    }
+    let bits = a.to_bits();
+    let raw_exp = (bits >> 23) & 0xFF;
+    let mant = bits & 0x007F_FFFF;
+    if raw_exp == 0 {
+        // `2^-127` is `mant = 0x0040_0000`; anything strictly above needs `2^-126` (`0x01`).
+        return if mant > 0x0040_0000 { 0x01 } else { 0x00 };
+    }
+    if raw_exp >= 254 {
+        return 0xFE;
+    }
+    if mant > 0 {
+        ((raw_exp + 1).min(254)) as u8
+    } else {
+        raw_exp as u8
+    }
+}
+
 /// High-precision `f64` cosine similarity between two equal-length `f32` slices.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
@@ -621,5 +847,102 @@ mod tests {
                 assert_eq!(unpack_signed_i4(p >> 4), b);
             }
         }
+    }
+
+    #[test]
+    fn fp8_e4m3fn_exact_roundtrip_all_256_and_specials() {
+        // Special values
+        assert_eq!(f8e4m3fn_to_f32(0x00), 0.0);
+        assert!(f8e4m3fn_to_f32(0x00).is_sign_positive());
+        assert_eq!(f8e4m3fn_to_f32(0x80), 0.0);
+        assert!(f8e4m3fn_to_f32(0x80).is_sign_negative());
+        assert_eq!(f8e4m3fn_to_f32(0x7E), 448.0);
+        assert_eq!(f8e4m3fn_to_f32(0xFE), -448.0);
+        assert!(f8e4m3fn_to_f32(0x7F).is_nan());
+        assert!(f8e4m3fn_to_f32(0xFF).is_nan());
+        assert_eq!(f8e4m3fn_to_f32(0x01), 1.0 / 512.0); // min subnormal
+        assert_eq!(f8e4m3fn_to_f32(0x07), 7.0 / 512.0); // max subnormal
+        assert_eq!(f8e4m3fn_to_f32(0x08), 1.0 / 64.0); // min normal
+        assert_eq!(f8e4m3fn_to_f32(0x38), 1.0);
+
+        // Overflow saturates cleanly to ±448.0 (no Inf in E4M3FN)
+        assert_eq!(f32_to_f8e4m3fn(500.0), 0x7E);
+        assert_eq!(f32_to_f8e4m3fn(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_f8e4m3fn(-1000.0), 0xFE);
+        assert_eq!(f32_to_f8e4m3fn(f32::NEG_INFINITY), 0xFE);
+        assert_eq!(f32_to_f8e4m3fn(f32::NAN) & 0x7F, 0x7F);
+
+        // Exhaustive bit-exact roundtrip across ALL 254 non-NaN encodings!
+        for b in 0u8..=255 {
+            if (b & 0x7F) == 0x7F {
+                assert!(f8e4m3fn_to_f32(b).is_nan());
+            } else {
+                let v = f8e4m3fn_to_f32(b);
+                let back = f32_to_f8e4m3fn(v);
+                assert_eq!(back, b, "FP8 E4M3FN roundtrip failed for 0x{b:02X} (v={v})");
+            }
+        }
+
+        // HostTensor + safetensors dtype tag roundtrip
+        assert_eq!(DType::from_safetensors("F8_E4M3").unwrap(), DType::F8E4M3FN);
+        assert_eq!(DType::F8E4M3FN.to_safetensors().unwrap(), "F8_E4M3");
+        let vals = vec![-448.0, -1.5, -0.001953125, 0.0, 0.015625, 1.0, 448.0];
+        let ht = HostTensor::from_f32(vec![vals.len()], &vals, DType::F8E4M3FN).unwrap();
+        assert_eq!(ht.to_f32_vec().unwrap(), vals);
+    }
+
+    #[test]
+    fn mxfp4_e2m1_and_e8m0_exact_roundtrip() {
+        let expected_lut: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        for (code, &exp) in expected_lut.iter().enumerate() {
+            let v = f4e2m1_to_f32(code as u8);
+            assert_eq!(v.to_bits(), exp.to_bits());
+            assert_eq!(f32_to_f4e2m1(v), code as u8);
+        }
+        // Saturation & ties-to-even checks
+        assert_eq!(f32_to_f4e2m1(10.0), 7);
+        assert_eq!(f32_to_f4e2m1(-10.0), 15);
+        assert_eq!(f32_to_f4e2m1(0.25), 0); // tie -> 0.0 (even)
+        assert_eq!(f32_to_f4e2m1(0.75), 2); // tie -> 1.0 (even)
+        assert_eq!(f32_to_f4e2m1(2.5), 4); // tie -> 2.0 (even)
+
+        for lo in 0u8..16 {
+            for hi in 0u8..16 {
+                let p = pack_f4e2m1_pair(lo, hi);
+                assert_eq!(unpack_f4e2m1_pair(p), (lo, hi));
+            }
+        }
+
+        // E8M0 exhaustive roundtrip across ALL 256 encodings
+        assert_eq!(e8m0_to_f32(127), 1.0);
+        assert_eq!(e8m0_to_f32(128), 2.0);
+        assert_eq!(e8m0_to_f32(126), 0.5);
+        assert!(e8m0_to_f32(0xFF).is_nan());
+        assert_eq!(f32_to_e8m0(f32::NAN), 0xFF);
+        assert_eq!(f32_to_e8m0_ceil(f32::NAN), 0xFF);
+        for b in 0u8..=254 {
+            let v = e8m0_to_f32(b);
+            assert!(v > 0.0 && v.is_finite());
+            assert_eq!(f32_to_e8m0(v), b, "E8M0 roundtrip failed for {b} (v={v})");
+            assert_eq!(f32_to_e8m0_ceil(v), b, "E8M0 ceil roundtrip failed for {b} (v={v})");
+        }
+
+        // Subnormal boundary `[2^-127 * sqrt(2), 2^-126)` -> 0x01, below -> 0x00
+        let sub_exact_m127 = f32::from_bits(0x0040_0000);
+        let sub_above_m127 = f32::from_bits(0x0040_0001);
+        let sub_just_below = f32::from_bits(0x005A_8279);
+        let sub_just_above = f32::from_bits(0x005A_827A);
+        assert_eq!(f32_to_e8m0(sub_exact_m127), 0x00);
+        assert_eq!(f32_to_e8m0(sub_just_below), 0x00);
+        assert_eq!(f32_to_e8m0(sub_just_above), 0x01);
+        assert_eq!(f32_to_e8m0(f32::from_bits(0x007F_FFFF)), 0x01);
+
+        // Ceiling power-of-2 checks (including peak 7.8 / 6.0 = 1.3 -> 2.0)
+        assert_eq!(f32_to_e8m0_ceil(sub_exact_m127), 0x00);
+        assert_eq!(f32_to_e8m0_ceil(sub_above_m127), 0x01);
+        assert_eq!(f32_to_e8m0_ceil(7.8 / 6.0), 128);
+        assert_eq!(e8m0_to_f32(f32_to_e8m0_ceil(7.8 / 6.0)), 2.0);
     }
 }

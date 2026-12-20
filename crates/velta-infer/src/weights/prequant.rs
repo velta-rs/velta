@@ -15,7 +15,10 @@
 
 use crate::archs::config::PreQuantFormat;
 use crate::core::backend::{LinearWeight, OpBackend};
-use crate::core::tensor::{pack_signed_i4, DType, HostTensor};
+use crate::core::tensor::{
+    f32_to_e8m0, f32_to_f4e2m1, pack_f4e2m1_pair, pack_signed_i4, unpack_f4e2m1_pair, DType,
+    HostTensor,
+};
 use crate::error::{InferError, InferResult};
 use crate::weights::quant::{HostLinearWeight, QuantizedLinearHost};
 use crate::weights::safetensors::SafetensorsLoader;
@@ -371,17 +374,353 @@ pub fn unpack_compressed_tensors_to_w4a16(
     })
 }
 
-/// Detect and stream-load a pre-quantized linear projection (`*.qweight` or `*.weight_packed`)
-/// from `loader` into host-staged `HostLinearWeight` (zero requantization error) without uploading
-/// to HBM yet — used by both HBM-resident loading and pinned-RAM MoE expert offloading.
+/// Zero-requantization loader for block-wise FP8 E4M3FN (`weight [N, K]` `F8E4M3FN` +
+/// `weight_scale_inv [ceil(N/bn), ceil(K/bk)]` `F32` -> transposed `[K, N]` + `[ceil(K/bk), ceil(N/bn)]`).
+pub fn unpack_fp8_block_to_host(
+    weight_nk: &HostTensor,
+    weight_scale_inv: &HostTensor,
+    block_n_hint: usize,
+    block_k_hint: usize,
+    bias: Option<HostTensor>,
+) -> InferResult<HostLinearWeight> {
+    if weight_nk.shape.len() != 2 || weight_nk.dtype != DType::F8E4M3FN {
+        return Err(InferError::Shape(format!(
+            "FP8-Block expects 2D F8E4M3FN weight [N, K], got {:?} {:?}",
+            weight_nk.shape, weight_nk.dtype
+        )));
+    }
+    let (n, k) = (weight_nk.shape[0], weight_nk.shape[1]);
+    let weight_kn = weight_nk.transpose_2d()?;
+
+    let (scale_kn, block_k, block_n) = match weight_scale_inv.shape.as_slice() {
+        // Per-tensor scalar scale `[1]` or `[]`
+        [] | [1] => {
+            let s_val = weight_scale_inv.to_f32_vec()?;
+            let sc = HostTensor::from_f32(vec![1, 1], &[s_val[0]], DType::F32)?;
+            (sc, k, n)
+        }
+        // Per-channel `[N]`
+        [sn] if *sn == n => {
+            let s_vals = weight_scale_inv.to_f32_vec()?;
+            let sc = HostTensor::from_f32(vec![1, n], &s_vals, DType::F32)?;
+            (sc, k, 1)
+        }
+        // Standard 2D block scale `[Gn, Gk]`
+        &[gn, gk] => {
+            let bn = if block_n_hint > 0 && n.div_ceil(block_n_hint) == gn {
+                block_n_hint
+            } else {
+                n.div_ceil(gn.max(1))
+            };
+            let bk = if block_k_hint > 0 && k.div_ceil(block_k_hint) == gk {
+                block_k_hint
+            } else {
+                k.div_ceil(gk.max(1))
+            };
+            if n.div_ceil(bn) != gn || k.div_ceil(bk) != gk {
+                return Err(InferError::Shape(format!(
+                    "FP8-Block weight_scale_inv {:?} incompatible with [N={n}, K={k}] block=({bn},{bk})",
+                    weight_scale_inv.shape
+                )));
+            }
+            let sc_f32 = weight_scale_inv.cast_to(DType::F32)?;
+            (sc_f32.transpose_2d()?, bk, bn)
+        }
+        other => {
+            return Err(InferError::Shape(format!(
+                "unsupported FP8 weight_scale_inv shape {other:?}"
+            )));
+        }
+    };
+
+    Ok(HostLinearWeight::Fp8Block {
+        weight_kn,
+        scale_kn,
+        block_k,
+        block_n,
+        in_features: k,
+        out_features: n,
+        bias,
+    })
+}
+
+/// Zero-requantization loader for OCP MXFP4 (`blocks`/`weight_packed` + `scales` `U8`/`F8E8M0`).
+///
+/// Accepts HuggingFace row-major `[N, K/2]` `U8` (or `[N, K/8]` `I32`) blocks + `[N, K/group_size]`
+/// `U8` E8M0 scales, repacking cleanly to contiguous `[K, N]` `DType::F4E2M1` + `[K/group_size, N]`
+/// `DType::F8E8M0` (with 0.000000 requantization error!).
+pub fn unpack_mxfp4_to_host(
+    packed: &HostTensor,
+    scales: &HostTensor,
+    group_size: usize,
+    bias: Option<HostTensor>,
+) -> InferResult<HostLinearWeight> {
+    if packed.shape.len() != 2 || scales.shape.len() != 2 {
+        return Err(InferError::Shape(format!(
+            "MXFP4 expects 2D blocks & scales, got {:?} and {:?}",
+            packed.shape, scales.shape
+        )));
+    }
+    let gs = if group_size == 0 { 32 } else { group_size };
+    let (n, k, nibbles_kn) = match packed.dtype {
+        DType::U8 => {
+            let n = packed.shape[0];
+            let k_half = packed.shape[1];
+            let k = k_half * 2;
+            if !n.is_multiple_of(2) {
+                return Err(InferError::Weight(format!(
+                    "MXFP4 packed F4E2M1 requires even out_features N, got N={n}"
+                )));
+            }
+            if packed.data.len() != n * k_half {
+                return Err(InferError::Shape(format!(
+                    "MXFP4 U8 byte_len {} != N*K/2 ({})",
+                    packed.data.len(),
+                    n * k_half
+                )));
+            }
+            let mut kn = vec![0u8; k * n];
+            for row_n in 0..n {
+                for kh in 0..k_half {
+                    let (lo, hi) = unpack_f4e2m1_pair(packed.data[row_n * k_half + kh]);
+                    kn[(kh * 2) * n + row_n] = lo;
+                    kn[(kh * 2 + 1) * n + row_n] = hi;
+                }
+            }
+            (n, k, kn)
+        }
+        DType::F4E2M1 => {
+            let n = packed.shape[0];
+            let k = packed.shape[1];
+            if !k.is_multiple_of(2) {
+                return Err(InferError::Weight(format!(
+                    "MXFP4 F4E2M1 requires even in_features K, got K={k}"
+                )));
+            }
+            if !n.is_multiple_of(2) {
+                return Err(InferError::Weight(format!(
+                    "MXFP4 packed F4E2M1 requires even out_features N, got N={n}"
+                )));
+            }
+            let k_half = k / 2;
+            if packed.data.len() != n * k_half {
+                return Err(InferError::Shape(format!(
+                    "MXFP4 F4E2M1 byte_len {} != N*K/2 ({})",
+                    packed.data.len(),
+                    n * k_half
+                )));
+            }
+            let mut kn = vec![0u8; k * n];
+            for row_n in 0..n {
+                for kh in 0..k_half {
+                    let (lo, hi) = unpack_f4e2m1_pair(packed.data[row_n * k_half + kh]);
+                    kn[(kh * 2) * n + row_n] = lo;
+                    kn[(kh * 2 + 1) * n + row_n] = hi;
+                }
+            }
+            (n, k, kn)
+        }
+        DType::I32 => {
+            let n = packed.shape[0];
+            let k_packed = packed.shape[1];
+            let k = k_packed * 8;
+            if !n.is_multiple_of(2) {
+                return Err(InferError::Weight(format!(
+                    "MXFP4 packed F4E2M1 requires even out_features N, got N={n}"
+                )));
+            }
+            let words = read_i32_words(packed, "MXFP4 weight_packed")?;
+            let mut kn = vec![0u8; k * n];
+            for row_n in 0..n {
+                for kp in 0..k_packed {
+                    let w = words[row_n * k_packed + kp];
+                    for bit_i in 0..8usize {
+                        kn[(kp * 8 + bit_i) * n + row_n] = ((w >> ((bit_i * 4) as u32)) & 0xF) as u8;
+                    }
+                }
+            }
+            (n, k, kn)
+        }
+        other => {
+            return Err(InferError::DType(format!(
+                "MXFP4 blocks expected U8 or I32, got {other:?}"
+            )));
+        }
+    };
+
+    if !k.is_multiple_of(gs) {
+        return Err(InferError::Shape(format!(
+            "MXFP4 K={k} must be divisible by group_size={gs}"
+        )));
+    }
+    let num_groups = k / gs;
+    let scale_kn = if scales.shape == [n, num_groups] {
+        // Transpose [N, G] -> [G, N] raw E8M0 exponent bytes
+        let mut sc_bytes = vec![0u8; num_groups * n];
+        match scales.dtype {
+            DType::U8 | DType::F8E8M0 => {
+                for row_n in 0..n {
+                    for g in 0..num_groups {
+                        sc_bytes[g * n + row_n] = scales.data[row_n * num_groups + g];
+                    }
+                }
+            }
+            _ => {
+                let f = scales.to_f32_vec()?;
+                for row_n in 0..n {
+                    for g in 0..num_groups {
+                        sc_bytes[g * n + row_n] = f32_to_e8m0(f[row_n * num_groups + g]);
+                    }
+                }
+            }
+        }
+        HostTensor::from_raw(vec![num_groups, n], DType::F8E8M0, sc_bytes)?
+    } else if scales.shape == [num_groups, n] {
+        match scales.dtype {
+            DType::U8 | DType::F8E8M0 => {
+                HostTensor::from_raw(vec![num_groups, n], DType::F8E8M0, scales.data.clone())?
+            }
+            _ => {
+                let sc_bytes: Vec<u8> = scales.to_f32_vec()?.into_iter().map(f32_to_e8m0).collect();
+                HostTensor::from_raw(vec![num_groups, n], DType::F8E8M0, sc_bytes)?
+            }
+        }
+    } else {
+        return Err(InferError::Shape(format!(
+            "MXFP4 scales shape {:?} incompatible with [N={n}, G={num_groups}] or [G={num_groups}, N={n}]",
+            scales.shape
+        )));
+    };
+
+    let mut packed_kn = vec![0u8; (k * n) / 2];
+    for i in (0..(k * n)).step_by(2) {
+        packed_kn[i / 2] = pack_f4e2m1_pair(nibbles_kn[i], nibbles_kn[i + 1]);
+    }
+
+    Ok(HostLinearWeight::Mxfp4 {
+        weight_kn: HostTensor::from_raw(vec![k, n], DType::F4E2M1, packed_kn)?,
+        scale_kn,
+        group_size: gs,
+        in_features: k,
+        out_features: n,
+        bias,
+    })
+}
+
+/// Quantize a row-major `[N, K]` `f32` matrix into OCP MXFP4 safetensors-compatible
+/// `(blocks: U8 [N, K/2], scales: U8 [N, K/group_size])`.
+pub fn pack_mxfp4_nk(
+    vals_nk: &[f32],
+    n: usize,
+    k: usize,
+    group_size: usize,
+) -> InferResult<(HostTensor, HostTensor)> {
+    if group_size == 0 || !k.is_multiple_of(group_size) || !k.is_multiple_of(2) || vals_nk.len() != n * k {
+        return Err(InferError::Shape(format!(
+            "invalid pack_mxfp4_nk dims n={n}, k={k}, group_size={group_size}"
+        )));
+    }
+    let num_groups = k / group_size;
+    let mut blocks = vec![0u8; n * (k / 2)];
+    let mut scales = vec![0u8; n * num_groups];
+
+    for row in 0..n {
+        for g in 0..num_groups {
+            let k0 = g * group_size;
+            let slice = &vals_nk[row * k + k0..row * k + k0 + group_size];
+            let max_abs = slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            // OCP MXFP4 max representable element magnitude is 6.0 -> ceiling power-of-2 scale
+            // ensures `max_abs / scale <= 6.0` so peak values are never clipped by rounding down.
+            let raw_scale = if max_abs < 1e-12 { 1.0 } else { max_abs / 6.0 };
+            let e8m0 = crate::core::tensor::f32_to_e8m0_ceil(raw_scale);
+            let scale_f32 = crate::core::tensor::e8m0_to_f32(e8m0);
+            scales[row * num_groups + g] = e8m0;
+            let inv = if scale_f32 > 0.0 { 1.0 / scale_f32 } else { 0.0 };
+            for pair in 0..(group_size / 2) {
+                let lo = f32_to_f4e2m1(slice[pair * 2] * inv);
+                let hi = f32_to_f4e2m1(slice[pair * 2 + 1] * inv);
+                blocks[row * (k / 2) + (k0 / 2) + pair] = pack_f4e2m1_pair(lo, hi);
+            }
+        }
+    }
+
+    Ok((
+        HostTensor::from_u8(vec![n, k / 2], blocks)?,
+        HostTensor::from_u8(vec![n, num_groups], scales)?,
+    ))
+}
+
+/// Detect and stream-load a pre-quantized linear projection (`*.qweight`, `*.weight_packed`,
+/// `*.blocks` MXFP4, or `*.weight` + `*.weight_scale_inv` FP8-Block) from `loader` into
+/// host-staged `HostLinearWeight` (zero requantization error) without uploading to HBM yet.
 pub fn try_load_prequant_linear_host(
     loader: &mut SafetensorsLoader,
     base_name: &str,
     pre_quant: Option<&PreQuantFormat>,
     compute_dtype: DType,
 ) -> InferResult<Option<HostLinearWeight>> {
-    let qw_key = format!("{base_name}.qweight");
+    let b_key = format!("{base_name}.bias");
+    let read_bias = |loader: &mut SafetensorsLoader| -> InferResult<Option<HostTensor>> {
+        if loader.contains(&b_key) {
+            Ok(Some(loader.read_tensor_owned(&b_key)?.into_dtype(compute_dtype)?))
+        } else {
+            Ok(None)
+        }
+    };
+
+    // 1. Native FP8-Block (`weight [N, K]` F8_E4M3 + `weight_scale_inv`)
+    let w_key = format!("{base_name}.weight");
+    let fp8_scale_key = format!("{base_name}.weight_scale_inv");
+    if loader.contains(&fp8_scale_key)
+        && loader
+            .tensor_info(&w_key)
+            .is_some_and(|info| info.dtype == DType::F8E4M3FN)
+    {
+        let weight_nk = loader.read_tensor_owned(&w_key)?;
+        let scale_inv = loader.read_tensor_owned(&fp8_scale_key)?;
+        let bias = read_bias(loader)?;
+        let (bn, bk) = match pre_quant {
+            Some(PreQuantFormat::Fp8Block {
+                block_n, block_k, ..
+            }) => (*block_n, *block_k),
+            _ => (128, 128),
+        };
+        return Ok(Some(unpack_fp8_block_to_host(
+            &weight_nk, &scale_inv, bn, bk, bias,
+        )?));
+    }
+
+    // 2. Native OCP MXFP4 (`blocks` + `scales`, OR `PreQuantFormat::Mxfp4` + `weight_packed`)
+    let blocks_key = format!("{base_name}.blocks");
     let wp_key = format!("{base_name}.weight_packed");
+    if loader.contains(&blocks_key) && loader.contains(&format!("{base_name}.scales")) {
+        let blocks = loader.read_tensor_owned(&blocks_key)?;
+        let scales = loader.read_tensor_owned(&format!("{base_name}.scales"))?;
+        let bias = read_bias(loader)?;
+        let gs = match pre_quant {
+            Some(PreQuantFormat::Mxfp4 { group_size, .. }) => *group_size,
+            _ => 32,
+        };
+        return Ok(Some(unpack_mxfp4_to_host(&blocks, &scales, gs, bias)?));
+    }
+    if matches!(pre_quant, Some(PreQuantFormat::Mxfp4 { .. })) && loader.contains(&wp_key) {
+        let wp = loader.read_tensor_owned(&wp_key)?;
+        let sc_key = if loader.contains(&format!("{base_name}.scales")) {
+            format!("{base_name}.scales")
+        } else {
+            format!("{base_name}.weight_scale")
+        };
+        let scales = loader.read_tensor_owned(&sc_key)?;
+        let bias = read_bias(loader)?;
+        let gs = match pre_quant {
+            Some(PreQuantFormat::Mxfp4 { group_size, .. }) => *group_size,
+            _ => 32,
+        };
+        return Ok(Some(unpack_mxfp4_to_host(&wp, &scales, gs, bias)?));
+    }
+
+    // 3. AWQ / GPTQ / CompressedTensors W4A16
+    let qw_key = format!("{base_name}.qweight");
 
     let q_host = if loader.contains(&qw_key) {
         let qweight = loader.read_tensor_owned(&qw_key)?;
@@ -750,6 +1089,197 @@ mod tests {
             DType::F32,
         )
         .is_err());
+    }
+
+    #[test]
+    fn fp8_block_and_mxfp4_end_to_end_load_and_matmul_parity() {
+        use crate::core::tensor::{cosine_similarity, f32_to_f8e4m3fn, f8e4m3fn_to_f32};
+        use crate::weights::write_safetensors;
+
+        let dir = std::env::temp_dir().join(format!("velta_fp8_mxfp4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (k, n) = (64usize, 32usize);
+        let (bn, bk) = (16usize, 32usize);
+        let (gn, gk) = (n / bn, k / bk);
+
+        // Build deterministic FP8-Block weight [N, K] + weight_scale_inv [Gn, Gk]
+        let mut fp8_bytes = vec![0u8; n * k];
+        let mut scale_inv = vec![0.0f32; gn * gk];
+        for r in 0..gn {
+            for c in 0..gk {
+                scale_inv[r * gk + c] = 0.0625 * ((r * 3 + c + 1) as f32);
+            }
+        }
+        let mut fp8_ref_kn = vec![0.0f32; k * n];
+        for row_n in 0..n {
+            for col_k in 0..k {
+                let raw = (((row_n * 7 + col_k * 13) % 29) as f32 - 14.0) * 0.25;
+                let code = f32_to_f8e4m3fn(raw);
+                fp8_bytes[row_n * k + col_k] = code;
+                let s = scale_inv[(row_n / bn) * gk + (col_k / bk)];
+                fp8_ref_kn[col_k * n + row_n] = f8e4m3fn_to_f32(code) * s;
+            }
+        }
+        let fp8_w = HostTensor::from_raw(vec![n, k], DType::F8E4M3FN, fp8_bytes).unwrap();
+        let fp8_s = HostTensor::from_f32(vec![gn, gk], &scale_inv, DType::F32).unwrap();
+
+        // Build deterministic MXFP4 weight [N, K] (group_size = 32)
+        let orig_nk: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.13).sin() * 1.8)
+            .collect();
+        let (mx_blocks, mx_scales) = pack_mxfp4_nk(&orig_nk, n, k, 32).unwrap();
+
+        let shard = dir.join("model.safetensors");
+        write_safetensors(
+            &shard,
+            &[
+                ("proj_fp8.weight", &fp8_w),
+                ("proj_fp8.weight_scale_inv", &fp8_s),
+                ("proj_mx.blocks", &mx_blocks),
+                ("proj_mx.scales", &mx_scales),
+            ],
+        )
+        .unwrap();
+
+        let b = CpuMockBackend::new(DType::F32);
+        let x_vals: Vec<f32> = (0..3 * k).map(|i| ((i as f32) * 0.19).cos()).collect();
+        let x = b
+            .upload(&HostTensor::from_f32(vec![3, k], &x_vals, DType::F32).unwrap())
+            .unwrap();
+
+        // 1. FP8-Block direct load -> LinearWeight::Fp8Block -> bit-exact parity vs FP32 dense!
+        let mut loader = SafetensorsLoader::open(&dir).unwrap();
+        let fp8_cfg = PreQuantFormat::Fp8Block {
+            block_n: bn,
+            block_k: bk,
+            modules_to_not_convert: vec![],
+        };
+        let lw_fp8 = try_load_prequant_linear(&mut loader, "proj_fp8", Some(&fp8_cfg), &b)
+            .unwrap()
+            .expect("FP8 projection should load via prequant path");
+        assert!(matches!(lw_fp8, LinearWeight::Fp8Block(_)));
+        let y_fp8 = b
+            .download(&lw_fp8.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let w_fp8_ref = b
+            .upload(&HostTensor::from_f32(vec![k, n], &fp8_ref_kn, DType::F32).unwrap())
+            .unwrap();
+        let y_fp8_ref = b
+            .download(&b.linear(&x, &w_fp8_ref, None).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&y_fp8, &y_fp8_ref) < 1e-5);
+        assert!(cosine_similarity(&y_fp8, &y_fp8_ref) > 0.999999);
+
+        // 2. MXFP4 direct load -> LinearWeight::Mxfp4 -> exact parity vs dequantized FP32 & high cosine vs orig!
+        let mx_cfg = PreQuantFormat::Mxfp4 {
+            group_size: 32,
+            modules_to_not_convert: vec![],
+        };
+        let mx_host = try_load_prequant_linear_host(&mut loader, "proj_mx", Some(&mx_cfg), DType::F32)
+            .unwrap()
+            .expect("MXFP4 projection should load via prequant path");
+        let mx_deq = match &mx_host {
+            HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                group_size,
+                ..
+            } => crate::weights::dequantize_mxfp4_kn(weight_kn, scale_kn, *group_size).unwrap(),
+            _ => panic!("expected HostLinearWeight::Mxfp4"),
+        };
+        let lw_mx = mx_host.upload_to_hbm(&b).unwrap();
+        assert!(matches!(lw_mx, LinearWeight::Mxfp4(_)));
+        let y_mx = b
+            .download(&lw_mx.forward(&b, &x).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let w_mx_deq = b
+            .upload(&HostTensor::from_f32(vec![k, n], &mx_deq, DType::F32).unwrap())
+            .unwrap();
+        let y_mx_ref = b
+            .download(&b.linear(&x, &w_mx_deq, None).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&y_mx, &y_mx_ref) < 1e-5);
+        assert!(cosine_similarity(&y_mx, &y_mx_ref) > 0.999999);
+
+        // Also check MXFP4 quantization accuracy vs unquantized continuous FP32 weights
+        let orig_kn = HostTensor::from_f32(vec![n, k], &orig_nk, DType::F32)
+            .unwrap()
+            .transpose_2d()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let cos_orig = cosine_similarity(&orig_kn, &mx_deq);
+        assert!(cos_orig > 0.96, "MXFP4 weight cosine={cos_orig}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mxfp4_f4e2m1_direct_unpack_and_ceil_scale_no_peak_clipping() {
+        let (n, k, gs) = (4usize, 32usize, 32usize);
+        // Row 0 contains peak value `7.8` (raw_scale = 7.8 / 6.0 = 1.3 -> ceil power-of-2 = 2.0!).
+        // Without ceiling scale, rounding 1.3 -> 1.0 would clip 7.8 down to 6.0 (err 1.8).
+        // With ceiling scale = 2.0, 7.8 / 2.0 = 3.9 -> rounds to 4.0 -> 8.0 (err 0.2)!
+        let mut vals_nk = vec![0.5f32; n * k];
+        vals_nk[0] = 7.8;
+        vals_nk[1] = -7.8;
+
+        let (blocks_u8, scales_u8) = pack_mxfp4_nk(&vals_nk, n, k, gs).unwrap();
+        assert_eq!(scales_u8.data[0], 128, "peak 7.8 must select E8M0 scale 2.0 (128)");
+
+        // Construct direct `DType::F4E2M1` input with logical shape `[N, K]` (NOT `[N, K/2]`)!
+        let blocks_f4 =
+            HostTensor::from_raw(vec![n, k], DType::F4E2M1, blocks_u8.data.clone()).unwrap();
+        let scales_e8m0 =
+            HostTensor::from_raw(vec![n, k / gs], DType::F8E8M0, scales_u8.data.clone()).unwrap();
+
+        let from_u8 = unpack_mxfp4_to_host(&blocks_u8, &scales_u8, gs, None).unwrap();
+        let from_f4 = unpack_mxfp4_to_host(&blocks_f4, &scales_e8m0, gs, None).unwrap();
+
+        let (w_u8, s_u8) = match from_u8 {
+            HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                in_features,
+                out_features,
+                ..
+            } => {
+                assert_eq!((in_features, out_features), (k, n));
+                (weight_kn, scale_kn)
+            }
+            _ => panic!("expected Mxfp4"),
+        };
+        let (w_f4, s_f4) = match from_f4 {
+            HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                in_features,
+                out_features,
+                ..
+            } => {
+                assert_eq!((in_features, out_features), (k, n));
+                assert_eq!(weight_kn.shape, vec![k, n]);
+                (weight_kn, scale_kn)
+            }
+            _ => panic!("expected Mxfp4"),
+        };
+        assert_eq!(w_u8.data, w_f4.data);
+        assert_eq!(s_u8.data, s_f4.data);
+
+        let deq_kn = crate::weights::dequantize_mxfp4_kn(&w_f4, &s_f4, gs).unwrap();
+        // [k=0, n=0] was +7.8 -> reconstructed as +8.0; [k=1, n=0] was -7.8 -> -8.0
+        assert_eq!(deq_kn[0], 8.0);
+        assert_eq!(deq_kn[n], -8.0);
     }
 
     proptest! {

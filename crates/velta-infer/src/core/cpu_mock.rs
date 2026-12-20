@@ -6,7 +6,10 @@ use crate::core::offload::{
     reconstruct_cpu_expert, PackedExpertDesc, PinnedBuffer, PinnedExpertWeights,
     StagedExpertWeights,
 };
-use crate::core::tensor::{num_elems_of, unpack_signed_i4, DType, HostTensor};
+use crate::core::tensor::{
+    e8m0_to_f32, f4e2m1_to_f32, f8e4m3fn_to_f32, num_elems_of, unpack_f4e2m1_pair,
+    unpack_signed_i4, DType, HostTensor,
+};
 use crate::error::{InferError, InferResult};
 
 /// Deterministic, mathematically exact CPU reference implementation of `OpBackend`.
@@ -204,6 +207,14 @@ impl OpBackend for CpuMockBackend {
 
     fn download(&self, tensor: &BackendTensor) -> InferResult<HostTensor> {
         self.read_host(tensor)
+    }
+
+    fn supports_native_fp8_block(&self) -> bool {
+        true
+    }
+
+    fn supports_native_mxfp4(&self) -> bool {
+        true
     }
 
     fn alloc(&self, shape: &[usize], dtype: DType) -> InferResult<BackendTensor> {
@@ -715,6 +726,151 @@ impl OpBackend for CpuMockBackend {
                     let off = o_row.map_or(0.0f64, |r| r[col] as f64);
                     // Matches CANN aclnnWeightQuantBatchMatmulV2/V3: w_hat = (w + offset) * scale
                     let w_hat = ((q_i8 as f64) + off) * (s_row[col] as f64);
+                    *acc_col += xval * w_hat;
+                }
+            }
+            let o_row = &mut out[row * n..(row + 1) * n];
+            for col in 0..n {
+                let b = bv.as_ref().map_or(0.0f64, |v| v[col] as f64);
+                o_row[col] = (acc[col] + b) as f32;
+            }
+        }
+
+        let mut out_shape = xsh[..xsh.len() - 1].to_vec();
+        out_shape.push(n);
+        self.write_f32(out_shape, &out, x.dtype())
+    }
+
+    fn linear_fp8_block(
+        &self,
+        x: &BackendTensor,
+        weight_kn: &BackendTensor,
+        scale_kn: &BackendTensor,
+        block_k: usize,
+        block_n: usize,
+        bias: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor> {
+        let xsh = x.shape();
+        let wsh = weight_kn.shape();
+        let ssh = scale_kn.shape();
+        if xsh.is_empty() || wsh.len() != 2 || ssh.len() != 2 {
+            return Err(InferError::Shape(format!(
+                "linear_fp8_block invalid shapes x={xsh:?}, w={wsh:?}, scale={ssh:?}"
+            )));
+        }
+        if weight_kn.dtype() != DType::F8E4M3FN {
+            return Err(InferError::DType(format!(
+                "linear_fp8_block requires F8E4M3FN weight, got {:?}",
+                weight_kn.dtype()
+            )));
+        }
+        let (k, n) = (wsh[0], wsh[1]);
+        if *xsh.last().unwrap() != k || block_k == 0 || block_n == 0 {
+            return Err(InferError::Shape(format!(
+                "linear_fp8_block mismatched dims x={xsh:?}, w={wsh:?}, block=({block_k},{block_n})"
+            )));
+        }
+        let (gk, gn) = (k.div_ceil(block_k), n.div_ceil(block_n));
+        if ssh != [gk, gn] {
+            return Err(InferError::Shape(format!(
+                "linear_fp8_block scale shape {ssh:?} != [{gk}, {gn}]"
+            )));
+        }
+
+        let xv = self.read_host(x)?.to_f32_vec()?;
+        let w_bytes = weight_kn.as_cpu()?.read_bytes();
+        let sv = self.read_host(scale_kn)?.to_f32_vec()?;
+        let bv = match bias {
+            Some(b) => Some(self.read_host(b)?.to_f32_vec()?),
+            None => None,
+        };
+
+        let m = x.num_elems() / k;
+        let mut out = vec![0.0f32; m * n];
+        for row in 0..m {
+            let x_row = &xv[row * k..(row + 1) * k];
+            let mut acc = vec![0.0f64; n];
+            for (kk, &x_elem) in x_row.iter().enumerate() {
+                let bk = kk / block_k;
+                let xval = x_elem as f64;
+                let w_row = &w_bytes[kk * n..(kk + 1) * n];
+                let s_row = &sv[bk * gn..(bk + 1) * gn];
+                for (col, acc_col) in acc.iter_mut().enumerate() {
+                    let bn = col / block_n;
+                    let w_hat = (f8e4m3fn_to_f32(w_row[col]) as f64) * (s_row[bn] as f64);
+                    *acc_col += xval * w_hat;
+                }
+            }
+            let o_row = &mut out[row * n..(row + 1) * n];
+            for col in 0..n {
+                let b = bv.as_ref().map_or(0.0f64, |v| v[col] as f64);
+                o_row[col] = (acc[col] + b) as f32;
+            }
+        }
+
+        let mut out_shape = xsh[..xsh.len() - 1].to_vec();
+        out_shape.push(n);
+        self.write_f32(out_shape, &out, x.dtype())
+    }
+
+    fn linear_mxfp4(
+        &self,
+        x: &BackendTensor,
+        weight_kn: &BackendTensor,
+        scale_kn: &BackendTensor,
+        group_size: usize,
+        bias: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor> {
+        let xsh = x.shape();
+        let wsh = weight_kn.shape();
+        let ssh = scale_kn.shape();
+        if xsh.is_empty() || wsh.len() != 2 || ssh.len() != 2 {
+            return Err(InferError::Shape(format!(
+                "linear_mxfp4 invalid shapes x={xsh:?}, w={wsh:?}, scale={ssh:?}"
+            )));
+        }
+        if weight_kn.dtype() != DType::F4E2M1 || scale_kn.dtype() != DType::F8E8M0 {
+            return Err(InferError::DType(format!(
+                "linear_mxfp4 requires F4E2M1 weight and F8E8M0 scale, got {:?} and {:?}",
+                weight_kn.dtype(),
+                scale_kn.dtype()
+            )));
+        }
+        let (k, n) = (wsh[0], wsh[1]);
+        if *xsh.last().unwrap() != k || group_size == 0 || !k.is_multiple_of(group_size) {
+            return Err(InferError::Shape(format!(
+                "linear_mxfp4 mismatched dims x={xsh:?}, w={wsh:?}, group_size={group_size}"
+            )));
+        }
+        let num_groups = k / group_size;
+        if ssh != [num_groups, n] {
+            return Err(InferError::Shape(format!(
+                "linear_mxfp4 scale shape {ssh:?} != [{num_groups}, {n}]"
+            )));
+        }
+
+        let xv = self.read_host(x)?.to_f32_vec()?;
+        let w_bytes = weight_kn.as_cpu()?.read_bytes();
+        let s_bytes = scale_kn.as_cpu()?.read_bytes();
+        let bv = match bias {
+            Some(b) => Some(self.read_host(b)?.to_f32_vec()?),
+            None => None,
+        };
+
+        let m = x.num_elems() / k;
+        let mut out = vec![0.0f32; m * n];
+        for row in 0..m {
+            let x_row = &xv[row * k..(row + 1) * k];
+            let mut acc = vec![0.0f64; n];
+            for (kk, &x_elem) in x_row.iter().enumerate() {
+                let g = kk / group_size;
+                let xval = x_elem as f64;
+                let s_row = &s_bytes[g * n..(g + 1) * n];
+                for (col, acc_col) in acc.iter_mut().enumerate() {
+                    let linear_idx = kk * n + col;
+                    let (lo, hi) = unpack_f4e2m1_pair(w_bytes[linear_idx / 2]);
+                    let nib = if linear_idx.is_multiple_of(2) { lo } else { hi };
+                    let w_hat = (f4e2m1_to_f32(nib) as f64) * (e8m0_to_f32(s_row[col]) as f64);
                     *acc_col += xval * w_hat;
                 }
             }

@@ -10,9 +10,9 @@ use crate::ffi::abi;
 use crate::ffi::loader::candidate_library_paths;
 use crate::runtime::validate_pinned_copy_bounds;
 use crate::{
-    create_mock_buffer_for_test, AclGraph, CannError, CannRuntime, CaptureMode, DType,
-    DeviceBuffer, Event, Format, HostPinnedBuf, MemInfo, Stream, SymbolReport, TensorView,
-    WeightArena, WorkspaceArena,
+    classify_soc_family, create_mock_buffer_for_test, AclGraph, CannError, CannRuntime,
+    CaptureMode, DType, DeviceBuffer, Event, Format, HardwareProfile, HostPinnedBuf, MemInfo,
+    SocFamily, Stream, SymbolReport, TensorView, WeightArena, WorkspaceArena,
 };
 
 #[test]
@@ -29,6 +29,8 @@ fn types_are_send_and_sync() {
     assert_send_sync::<AclGraph>();
     assert_send_sync::<MemInfo>();
     assert_send_sync::<SymbolReport>();
+    assert_send_sync::<SocFamily>();
+    assert_send_sync::<HardwareProfile>();
 }
 
 #[test]
@@ -42,6 +44,7 @@ fn verified_cann_921_enum_values() {
     assert_eq!(DType::Bool.to_acl(), 12);
     assert_eq!(DType::BF16.to_acl(), 27);
     assert_eq!(DType::I4.to_acl(), 29);
+    assert_eq!(DType::F8E4M3FN.to_acl(), 36);
     assert_eq!(DType::F8E8M0.to_acl(), 37);
     assert_eq!(DType::F4E2M1.to_acl(), 40);
 
@@ -794,6 +797,12 @@ fn symbol_report_and_candidate_paths() {
         has_weight_quant_batch_matmul_nz: false,
         has_moe_gating_top_k_softmax_v2: true,
         has_grouped_matmul_v4: true,
+        has_dynamic_quant: true,
+        has_quant_batch_matmul_v3: false,
+        has_quant_matmul_v4: true,
+        has_add_rms_norm_dynamic_mx_quant: false,
+        has_swiglu_mx_quant: true,
+        has_grouped_matmul_mx_quant: false,
         ops: vec![
             ("aclnnMm", true),
             ("aclnnChunkGatedDeltaRule", false),
@@ -824,15 +833,32 @@ fn symbol_report_and_candidate_paths() {
         report.missing_ops(),
         vec!["aclnnChunkGatedDeltaRule", "aclnnWeightQuantBatchMatmulNz"]
     );
+    // Baseline op counts are unaffected by 950PR optional probes.
     assert_eq!(report.available_count(), 7);
     assert_eq!(report.count_available(), 7);
     assert_eq!(report.total_count(), 9);
     assert_eq!(report.total_ops(), 9);
+
+    let ops_950 = report.probe_950_ops();
+    assert_eq!(ops_950.len(), 6);
+    assert_eq!(
+        ops_950,
+        vec![
+            ("aclnnDynamicQuant", true),
+            ("aclnnQuantBatchMatmulV3", false),
+            ("aclnnQuantMatmulV4", true),
+            ("aclnnAddRmsNormDynamicMxQuant", false),
+            ("aclnnSwigluMxQuant", true),
+            ("aclnnGroupedMatmulMxQuant", false),
+        ]
+    );
+
     let rendered = report.to_string();
     assert!(rendered.contains("AclGraph=true"));
     assert!(rendered.contains("7/9"));
     assert!(rendered.contains("aclnnChunkGatedDeltaRule"));
     assert!(rendered.contains("aclnnWeightQuantBatchMatmulNz"));
+    assert!(rendered.contains("950PR optional quant ops: 3/6"));
 
     let paths = candidate_library_paths("libopapi.so");
     assert_eq!(paths[0], "libopapi.so");
@@ -842,6 +868,153 @@ fn symbol_report_and_candidate_paths() {
     assert!(paths
         .iter()
         .any(|p| p.contains("opp/built-in/op_impl/ai_core/tbe/op_api/lib/linux/")));
+}
+
+#[test]
+fn fp8_e4m3fn_and_hardware_profile_detection() {
+    // DType::F8E4M3FN verified ABI, byte_len, NZ c0=32, and trans_matmul_weight capacity
+    assert_eq!(DType::F8E4M3FN.to_acl(), 36);
+    assert_eq!(DType::F8E4M3FN.byte_len(0), 0);
+    assert_eq!(DType::F8E4M3FN.byte_len(1), 1);
+    assert_eq!(DType::F8E4M3FN.byte_len(128), 128);
+    assert_eq!(DType::F8E4M3FN.checked_byte_len(256), Some(256));
+
+    let fp8_nz = TensorView::contiguous(
+        create_mock_buffer_for_test(16 * 64),
+        vec![16, 64],
+        DType::F8E4M3FN,
+    )
+    .unwrap()
+    .with_format(Format::FractalNz);
+    assert_eq!(fp8_nz.to_ffi_desc().unwrap().storage_dims, vec![2, 1, 16, 32]);
+
+    let fp8_nd = TensorView::contiguous(
+        create_mock_buffer_for_test(2048),
+        vec![16, 64],
+        DType::F8E4M3FN,
+    )
+    .unwrap();
+    assert_eq!(
+        prepare_trans_matmul_weight_desc(&fp8_nd)
+            .unwrap()
+            .storage_dims,
+        vec![2048]
+    );
+
+    // classify_soc_family across known Ascend SoC strings and HBM fallbacks
+    const GIB: usize = 1024 * 1024 * 1024;
+    assert_eq!(
+        classify_soc_family(Some("Ascend910B4"), 32 * GIB),
+        SocFamily::Ascend910B
+    );
+    assert_eq!(
+        classify_soc_family(Some("ascend910b2"), 64 * GIB),
+        SocFamily::Ascend910B
+    );
+    assert_eq!(
+        classify_soc_family(Some("Ascend950PR"), 128 * GIB),
+        SocFamily::Ascend950
+    );
+    assert_eq!(
+        classify_soc_family(Some("Ascend950DT"), 144 * GIB),
+        SocFamily::Ascend950
+    );
+    assert_eq!(
+        classify_soc_family(Some("Ascend310P3"), 24 * GIB),
+        SocFamily::Ascend310P
+    );
+    // HBM >= 96 GiB fallback when SoC name is absent or unrecognized
+    assert_eq!(classify_soc_family(None, 96 * GIB), SocFamily::Ascend950);
+    assert_eq!(classify_soc_family(None, 128 * GIB), SocFamily::Ascend950);
+    assert_eq!(
+        classify_soc_family(Some("UnknownFutureNpu"), 128 * GIB),
+        SocFamily::Ascend950
+    );
+    assert_eq!(classify_soc_family(None, 32 * GIB), SocFamily::Unknown);
+    assert_eq!(classify_soc_family(Some("  "), 64 * GIB), SocFamily::Unknown);
+
+    assert_eq!(SocFamily::Ascend910B.to_string(), "Ascend910B");
+    assert_eq!(SocFamily::Ascend950.to_string(), "Ascend950");
+    assert_eq!(SocFamily::Ascend310P.to_string(), "Ascend310P");
+    assert_eq!(SocFamily::Unknown.to_string(), "Unknown");
+
+    // HardwareProfile on Ascend 910B4 (no 950PR quant ops, FP32 GDN default = false)
+    let report_910b = SymbolReport {
+        acl_graph: true,
+        has_trans_matmul_weight: true,
+        has_matmul_weight_nz: true,
+        has_weight_quant_batch_matmul_nz: true,
+        has_moe_gating_top_k_softmax_v2: true,
+        has_grouped_matmul_v4: true,
+        has_dynamic_quant: false,
+        has_quant_batch_matmul_v3: false,
+        has_quant_matmul_v4: false,
+        has_add_rms_norm_dynamic_mx_quant: false,
+        has_swiglu_mx_quant: false,
+        has_grouped_matmul_mx_quant: false,
+        ops: vec![
+            ("aclnnChunkGatedDeltaRule", true),
+            ("aclnnRecurrentGatedDeltaRule", true),
+        ],
+    };
+    let p910b = HardwareProfile::from_probe(
+        0,
+        Some("Ascend910B4".to_string()),
+        MemInfo {
+            free_bytes: 29 * GIB,
+            total_bytes: 32 * GIB,
+        },
+        &report_910b,
+    );
+    assert_eq!(p910b.soc_family, SocFamily::Ascend910B);
+    assert_eq!(p910b.device_id, 0);
+    assert!(p910b.has_acl_graph);
+    assert!(p910b.has_fractal_nz);
+    assert!(p910b.has_moe_ops);
+    assert!(p910b.has_gdn_ops);
+    assert!(!p910b.has_fp8_quant_ops);
+    assert!(!p910b.has_mxfp4_quant_ops);
+    assert!(!p910b.supports_fp32_gdn_default);
+    assert!(p910b.to_string().contains("Ascend910B4"));
+
+    // HardwareProfile on Ascend 910B4 must gate FP8 & MXFP4 quant flags to false EVEN WHEN
+    // INT8-shared symbols (`aclnnDynamicQuant`, `aclnnQuantBatchMatmulV3`, etc.) are present in libopapi.so.
+    let report_with_quant_syms = SymbolReport {
+        has_dynamic_quant: true,
+        has_quant_batch_matmul_v3: true,
+        has_quant_matmul_v4: true,
+        has_add_rms_norm_dynamic_mx_quant: true,
+        ..report_910b
+    };
+    let p910b_with_int8_syms = HardwareProfile::from_probe(
+        0,
+        Some("Ascend910B4".to_string()),
+        MemInfo {
+            free_bytes: 29 * GIB,
+            total_bytes: 32 * GIB,
+        },
+        &report_with_quant_syms,
+    );
+    assert_eq!(p910b_with_int8_syms.soc_family, SocFamily::Ascend910B);
+    assert!(!p910b_with_int8_syms.has_fp8_quant_ops);
+    assert!(!p910b_with_int8_syms.has_mxfp4_quant_ops);
+    assert!(!p910b_with_int8_syms.supports_fp32_gdn_default);
+
+    // HardwareProfile on Ascend 950PR with the exact same SymbolReport reports true for FP8 + MXFP4.
+    let p950 = HardwareProfile::from_probe(
+        1,
+        Some("Ascend950PR".to_string()),
+        MemInfo {
+            free_bytes: 120 * GIB,
+            total_bytes: 128 * GIB,
+        },
+        &report_with_quant_syms,
+    );
+    assert_eq!(p950.soc_family, SocFamily::Ascend950);
+    assert!(p950.has_fp8_quant_ops);
+    assert!(p950.has_mxfp4_quant_ops);
+    assert!(p950.supports_fp32_gdn_default);
+    assert!(p950.to_string().contains("fp32_gdn=true"));
 }
 
 #[test]
@@ -1051,7 +1224,7 @@ proptest! {
     fn prop_tensor_view_2d_transpose_roundtrip(
         rows in 1i64..64i64,
         cols in 1i64..64i64,
-        dtype_idx in 0usize..11usize,
+        dtype_idx in 0usize..12usize,
     ) {
         let all_dtypes = [
             DType::F32,
@@ -1065,6 +1238,7 @@ proptest! {
             DType::I4,
             DType::F8E8M0,
             DType::F4E2M1,
+            DType::F8E4M3FN,
         ];
         let dtype = all_dtypes[dtype_idx];
         let elems = (rows * cols) as usize;

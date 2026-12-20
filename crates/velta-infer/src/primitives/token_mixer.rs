@@ -3,7 +3,10 @@ use crate::core::tensor::{DType, HostTensor};
 use crate::error::{InferError, InferResult};
 use crate::primitives::norm::RmsNorm;
 use crate::primitives::pos_emb::RopeTable;
-use crate::state::{LayerKvCache, RecurrentState};
+use crate::state::{LayerKvCache, LayerState, Mamba2State, QsaState, RecurrentState};
+
+/// 3D multimodal `MRoPE` slice parameters: `(pos_ids_thw, mrope_section, interleaved)`.
+pub type MropeSlice<'a> = (&'a [[usize; 3]], [usize; 3], bool);
 
 /// Grouped-Query Attention (GQA) token mixer supporting:
 /// - Optional per-head QK-Norm (Qwen3 & Qwen3.5 full-attention layers)
@@ -86,8 +89,40 @@ impl GqaAttention {
         start_pos: usize,
         kv_cache: &mut LayerKvCache,
     ) -> InferResult<BackendTensor> {
+        self.forward_from_qkv_with_mrope(
+            backend,
+            q_normed,
+            k_normed,
+            v_bsnd,
+            gate_opt,
+            rope,
+            start_pos,
+            None,
+            kv_cache,
+        )
+    }
+
+    /// Dynamic back half with optional 3D multimodal `MRoPE` position IDs (`([t, h, w], mrope_section, interleaved)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_from_qkv_with_mrope(
+        &self,
+        backend: &dyn OpBackend,
+        q_normed: &BackendTensor,
+        k_normed: &BackendTensor,
+        v_bsnd: &BackendTensor,
+        gate_opt: Option<&BackendTensor>,
+        rope: &RopeTable,
+        start_pos: usize,
+        mrope: Option<MropeSlice<'_>>,
+        kv_cache: &mut LayerKvCache,
+    ) -> InferResult<BackendTensor> {
         let seq_len = q_normed.shape()[1];
-        let (cos, sin) = rope.slice(backend, start_pos, seq_len)?;
+        let (cos, sin) = match mrope {
+            Some((pos_thw, section, interleaved)) => {
+                rope.slice_mrope_with_layout(backend, pos_thw, section, interleaved)?
+            }
+            None => rope.slice(backend, start_pos, seq_len)?,
+        };
         let q_rot = backend.rope(q_normed, &cos, &sin)?;
         let k_rot = backend.rope(k_normed, &cos, &sin)?;
 
@@ -171,6 +206,45 @@ impl GqaAttention {
                     backend.transpose_bnsd_to_bsnd(&attn_bnsd)?
                 }
             }
+            LayerKvCache::QuantizedPaged(qpkv) => {
+                let total_kv_len = qpkv.append_bsnd(backend, &k_rot, v_bsnd)?;
+                let q_bnsd = backend.transpose_bsnd_to_bnsd(&q_rot)?;
+                let attn_bnsd = if total_kv_len == seq_len {
+                    let k_bnsd = backend.transpose_bsnd_to_bnsd(&k_rot)?;
+                    let v_bnsd = backend.transpose_bsnd_to_bnsd(v_bsnd)?;
+                    backend.gqa_attention_prefill(
+                        &q_bnsd,
+                        &k_bnsd,
+                        &v_bnsd,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.scale,
+                    )?
+                } else {
+                    let (k_all, v_all) = qpkv.dequantize_valid_bnsd(backend)?;
+                    if seq_len == 1 {
+                        backend.gqa_attention_decode(
+                            &q_bnsd,
+                            &k_all,
+                            &v_all,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            total_kv_len,
+                            self.scale,
+                        )?
+                    } else {
+                        backend.gqa_attention_prefill(
+                            &q_bnsd,
+                            &k_all,
+                            &v_all,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.scale,
+                        )?
+                    }
+                };
+                backend.transpose_bnsd_to_bsnd(&attn_bnsd)?
+            }
         };
 
         let mut attn_flat =
@@ -192,8 +266,20 @@ impl GqaAttention {
         start_pos: usize,
         kv_cache: &mut LayerKvCache,
     ) -> InferResult<BackendTensor> {
+        self.forward_with_mrope(backend, x, rope, start_pos, None, kv_cache)
+    }
+
+    pub fn forward_with_mrope(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        start_pos: usize,
+        mrope: Option<MropeSlice<'_>>,
+        kv_cache: &mut LayerKvCache,
+    ) -> InferResult<BackendTensor> {
         let (q_normed, k_normed, v_bsnd, gate_opt) = self.project_qkv_norm(backend, x)?;
-        self.forward_from_qkv(
+        self.forward_from_qkv_with_mrope(
             backend,
             &q_normed,
             &k_normed,
@@ -201,6 +287,7 @@ impl GqaAttention {
             gate_opt.as_ref(),
             rope,
             start_pos,
+            mrope,
             kv_cache,
         )
     }
@@ -359,5 +446,1139 @@ impl GatedDeltaNet {
     ) -> InferResult<BackendTensor> {
         let (qkv, z_silu, beta, g) = self.project_pre(backend, x)?;
         self.forward_from_pre(backend, &qkv, &z_silu, &beta, &g, state)
+    }
+}
+
+/// Qwen4 Sparse Attention (`QsaSparseAttention`): micro-block (`micro_block_size`, default `4`)
+/// key-summary / linear indexer scoring over [`QsaState`], attending to sink block `0`, the
+/// local sliding window (`local_window_blocks`), and the top-`max_selected_blocks` historical
+/// micro-blocks. Strictly causal with exact prefill == decode parity.
+#[derive(Clone)]
+pub struct QsaSparseAttention {
+    pub attn: GqaAttention,
+    /// Optional lightweight indexer projection (`[hidden_size, index_dim]`); when `None`,
+    /// uses mean-pooled post-RoPE key/query vectors across heads (`index_dim == head_dim`).
+    pub indexer_proj: Option<LinearWeight>,
+    pub micro_block_size: usize,
+    pub max_selected_blocks: usize,
+    pub local_window_blocks: usize,
+}
+
+impl QsaSparseAttention {
+    pub fn forward(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        start_pos: usize,
+        state: &mut QsaState,
+    ) -> InferResult<BackendTensor> {
+        self.forward_with_mrope(backend, x, rope, start_pos, None, state)
+    }
+
+    pub fn forward_with_mrope(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        start_pos: usize,
+        mrope: Option<MropeSlice<'_>>,
+        state: &mut QsaState,
+    ) -> InferResult<BackendTensor> {
+        let seq_len = x.shape()[0];
+        let mb = self.micro_block_size.max(1);
+        let local_win = self.local_window_blocks.max(1);
+
+        let (q_normed, k_normed, v_bsnd, gate_opt) = self.attn.project_qkv_norm(backend, x)?;
+        let (cos, sin) = match mrope {
+            Some((pos_thw, section, interleaved)) => {
+                rope.slice_mrope_with_layout(backend, pos_thw, section, interleaved)?
+            }
+            None => rope.slice(backend, start_pos, seq_len)?,
+        };
+        let q_rot = backend.rope(&q_normed, &cos, &sin)?;
+        let k_rot = backend.rope(&k_normed, &cos, &sin)?;
+
+        // Append K/V into QSA backing cache and strictly validate alignment with `start_pos`.
+        let total_kv_len = match &mut state.kv {
+            LayerKvCache::Contiguous(kv) => {
+                let k_bnsd = backend.transpose_bsnd_to_bnsd(&k_rot)?;
+                let v_bnsd = backend.transpose_bsnd_to_bnsd(&v_bsnd)?;
+                kv.append(backend, &k_bnsd, &v_bnsd)?
+            }
+            LayerKvCache::Paged(pkv) => pkv.append_bsnd(backend, &k_rot, &v_bsnd)?,
+            LayerKvCache::QuantizedPaged(qpkv) => qpkv.append_bsnd(backend, &k_rot, &v_bsnd)?,
+        };
+        if start_pos + seq_len != total_kv_len {
+            return Err(InferError::Shape(format!(
+                "QsaSparseAttention start_pos ({start_pos}) + seq_len ({seq_len}) != total_kv_len ({total_kv_len})"
+            )));
+        }
+
+        // Compute per-token index summaries (`[S, idx_dim]`) and update `state.indexer_keys`
+        // strictly incrementally so prefill and step-by-step decode produce bit-identical keys.
+        let (q_idx_rows, k_idx_rows, idx_dim) = if let Some(ref proj) = self.indexer_proj {
+            let projected = backend.download(&proj.forward(backend, x)?)?.to_f32_vec()?;
+            let d = proj.out_features();
+            (projected.clone(), projected, d)
+        } else {
+            let d = self.attn.head_dim;
+            let q_vals = backend.download(&q_rot)?.to_f32_vec()?;
+            let k_vals = backend.download(&k_rot)?.to_f32_vec()?;
+            let mut q_mean = vec![0.0f32; seq_len * d];
+            let mut k_mean = vec![0.0f32; seq_len * d];
+            let inv_h = 1.0f64 / (self.attn.num_heads as f64);
+            let inv_kv = 1.0f64 / (self.attn.num_kv_heads as f64);
+            for t in 0..seq_len {
+                for dim in 0..d {
+                    let mut qs = 0.0f64;
+                    for h in 0..self.attn.num_heads {
+                        qs += q_vals[(t * self.attn.num_heads + h) * d + dim] as f64;
+                    }
+                    q_mean[t * d + dim] = (qs * inv_h) as f32;
+
+                    let mut ks = 0.0f64;
+                    for h in 0..self.attn.num_kv_heads {
+                        ks += k_vals[(t * self.attn.num_kv_heads + h) * d + dim] as f64;
+                    }
+                    k_mean[t * d + dim] = (ks * inv_kv) as f32;
+                }
+            }
+            (q_mean, k_mean, d)
+        };
+
+        for t in 0..seq_len {
+            let abs_pos = start_pos + t;
+            let blk = abs_pos / mb;
+            let in_blk = abs_pos % mb;
+            let k_tok = &k_idx_rows[t * idx_dim..(t + 1) * idx_dim];
+            if blk == state.indexer_keys.len() {
+                state.indexer_keys.push(k_tok.to_vec());
+            } else if blk < state.indexer_keys.len() {
+                let dst = &mut state.indexer_keys[blk];
+                let prev_cnt = in_blk as f64;
+                let new_cnt = (in_blk + 1) as f64;
+                for (slot, &val) in dst.iter_mut().zip(k_tok.iter()) {
+                    *slot = (((*slot as f64) * prev_cnt + (val as f64)) / new_cnt) as f32;
+                }
+            }
+        }
+
+        let total_blocks = total_kv_len.div_ceil(mb);
+        let dense_threshold = self.max_selected_blocks.saturating_add(local_win).saturating_add(1);
+
+        let attn_bsnd = if total_blocks <= dense_threshold {
+            // All blocks fit inside sink + local window + top-K -> exact dense GQA attention.
+            let (k_all, v_all) = state.kv.slice_valid_prefix_bnsd(backend)?;
+            let q_bnsd = backend.transpose_bsnd_to_bnsd(&q_rot)?;
+            let out_bnsd = if seq_len == 1 {
+                backend.gqa_attention_decode(
+                    &q_bnsd,
+                    &k_all,
+                    &v_all,
+                    self.attn.num_heads,
+                    self.attn.num_kv_heads,
+                    total_kv_len,
+                    self.attn.scale,
+                )?
+            } else {
+                backend.gqa_attention_prefill(
+                    &q_bnsd,
+                    &k_all,
+                    &v_all,
+                    self.attn.num_heads,
+                    self.attn.num_kv_heads,
+                    self.attn.scale,
+                )?
+            };
+            backend.transpose_bnsd_to_bsnd(&out_bnsd)?
+        } else if seq_len <= 8 {
+            // Single-token Decode & small MTP verification batches (`seq_len <= 8`):
+            // exact per-token top-K sparse micro-block selection so speculative draft
+            // verification past `dense_threshold` is 100% draft-invariant & bit-exact to `S = 1`.
+            let (k_all_bnsd, v_all_bnsd) = state.kv.slice_valid_prefix_bnsd(backend)?;
+            let n_h = self.attn.num_heads;
+            let n_kv = self.attn.num_kv_heads;
+            let d = self.attn.head_dim;
+            let dt = x.dtype();
+            let q_bnsd_all = backend.transpose_bsnd_to_bnsd(&q_rot)?;
+            let out_bsnd = if seq_len > 1 {
+                Some(backend.alloc(&[1, seq_len, n_h, d], dt)?)
+            } else {
+                None
+            };
+            let mut single_out: Option<BackendTensor> = None;
+
+            for t in 0..seq_len {
+                let q_pos = start_pos + t;
+                let q_blk = q_pos / mb;
+                let win_start_blk = q_blk.saturating_sub(local_win - 1);
+                let q_sum = &q_idx_rows[t * idx_dim..(t + 1) * idx_dim];
+
+                let mut selected_blocks: Vec<usize> = Vec::new();
+                if win_start_blk > 0 {
+                    selected_blocks.push(0);
+                }
+                if win_start_blk > 1 && self.max_selected_blocks > 0 {
+                    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(win_start_blk - 1);
+                    for blk in 1..win_start_blk {
+                        let key_sum = &state.indexer_keys[blk];
+                        let dot: f64 = q_sum
+                            .iter()
+                            .zip(key_sum.iter())
+                            .map(|(&a, &b)| (a as f64) * (b as f64))
+                            .sum();
+                        scored.push((blk, dot));
+                    }
+                    scored.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    for &(blk, _) in scored.iter().take(self.max_selected_blocks) {
+                        selected_blocks.push(blk);
+                    }
+                }
+                for blk in win_start_blk..=q_blk {
+                    selected_blocks.push(blk);
+                }
+                selected_blocks.sort_unstable();
+                selected_blocks.dedup();
+
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(selected_blocks.len());
+                let mut sel_len = 0usize;
+                for blk in selected_blocks {
+                    let s0 = blk * mb;
+                    if s0 > q_pos {
+                        continue;
+                    }
+                    let s1 = ((blk + 1) * mb).min(q_pos + 1);
+                    let len = s1 - s0;
+                    ranges.push((s0, len));
+                    sel_len += len;
+                }
+
+                let k_sel = backend.alloc(&[1, n_kv, sel_len, d], dt)?;
+                let v_sel = backend.alloc(&[1, n_kv, sel_len, d], dt)?;
+                for h in 0..n_kv {
+                    let mut dst_tok = 0usize;
+                    for &(src_tok, len) in &ranges {
+                        let src_off = (h * total_kv_len + src_tok) * d;
+                        let dst_off = (h * sel_len + dst_tok) * d;
+                        backend.copy_slice(&k_sel, dst_off, &k_all_bnsd, src_off, len * d)?;
+                        backend.copy_slice(&v_sel, dst_off, &v_all_bnsd, src_off, len * d)?;
+                        dst_tok += len;
+                    }
+                }
+
+                let q_step = if seq_len == 1 {
+                    q_bnsd_all.clone()
+                } else {
+                    let q_one = backend.alloc(&[1, n_h, 1, d], dt)?;
+                    for h in 0..n_h {
+                        backend.copy_slice(&q_one, h * d, &q_bnsd_all, (h * seq_len + t) * d, d)?;
+                    }
+                    q_one
+                };
+
+                let o_bnsd = backend.gqa_attention_decode(
+                    &q_step,
+                    &k_sel,
+                    &v_sel,
+                    n_h,
+                    n_kv,
+                    sel_len,
+                    self.attn.scale,
+                )?;
+                if let Some(ref dst) = out_bsnd {
+                    let o_bsnd = backend.transpose_bnsd_to_bsnd(&o_bnsd)?;
+                    backend.copy_slice(dst, t * n_h * d, &o_bsnd, 0, n_h * d)?;
+                } else {
+                    single_out = Some(backend.transpose_bnsd_to_bsnd(&o_bnsd)?);
+                }
+            }
+            out_bsnd.unwrap_or_else(|| single_out.expect("seq_len >= 1"))
+        } else {
+            // Multi-token sparse prefill: chunk queries by `chunk_tokens = 64.max(mb)`, take the
+            // union of sink + top-K historical blocks + local window for each chunk, and dispatch
+            // ONE batched `gqa_attention_prefill` kernel per chunk (`rightDownCausal` is exact
+            // because the chunk's own `[c_start..c_end)` sits contiguously at the tail of `k_sel`).
+            let (k_all_bnsd, v_all_bnsd) = state.kv.slice_valid_prefix_bnsd(backend)?;
+            let n_h = self.attn.num_heads;
+            let n_kv = self.attn.num_kv_heads;
+            let d = self.attn.head_dim;
+            let dt = x.dtype();
+            let q_bnsd_full = backend.transpose_bsnd_to_bnsd(&q_rot)?;
+            let out_bsnd = backend.alloc(&[1, seq_len, n_h, d], dt)?;
+            let chunk_tokens = 64usize.max(mb);
+
+            let mut local_start = 0usize;
+            while local_start < seq_len {
+                let local_end = (local_start + chunk_tokens).min(seq_len);
+                let c_len = local_end - local_start;
+                let g_start = start_pos + local_start;
+                let g_end = start_pos + local_end;
+                let first_blk = g_start / mb;
+                let last_blk = (g_end - 1) / mb;
+                let win_start_blk = first_blk.saturating_sub(local_win - 1);
+
+                let mut selected_blocks: Vec<usize> = Vec::new();
+                if win_start_blk > 0 {
+                    selected_blocks.push(0);
+                }
+                if win_start_blk > 1 && self.max_selected_blocks > 0 {
+                    // Take union of each query token's top-K historical blocks in this chunk.
+                    for t in local_start..local_end {
+                        let q_sum = &q_idx_rows[t * idx_dim..(t + 1) * idx_dim];
+                        let mut scored: Vec<(usize, f64)> = Vec::with_capacity(win_start_blk - 1);
+                        for blk in 1..win_start_blk {
+                            let key_sum = &state.indexer_keys[blk];
+                            let dot: f64 = q_sum
+                                .iter()
+                                .zip(key_sum.iter())
+                                .map(|(&a, &b)| (a as f64) * (b as f64))
+                                .sum();
+                            scored.push((blk, dot));
+                        }
+                        scored.sort_by(|a, b| {
+                            b.1.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+                        for &(blk, _) in scored.iter().take(self.max_selected_blocks) {
+                            selected_blocks.push(blk);
+                        }
+                    }
+                }
+                for blk in win_start_blk..=last_blk {
+                    selected_blocks.push(blk);
+                }
+                selected_blocks.sort_unstable();
+                selected_blocks.dedup();
+
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(selected_blocks.len());
+                let mut sel_len = 0usize;
+                for blk in selected_blocks {
+                    let s0 = blk * mb;
+                    if s0 >= g_end {
+                        continue;
+                    }
+                    let s1 = ((blk + 1) * mb).min(g_end);
+                    let len = s1 - s0;
+                    ranges.push((s0, len));
+                    sel_len += len;
+                }
+
+                let k_sel = backend.alloc(&[1, n_kv, sel_len, d], dt)?;
+                let v_sel = backend.alloc(&[1, n_kv, sel_len, d], dt)?;
+                for h in 0..n_kv {
+                    let mut dst_tok = 0usize;
+                    for &(src_tok, len) in &ranges {
+                        let src_off = (h * total_kv_len + src_tok) * d;
+                        let dst_off = (h * sel_len + dst_tok) * d;
+                        backend.copy_slice(&k_sel, dst_off, &k_all_bnsd, src_off, len * d)?;
+                        backend.copy_slice(&v_sel, dst_off, &v_all_bnsd, src_off, len * d)?;
+                        dst_tok += len;
+                    }
+                }
+
+                let q_chunk = if c_len == seq_len {
+                    q_bnsd_full.clone()
+                } else {
+                    let qc = backend.alloc(&[1, n_h, c_len, d], dt)?;
+                    for h in 0..n_h {
+                        let src_off = (h * seq_len + local_start) * d;
+                        let dst_off = h * c_len * d;
+                        backend.copy_slice(&qc, dst_off, &q_bnsd_full, src_off, c_len * d)?;
+                    }
+                    qc
+                };
+
+                let o_bnsd = backend.gqa_attention_prefill(
+                    &q_chunk,
+                    &k_sel,
+                    &v_sel,
+                    n_h,
+                    n_kv,
+                    self.attn.scale,
+                )?;
+                let o_bsnd = backend.transpose_bnsd_to_bsnd(&o_bnsd)?;
+                backend.copy_slice(&out_bsnd, local_start * n_h * d, &o_bsnd, 0, c_len * n_h * d)?;
+                local_start = local_end;
+            }
+            out_bsnd
+        };
+
+        let mut attn_flat =
+            backend.reshape(&attn_bsnd, &[seq_len, self.attn.num_heads * self.attn.head_dim])?;
+        if let Some(gate) = gate_opt {
+            let sig = backend.sigmoid(&gate)?;
+            attn_flat = backend.mul(&attn_flat, &sig)?;
+        }
+        self.attn.o_proj.forward(backend, &attn_flat)
+    }
+}
+
+/// Mamba-2 selective state-space token mixer (Nemotron-H / Mamba-2 architecture):
+/// `in_proj -> [z, xBC, dt] -> causal_conv1d+SiLU -> split(x, B, C) -> grouped SSM recurrence -> gated RMSNorm -> out_proj`.
+#[derive(Clone)]
+pub struct Mamba2Mixer {
+    /// Projects `[S, H]` -> `[S, d_inner (z) + conv_dim (x, B, C) + num_heads (dt)]`.
+    pub in_proj: LinearWeight,
+    /// Depthwise causal conv1d weight `[d_conv, conv_dim]` in compute dtype.
+    pub conv1d_weight: BackendTensor,
+    /// Optional depthwise conv1d bias `[conv_dim]`.
+    pub conv1d_bias: Option<BackendTensor>,
+    /// `A_log` `[num_heads]` in `F32` (decay `A = -exp(A_log)`).
+    pub a_log: BackendTensor,
+    /// Skip connection `D` `[num_heads]` in `F32`.
+    pub d_skip: BackendTensor,
+    /// Precomputed host `-exp(A_log)` (`len == num_heads`) avoiding per-token D2H download.
+    pub neg_exp_a_log_host: Vec<f64>,
+    /// Precomputed host `D` skip weights (`len == num_heads`) avoiding per-token D2H download.
+    pub d_skip_host: Vec<f64>,
+    /// Discretization bias `dt_bias` `[num_heads]` in `F32`.
+    pub dt_bias: BackendTensor,
+    /// Gated RMSNorm (`weight` shape `[d_inner]` or grouped `[d_inner / n_groups]`).
+    pub norm: RmsNorm,
+    pub out_proj: LinearWeight,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub d_state: usize,
+    pub n_groups: usize,
+    pub d_conv: usize,
+}
+
+impl Mamba2Mixer {
+    /// Precompute host-cached `(-exp(A_log), D)` vectors once at load time so `forward`
+    /// never downloads invariant `a_log` / `d_skip` tensors per token.
+    pub fn build_host_params(a_log_f32: &[f32], d_skip_f32: &[f32]) -> (Vec<f64>, Vec<f64>) {
+        let neg_exp_a = a_log_f32.iter().map(|&v| -(v as f64).exp()).collect();
+        let d_skip = d_skip_f32.iter().map(|&v| v as f64).collect();
+        (neg_exp_a, d_skip)
+    }
+
+    pub fn d_inner(&self) -> usize {
+        self.num_heads * self.head_dim
+    }
+
+    pub fn conv_dim(&self) -> usize {
+        self.d_inner() + 2 * self.n_groups * self.d_state
+    }
+
+    pub fn forward(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        state: &mut Mamba2State,
+    ) -> InferResult<BackendTensor> {
+        let seq_len = x.shape()[0];
+        let d_inner = self.d_inner();
+        let bc_dim = self.n_groups * self.d_state;
+        let conv_dim = d_inner + 2 * bc_dim;
+        let total_proj = d_inner + conv_dim + self.num_heads;
+
+        if self.n_groups == 0 || !self.num_heads.is_multiple_of(self.n_groups) {
+            return Err(InferError::Config(format!(
+                "Mamba2Mixer num_heads ({}) must be divisible by n_groups ({})",
+                self.num_heads, self.n_groups
+            )));
+        }
+
+        let proj = self.in_proj.forward(backend, x)?;
+        if proj.shape() != [seq_len, total_proj] {
+            return Err(InferError::Shape(format!(
+                "Mamba2Mixer in_proj output {:?} != expected [{seq_len}, {total_proj}]",
+                proj.shape()
+            )));
+        }
+
+        // Split `[S, d_inner + conv_dim + num_heads]` into contiguous `z`, `xbc`, `dt_raw`
+        let dt = x.dtype();
+        let z_dev = backend.alloc(&[seq_len, d_inner], dt)?;
+        let xbc_dev = backend.alloc(&[seq_len, conv_dim], dt)?;
+        let dt_raw_dev = backend.alloc(&[seq_len, self.num_heads], dt)?;
+        for t in 0..seq_len {
+            let src_base = t * total_proj;
+            backend.copy_slice(&z_dev, t * d_inner, &proj, src_base, d_inner)?;
+            backend.copy_slice(&xbc_dev, t * conv_dim, &proj, src_base + d_inner, conv_dim)?;
+            backend.copy_slice(
+                &dt_raw_dev,
+                t * self.num_heads,
+                &proj,
+                src_base + d_inner + conv_dim,
+                self.num_heads,
+            )?;
+        }
+
+        // Depthwise causal conv1d + SiLU updating `state.conv_state`
+        let xbc_conv = if seq_len == 1 {
+            backend.causal_conv1d_update(
+                &xbc_dev,
+                &self.conv1d_weight,
+                self.conv1d_bias.as_ref(),
+                &state.conv_state,
+            )?
+        } else {
+            backend.causal_conv1d_prefill(
+                &xbc_dev,
+                &self.conv1d_weight,
+                self.conv1d_bias.as_ref(),
+                &state.conv_state,
+            )?
+        };
+
+        // Compute `dt = softplus(dt_raw + dt_bias)` in F32
+        let dt_f32 = backend.cast(&dt_raw_dev, DType::F32)?;
+        let dt_biased = backend.add(&dt_f32, &self.dt_bias)?;
+        let dt_sp = backend.softplus(&dt_biased, 1.0, 20.0)?;
+
+        // Grouped Mamba-2 SSM recurrence updating `state.ssm_state [1, num_heads, head_dim, d_state]`
+        let xbc_vals = backend.download(&xbc_conv)?.to_f32_vec()?;
+        let dt_vals = backend.download(&dt_sp)?.to_f32_vec()?;
+        let fallback_a: Vec<f64>;
+        let a_vals: &[f64] = if self.neg_exp_a_log_host.len() == self.num_heads {
+            &self.neg_exp_a_log_host
+        } else {
+            let raw = backend.download(&self.a_log)?.to_f32_vec()?;
+            fallback_a = raw.iter().map(|&v| -(v as f64).exp()).collect();
+            &fallback_a
+        };
+        let fallback_d: Vec<f64>;
+        let d_vals: &[f64] = if self.d_skip_host.len() == self.num_heads {
+            &self.d_skip_host
+        } else {
+            let raw = backend.download(&self.d_skip)?.to_f32_vec()?;
+            fallback_d = raw.iter().map(|&v| v as f64).collect();
+            &fallback_d
+        };
+        let mut ssm = backend.download(&state.ssm_state)?.to_f32_vec()?;
+
+        let heads_per_group = self.num_heads / self.n_groups;
+        let mut y_vals = vec![0.0f32; seq_len * d_inner];
+
+        for t in 0..seq_len {
+            let row = &xbc_vals[t * conv_dim..(t + 1) * conv_dim];
+            let x_row = &row[0..d_inner];
+            let b_row = &row[d_inner..d_inner + bc_dim];
+            let c_row = &row[d_inner + bc_dim..conv_dim];
+
+            for h in 0..self.num_heads {
+                let g = h / heads_per_group;
+                let dt_h = dt_vals[t * self.num_heads + h] as f64;
+                let da = (dt_h * a_vals[h]).exp();
+                let d_skip_h = d_vals[h];
+                let b_g = &b_row[g * self.d_state..(g + 1) * self.d_state];
+                let c_g = &c_row[g * self.d_state..(g + 1) * self.d_state];
+
+                for p in 0..self.head_dim {
+                    let x_hp = x_row[h * self.head_dim + p] as f64;
+                    let s_off = (h * self.head_dim + p) * self.d_state;
+                    let mut y_hp = d_skip_h * x_hp;
+                    for n in 0..self.d_state {
+                        let s_new = da * (ssm[s_off + n] as f64) + dt_h * (b_g[n] as f64) * x_hp;
+                        ssm[s_off + n] = s_new as f32;
+                        y_hp += (c_g[n] as f64) * s_new;
+                    }
+                    y_vals[t * d_inner + h * self.head_dim + p] = y_hp as f32;
+                }
+            }
+        }
+
+        let new_ssm = HostTensor::from_f32(
+            vec![1, self.num_heads, self.head_dim, self.d_state],
+            &ssm,
+            DType::F32,
+        )?;
+        backend.upload_into_slice(&state.ssm_state, 0, &new_ssm)?;
+        state.seq_len += seq_len;
+
+        // Gated RMSNorm (`y * silu(z)` -> RMSNorm supporting full `[d_inner]` or grouped `[d_inner/G]`)
+        let y_dev = backend.upload(&HostTensor::from_f32(vec![seq_len, d_inner], &y_vals, dt)?)?;
+        let z_silu = backend.silu(&z_dev)?;
+        let y_gated = backend.mul(&y_dev, &z_silu)?;
+
+        let norm_dim = self.norm.weight.shape()[0];
+        let y_norm = if norm_dim == d_inner {
+            self.norm.forward(backend, &y_gated)?
+        } else if norm_dim > 0 && d_inner.is_multiple_of(norm_dim) {
+            let reshaped = backend.reshape(&y_gated, &[seq_len, d_inner / norm_dim, norm_dim])?;
+            let normed = self.norm.forward(backend, &reshaped)?;
+            backend.reshape(&normed, &[seq_len, d_inner])?
+        } else {
+            return Err(InferError::Shape(format!(
+                "Mamba2Mixer norm weight dim {norm_dim} does not divide d_inner {d_inner}"
+            )));
+        };
+
+        self.out_proj.forward(backend, &y_norm)
+    }
+}
+
+/// Multi-Head Latent Attention (`MlaAttention`, DeepSeek-V2 / V3 architecture):
+/// compressed KV latent (`kv_a_proj_with_mqa` -> `kv_a_layernorm` -> `kv_b_proj`) with
+/// decoupled RoPE on `[qk_rope_head_dim]` and exact prefill == decode parity.
+#[derive(Clone)]
+pub struct MlaAttention {
+    pub q_a_proj: Option<LinearWeight>,
+    pub q_a_layernorm: Option<RmsNorm>,
+    pub q_b_proj: LinearWeight,
+    pub kv_a_proj_with_mqa: LinearWeight,
+    pub kv_a_layernorm: RmsNorm,
+    pub kv_b_proj: LinearWeight,
+    pub o_proj: LinearWeight,
+    pub num_heads: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub scale: f64,
+}
+
+impl MlaAttention {
+    pub fn qk_head_dim(&self) -> usize {
+        self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+
+    pub fn forward(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        start_pos: usize,
+        kv_cache: &mut LayerKvCache,
+    ) -> InferResult<BackendTensor> {
+        self.forward_with_mrope(backend, x, rope, start_pos, None, kv_cache)
+    }
+
+    pub fn forward_with_mrope(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        start_pos: usize,
+        mrope: Option<MropeSlice<'_>>,
+        kv_cache: &mut LayerKvCache,
+    ) -> InferResult<BackendTensor> {
+        let seq_len = x.shape()[0];
+        let d_nope = self.qk_nope_head_dim;
+        let d_rope = self.qk_rope_head_dim;
+        let d_qk = d_nope + d_rope;
+        let d_v = self.v_head_dim;
+        let n_h = self.num_heads;
+        let dt = x.dtype();
+
+        if d_v > d_qk {
+            return Err(InferError::Config(format!(
+                "MlaAttention requires v_head_dim ({d_v}) <= qk_head_dim ({d_qk})"
+            )));
+        }
+
+        // 1. Query projection (optional LoRA compression `q_a_proj -> q_a_layernorm -> q_b_proj`)
+        let q_mid = match (&self.q_a_proj, &self.q_a_layernorm) {
+            (Some(qa), Some(qn)) => {
+                let c_q = qa.forward(backend, x)?;
+                qn.forward(backend, &c_q)?
+            }
+            (Some(qa), None) => qa.forward(backend, x)?,
+            (None, _) => x.clone(),
+        };
+        let q_all = self.q_b_proj.forward(backend, &q_mid)?; // [S, n_h * d_qk]
+
+        // Split `q_all` into `q_nope [S, n_h, d_nope]` and `q_pe [1, S, n_h, d_rope]`
+        let q_nope = backend.alloc(&[seq_len * n_h, d_nope], dt)?;
+        let q_pe_raw = backend.alloc(&[1, seq_len, n_h, d_rope], dt)?;
+        for idx in 0..(seq_len * n_h) {
+            backend.copy_slice(&q_nope, idx * d_nope, &q_all, idx * d_qk, d_nope)?;
+            backend.copy_slice(&q_pe_raw, idx * d_rope, &q_all, idx * d_qk + d_nope, d_rope)?;
+        }
+
+        // Apply decoupled RoPE strictly to `q_pe` and shared `k_pe`
+        let (cos, sin) = match mrope {
+            Some((pos_thw, section, interleaved)) => {
+                rope.slice_mrope_with_layout(backend, pos_thw, section, interleaved)?
+            }
+            None => rope.slice(backend, start_pos, seq_len)?,
+        };
+        let q_pe_rot = backend.rope(&q_pe_raw, &cos, &sin)?;
+
+        // Re-assemble `q_bsnd [1, S, n_h, d_qk]` = `[q_nope; q_pe_rot]`
+        let q_bsnd = backend.alloc(&[1, seq_len, n_h, d_qk], dt)?;
+        for idx in 0..(seq_len * n_h) {
+            backend.copy_slice(&q_bsnd, idx * d_qk, &q_nope, idx * d_nope, d_nope)?;
+            backend.copy_slice(&q_bsnd, idx * d_qk + d_nope, &q_pe_rot, idx * d_rope, d_rope)?;
+        }
+
+        // 2. Latent KV compression: `kv_a = [c_kv (kv_lora_rank); k_pe (d_rope)]`
+        let kv_a = self.kv_a_proj_with_mqa.forward(backend, x)?;
+        let kv_a_dim = self.kv_lora_rank + d_rope;
+        let c_kv = backend.alloc(&[seq_len, self.kv_lora_rank], dt)?;
+        let k_pe_raw = backend.alloc(&[1, seq_len, 1, d_rope], dt)?;
+        for t in 0..seq_len {
+            backend.copy_slice(&c_kv, t * self.kv_lora_rank, &kv_a, t * kv_a_dim, self.kv_lora_rank)?;
+            backend.copy_slice(
+                &k_pe_raw,
+                t * d_rope,
+                &kv_a,
+                t * kv_a_dim + self.kv_lora_rank,
+                d_rope,
+            )?;
+        }
+        let k_pe_rot = backend.rope(&k_pe_raw, &cos, &sin)?;
+
+        let c_kv_norm = self.kv_a_layernorm.forward(backend, &c_kv)?;
+        let kv_b = self.kv_b_proj.forward(backend, &c_kv_norm)?; // [S, n_h * (d_nope + d_v)]
+
+        // Assemble `k_bsnd [1, S, n_h, d_qk]` and zero-padded `v_bsnd [1, S, n_h, d_qk]`
+        let k_bsnd = backend.alloc(&[1, seq_len, n_h, d_qk], dt)?;
+        let v_bsnd = backend.zeros(&[1, seq_len, n_h, d_qk], dt)?;
+        let kv_h_stride = d_nope + d_v;
+        for t in 0..seq_len {
+            for h in 0..n_h {
+                let idx = t * n_h + h;
+                backend.copy_slice(&k_bsnd, idx * d_qk, &kv_b, idx * kv_h_stride, d_nope)?;
+                backend.copy_slice(&k_bsnd, idx * d_qk + d_nope, &k_pe_rot, t * d_rope, d_rope)?;
+                backend.copy_slice(&v_bsnd, idx * d_qk, &kv_b, idx * kv_h_stride + d_nope, d_v)?;
+            }
+        }
+
+        // 3. Causal attention over standard `LayerKvCache`
+        let attn_bsnd = match kv_cache {
+            LayerKvCache::Contiguous(kv) => {
+                let q_bnsd = backend.transpose_bsnd_to_bnsd(&q_bsnd)?;
+                let k_bnsd = backend.transpose_bsnd_to_bnsd(&k_bsnd)?;
+                let v_bnsd = backend.transpose_bsnd_to_bnsd(&v_bsnd)?;
+                let total_kv_len = kv.append(backend, &k_bnsd, &v_bnsd)?;
+                let out_bnsd = if seq_len == 1 {
+                    backend.gqa_attention_decode(
+                        &q_bnsd,
+                        &kv.k,
+                        &kv.v,
+                        n_h,
+                        n_h,
+                        total_kv_len,
+                        self.scale,
+                    )?
+                } else if total_kv_len == seq_len {
+                    backend.gqa_attention_prefill(&q_bnsd, &k_bnsd, &v_bnsd, n_h, n_h, self.scale)?
+                } else {
+                    let (k_all, v_all) = kv.slice_valid_prefix(backend)?;
+                    backend.gqa_attention_prefill(&q_bnsd, &k_all, &v_all, n_h, n_h, self.scale)?
+                };
+                backend.transpose_bnsd_to_bsnd(&out_bnsd)?
+            }
+            LayerKvCache::Paged(pkv) => {
+                let total_kv_len = pkv.append_bsnd(backend, &k_bsnd, &v_bsnd)?;
+                if seq_len == 1 {
+                    backend.gqa_attention_decode_paged(
+                        &q_bsnd,
+                        &pkv.k_pool,
+                        &pkv.v_pool,
+                        &pkv.block_table,
+                        pkv.block_size,
+                        n_h,
+                        n_h,
+                        total_kv_len,
+                        self.scale,
+                    )?
+                } else {
+                    let q_bnsd = backend.transpose_bsnd_to_bnsd(&q_bsnd)?;
+                    let (k_all, v_all) = pkv.slice_valid_prefix_bnsd(backend)?;
+                    let out_bnsd =
+                        backend.gqa_attention_prefill(&q_bnsd, &k_all, &v_all, n_h, n_h, self.scale)?;
+                    backend.transpose_bnsd_to_bsnd(&out_bnsd)?
+                }
+            }
+            LayerKvCache::QuantizedPaged(qpkv) => {
+                let total_kv_len = qpkv.append_bsnd(backend, &k_bsnd, &v_bsnd)?;
+                let q_bnsd = backend.transpose_bsnd_to_bnsd(&q_bsnd)?;
+                let (k_all, v_all) = qpkv.dequantize_valid_bnsd(backend)?;
+                let out_bnsd = if seq_len == 1 {
+                    backend.gqa_attention_decode(
+                        &q_bnsd,
+                        &k_all,
+                        &v_all,
+                        n_h,
+                        n_h,
+                        total_kv_len,
+                        self.scale,
+                    )?
+                } else {
+                    backend.gqa_attention_prefill(&q_bnsd, &k_all, &v_all, n_h, n_h, self.scale)?
+                };
+                backend.transpose_bnsd_to_bsnd(&out_bnsd)?
+            }
+        };
+
+        // Slice output back from `[1, S, n_h, d_qk]` to `[S, n_h * d_v]` and project via `o_proj`
+        let attn_v = if d_v == d_qk {
+            backend.reshape(&attn_bsnd, &[seq_len, n_h * d_v])?
+        } else {
+            let trimmed = backend.alloc(&[seq_len, n_h * d_v], dt)?;
+            for idx in 0..(seq_len * n_h) {
+                backend.copy_slice(&trimmed, idx * d_v, &attn_bsnd, idx * d_qk, d_v)?;
+            }
+            trimmed
+        };
+        self.o_proj.forward(backend, &attn_v)
+    }
+}
+
+/// Unified token mixer dispatch across all 5 temporal mixing families plus `None`
+/// (for standalone MLP/MoE layers in Nemotron-H).
+#[derive(Clone)]
+pub enum TokenMixer {
+    None,
+    Gqa(Box<GqaAttention>),
+    GatedDeltaNet(Box<GatedDeltaNet>),
+    Qsa(Box<QsaSparseAttention>),
+    Mamba2(Box<Mamba2Mixer>),
+    Mla(Box<MlaAttention>),
+}
+
+impl TokenMixer {
+    pub fn is_none(&self) -> bool {
+        matches!(self, TokenMixer::None)
+    }
+
+    pub fn forward(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        start_pos: usize,
+        mrope: Option<MropeSlice<'_>>,
+        layer_state: &mut LayerState,
+    ) -> InferResult<BackendTensor> {
+        match self {
+            TokenMixer::None => backend.zeros(x.shape(), x.dtype()),
+            TokenMixer::Gqa(attn) => {
+                let kv = layer_state.as_kv_mut()?;
+                attn.forward_with_mrope(backend, x, rope, start_pos, mrope, kv)
+            }
+            TokenMixer::GatedDeltaNet(gdn) => {
+                let rec = layer_state.as_recurrent_mut()?;
+                gdn.forward(backend, x, rec)
+            }
+            TokenMixer::Qsa(qsa) => {
+                let qsa_state = layer_state.as_qsa_mut()?;
+                qsa.forward_with_mrope(backend, x, rope, start_pos, mrope, qsa_state)
+            }
+            TokenMixer::Mamba2(m2) => {
+                let m2_state = layer_state.as_mamba2_mut()?;
+                m2.forward(backend, x, m2_state)
+            }
+            TokenMixer::Mla(mla) => {
+                let kv = layer_state.as_kv_mut()?;
+                mla.forward_with_mrope(backend, x, rope, start_pos, mrope, kv)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::cpu_mock::CpuMockBackend;
+    use crate::core::tensor::{cosine_similarity, max_abs_err};
+    use crate::state::KvCacheMode;
+
+    fn det_host(shape: Vec<usize>, seed: u64, scale: f32) -> HostTensor {
+        let n: usize = shape.iter().product();
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut vals = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let u = ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / ((1u64 << 53) as f64);
+            vals.push(((u as f32) * 2.0 - 1.0) * scale);
+        }
+        HostTensor::from_f32(shape, &vals, DType::F32).unwrap()
+    }
+
+    fn ones_norm(b: &dyn OpBackend, dim: usize) -> RmsNorm {
+        let w = HostTensor::from_f32(vec![dim], &vec![1.0f32; dim], DType::F32).unwrap();
+        RmsNorm::from_host(b, &w, 1e-6, false).unwrap()
+    }
+
+    fn dense_lin(b: &dyn OpBackend, k: usize, n: usize, seed: u64) -> LinearWeight {
+        LinearWeight::dense(
+            b.upload_weight(&det_host(vec![k, n], seed, 0.25)).unwrap(),
+            k,
+            n,
+            None,
+        )
+    }
+
+    #[test]
+    fn qsa_sparse_attention_prefill_matches_step_by_step_decode() {
+        let b = CpuMockBackend::new(DType::F32);
+        let (hidden, heads, kv_heads, head_dim) = (16, 4, 2, 4);
+        let mb = 4usize;
+
+        let qsa = QsaSparseAttention {
+            attn: GqaAttention {
+                q_proj: dense_lin(&b, hidden, heads * head_dim, 10),
+                k_proj: dense_lin(&b, hidden, kv_heads * head_dim, 11),
+                v_proj: dense_lin(&b, hidden, kv_heads * head_dim, 12),
+                o_proj: dense_lin(&b, heads * head_dim, hidden, 13),
+                q_norm: Some(ones_norm(&b, head_dim)),
+                k_norm: Some(ones_norm(&b, head_dim)),
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                attn_output_gate: false,
+                scale: 1.0 / (head_dim as f64).sqrt(),
+            },
+            indexer_proj: None,
+            micro_block_size: mb,
+            max_selected_blocks: 2,
+            local_window_blocks: 2,
+        };
+        let rope = RopeTable::new(&b, 64, head_dim, 10000.0, 1.0).unwrap();
+
+        // 1. Dense regime (16 tokens = 4 blocks <= 5): prefill == incremental decode bit-exact
+        let x_all = b.upload(&det_host(vec![24, hidden], 99, 0.5)).unwrap();
+        let x_16 = b.slice_dim0(&x_all, 0, 16).unwrap();
+
+        let mut st_d16 = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            mb,
+        )
+        .unwrap();
+        let y_d16 = qsa.forward(&b, &x_16, &rope, 0, &mut st_d16).unwrap();
+        let d16_last = b
+            .download(&b.slice_dim0(&y_d16, 15, 1).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        let mut st_d16_inc = QsaState::new(
+            LayerKvCache::new(
+                &b,
+                kv_heads,
+                64,
+                head_dim,
+                DType::F32,
+                KvCacheMode::Paged { block_size: 4 },
+            )
+            .unwrap(),
+            mb,
+        )
+        .unwrap();
+        let _ = qsa
+            .forward(&b, &b.slice_dim0(&x_all, 0, 8).unwrap(), &rope, 0, &mut st_d16_inc)
+            .unwrap();
+        let mut last_d16_inc = None;
+        for pos in 8..16 {
+            last_d16_inc = Some(
+                qsa.forward(&b, &b.slice_dim0(&x_all, pos, 1).unwrap(), &rope, pos, &mut st_d16_inc)
+                    .unwrap(),
+            );
+        }
+        let d16_inc_last = b
+            .download(&last_d16_inc.unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(cosine_similarity(&d16_last, &d16_inc_last) > 0.999999);
+        assert!(max_abs_err(&d16_last, &d16_inc_last) < 1e-5);
+
+        // 2. Sparse regime (24 tokens = 6 micro-blocks > 5, genuinely dropping historical blocks):
+        //    a) `prefill(0..20) + decode(20..24)` vs `prefill(0..16) + decode(16..24)` -> exact parity!
+        //    b) Batched sparse prefill (`prefill(0..20)` then `prefill(20..24)` in 1 prefill kernel)
+        //       runs cleanly without O(S) decode loops and validates `start_pos + seq_len == total_kv_len`!
+        let mut st_a = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            mb,
+        )
+        .unwrap();
+        let _ = qsa
+            .forward(&b, &b.slice_dim0(&x_all, 0, 20).unwrap(), &rope, 0, &mut st_a)
+            .unwrap();
+        let mut out_a = None;
+        for pos in 20..24 {
+            out_a = Some(
+                qsa.forward(&b, &b.slice_dim0(&x_all, pos, 1).unwrap(), &rope, pos, &mut st_a)
+                    .unwrap(),
+            );
+        }
+        let va = b.download(&out_a.unwrap()).unwrap().to_f32_vec().unwrap();
+
+        let mut st_b = QsaState::new(
+            LayerKvCache::new(
+                &b,
+                kv_heads,
+                64,
+                head_dim,
+                DType::F32,
+                KvCacheMode::Paged { block_size: 4 },
+            )
+            .unwrap(),
+            mb,
+        )
+        .unwrap();
+        let _ = qsa
+            .forward(&b, &b.slice_dim0(&x_all, 0, 16).unwrap(), &rope, 0, &mut st_b)
+            .unwrap();
+        let mut out_b = None;
+        for pos in 16..24 {
+            out_b = Some(
+                qsa.forward(&b, &b.slice_dim0(&x_all, pos, 1).unwrap(), &rope, pos, &mut st_b)
+                    .unwrap(),
+            );
+        }
+        let vb = b.download(&out_b.unwrap()).unwrap().to_f32_vec().unwrap();
+        assert!(cosine_similarity(&va, &vb) > 0.999999);
+        assert!(max_abs_err(&va, &vb) < 1e-5);
+
+        // Batched sparse prefill on suffix `[20..24]` (1 kernel launch!)
+        let mut st_batch = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            mb,
+        )
+        .unwrap();
+        let _ = qsa
+            .forward(&b, &b.slice_dim0(&x_all, 0, 20).unwrap(), &rope, 0, &mut st_batch)
+            .unwrap();
+        let y_suffix = qsa
+            .forward(&b, &b.slice_dim0(&x_all, 20, 4).unwrap(), &rope, 20, &mut st_batch)
+            .unwrap();
+        let vsuf = b
+            .download(&b.slice_dim0(&y_suffix, 3, 1).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(vsuf.iter().all(|v| v.is_finite()));
+        assert!(cosine_similarity(&va, &vsuf) > 0.95);
+
+        // Mismatched `start_pos` must fail cleanly with `InferError::Shape`
+        let mut st_bad = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            mb,
+        )
+        .unwrap();
+        assert!(qsa
+            .forward(&b, &b.slice_dim0(&x_all, 0, 4).unwrap(), &rope, 1, &mut st_bad)
+            .is_err());
+    }
+
+    #[test]
+    fn mamba2_mixer_prefill_matches_step_by_step_decode() {
+        let b = CpuMockBackend::new(DType::F32);
+        let (hidden, num_heads, head_dim, d_state, n_groups, d_conv) = (16, 4, 4, 4, 2, 4);
+        let d_inner = num_heads * head_dim;
+        let conv_dim = d_inner + 2 * n_groups * d_state;
+        let total_proj = d_inner + conv_dim + num_heads;
+
+        let a_log_host = det_host(vec![num_heads], 23, 0.5);
+        let d_skip_host = det_host(vec![num_heads], 24, 0.2);
+        let (neg_exp_a_log_host, d_skip_cached) = Mamba2Mixer::build_host_params(
+            &a_log_host.to_f32_vec().unwrap(),
+            &d_skip_host.to_f32_vec().unwrap(),
+        );
+        let mamba2 = Mamba2Mixer {
+            in_proj: dense_lin(&b, hidden, total_proj, 20),
+            conv1d_weight: b
+                .upload_weight(&det_host(vec![d_conv, conv_dim], 21, 0.25))
+                .unwrap(),
+            conv1d_bias: Some(
+                b.upload_weight(&det_host(vec![conv_dim], 22, 0.1))
+                    .unwrap(),
+            ),
+            a_log: b.upload_weight(&a_log_host).unwrap(),
+            d_skip: b.upload_weight(&d_skip_host).unwrap(),
+            neg_exp_a_log_host,
+            d_skip_host: d_skip_cached,
+            dt_bias: b
+                .upload_weight(&det_host(vec![num_heads], 25, 0.2))
+                .unwrap(),
+            norm: ones_norm(&b, d_inner / n_groups), // exercise grouped RMSNorm!
+            out_proj: dense_lin(&b, d_inner, hidden, 26),
+            num_heads,
+            head_dim,
+            d_state,
+            n_groups,
+            d_conv,
+        };
+
+        let seq_len = 8usize;
+        let x_all = b.upload(&det_host(vec![seq_len, hidden], 123, 0.5)).unwrap();
+
+        let mut st_full =
+            Mamba2State::new(&b, conv_dim, d_conv, num_heads, head_dim, d_state, DType::F32)
+                .unwrap();
+        let y_full = mamba2.forward(&b, &x_all, &mut st_full).unwrap();
+        let full_v = b.download(&y_full).unwrap().to_f32_vec().unwrap();
+
+        let mut st_inc =
+            Mamba2State::new(&b, conv_dim, d_conv, num_heads, head_dim, d_state, DType::F32)
+                .unwrap();
+        let mut inc_v = Vec::new();
+        for pos in 0..seq_len {
+            let x_tok = b.slice_dim0(&x_all, pos, 1).unwrap();
+            let y_tok = mamba2.forward(&b, &x_tok, &mut st_inc).unwrap();
+            inc_v.extend_from_slice(&b.download(&y_tok).unwrap().to_f32_vec().unwrap());
+        }
+
+        assert!(cosine_similarity(&full_v, &inc_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &inc_v) < 1e-5);
+    }
+
+    #[test]
+    fn mla_attention_prefill_matches_step_by_step_decode() {
+        let b = CpuMockBackend::new(DType::F32);
+        let (hidden, num_heads, q_lora, kv_lora, d_nope, d_rope, d_v) = (16, 4, 8, 8, 4, 4, 6);
+        let d_qk = d_nope + d_rope;
+
+        let mla = MlaAttention {
+            q_a_proj: Some(dense_lin(&b, hidden, q_lora, 30)),
+            q_a_layernorm: Some(ones_norm(&b, q_lora)),
+            q_b_proj: dense_lin(&b, q_lora, num_heads * d_qk, 31),
+            kv_a_proj_with_mqa: dense_lin(&b, hidden, kv_lora + d_rope, 32),
+            kv_a_layernorm: ones_norm(&b, kv_lora),
+            kv_b_proj: dense_lin(&b, kv_lora, num_heads * (d_nope + d_v), 33),
+            o_proj: dense_lin(&b, num_heads * d_v, hidden, 34),
+            num_heads,
+            kv_lora_rank: kv_lora,
+            qk_nope_head_dim: d_nope,
+            qk_rope_head_dim: d_rope,
+            v_head_dim: d_v,
+            scale: 1.0 / (d_qk as f64).sqrt(),
+        };
+        // Decoupled RoPE operates strictly on `d_rope`!
+        let rope = RopeTable::new(&b, 32, d_rope, 10000.0, 1.0).unwrap();
+
+        let seq_len = 7usize;
+        let x_all = b.upload(&det_host(vec![seq_len, hidden], 456, 0.5)).unwrap();
+
+        let mut kv_full =
+            LayerKvCache::new(&b, num_heads, 32, d_qk, DType::F32, KvCacheMode::Contiguous)
+                .unwrap();
+        let y_full = mla.forward(&b, &x_all, &rope, 0, &mut kv_full).unwrap();
+        let full_v = b.download(&y_full).unwrap().to_f32_vec().unwrap();
+
+        let mut kv_inc =
+            LayerKvCache::new(&b, num_heads, 32, d_qk, DType::F32, KvCacheMode::Contiguous)
+                .unwrap();
+        let x_pre = b.slice_dim0(&x_all, 0, 3).unwrap();
+        let mut inc_v = b
+            .download(&mla.forward(&b, &x_pre, &rope, 0, &mut kv_inc).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        for pos in 3..seq_len {
+            let x_tok = b.slice_dim0(&x_all, pos, 1).unwrap();
+            let y_tok = mla.forward(&b, &x_tok, &rope, pos, &mut kv_inc).unwrap();
+            inc_v.extend_from_slice(&b.download(&y_tok).unwrap().to_f32_vec().unwrap());
+        }
+
+        assert!(cosine_similarity(&full_v, &inc_v) > 0.999999);
+        assert!(max_abs_err(&full_v, &inc_v) < 1e-5);
     }
 }

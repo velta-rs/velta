@@ -2,13 +2,22 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::core::backend::{BackendTensor, LinearWeight, OpBackend, QuantLinearData};
+use crate::core::backend::{
+    BackendTensor, Fp8BlockLinearData, LinearWeight, Mxfp4LinearData, OpBackend, QuantLinearData,
+};
 use crate::core::offload::{
     align_up_256, PackedExpertDesc, PackedLinearDesc, PackedTensorSlice, PinnedExpertWeights,
 };
-use crate::core::tensor::{pack_signed_i4, unpack_signed_i4, DType, HostTensor};
+use crate::core::tensor::{
+    e8m0_to_f32, f4e2m1_to_f32, f8e4m3fn_to_f32, pack_signed_i4, unpack_f4e2m1_pair,
+    unpack_signed_i4, DType, HostTensor,
+};
 use crate::error::{InferError, InferResult};
+
+static WARNED_FP8_LOAD_DEQUANT: AtomicBool = AtomicBool::new(false);
+static WARNED_MXFP4_LOAD_DEQUANT: AtomicBool = AtomicBool::new(false);
 
 const CACHE_MAGIC: &[u8; 8] = b"VW4C0001";
 const STREAM_TRANSPOSE_THRESHOLD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
@@ -802,6 +811,136 @@ pub enum HostLinearWeight {
         quant: QuantizedLinearHost,
         bias: Option<HostTensor>,
     },
+    Fp8Block {
+        weight_kn: HostTensor,
+        scale_kn: HostTensor,
+        block_k: usize,
+        block_n: usize,
+        in_features: usize,
+        out_features: usize,
+        bias: Option<HostTensor>,
+    },
+    Mxfp4 {
+        weight_kn: HostTensor,
+        scale_kn: HostTensor,
+        group_size: usize,
+        in_features: usize,
+        out_features: usize,
+        bias: Option<HostTensor>,
+    },
+}
+
+/// Dequantize a block-wise FP8 E4M3FN `[K, N]` weight + `[Gk, Gn]` F32 scales into `[K, N]` `Vec<f32>`.
+pub fn dequantize_fp8_block_kn(
+    weight_kn: &HostTensor,
+    scale_kn: &HostTensor,
+    block_k: usize,
+    block_n: usize,
+) -> InferResult<Vec<f32>> {
+    if weight_kn.dtype != DType::F8E4M3FN {
+        return Err(InferError::DType(format!(
+            "dequantize_fp8_block_kn requires F8E4M3FN weight, got {:?}",
+            weight_kn.dtype
+        )));
+    }
+    if weight_kn.shape.len() != 2 || scale_kn.shape.len() != 2 || block_k == 0 || block_n == 0 {
+        return Err(InferError::Shape(format!(
+            "dequantize_fp8_block_kn invalid shapes w={:?}, scale={:?}, block=({block_k},{block_n})",
+            weight_kn.shape, scale_kn.shape
+        )));
+    }
+    let (k, n) = (weight_kn.shape[0], weight_kn.shape[1]);
+    let expected_gk = k.div_ceil(block_k);
+    let expected_gn = n.div_ceil(block_n);
+    if scale_kn.shape != [expected_gk, expected_gn] {
+        return Err(InferError::Shape(format!(
+            "dequantize_fp8_block_kn scale shape {:?} != expected [{expected_gk}, {expected_gn}]",
+            scale_kn.shape
+        )));
+    }
+    if weight_kn.data.len() != k * n {
+        return Err(InferError::Shape(format!(
+            "dequantize_fp8_block_kn weight byte_len {} != K*N ({})",
+            weight_kn.data.len(),
+            k * n
+        )));
+    }
+    let s_f32 = scale_kn.to_f32_vec()?;
+    if s_f32.len() != expected_gk * expected_gn {
+        return Err(InferError::Shape(format!(
+            "dequantize_fp8_block_kn scale len {} != {}",
+            s_f32.len(),
+            expected_gk * expected_gn
+        )));
+    }
+    let mut out = vec![0.0f32; k * n];
+    for row in 0..k {
+        let bk = row / block_k;
+        for col in 0..n {
+            let bn = col / block_n;
+            let idx = row * n + col;
+            out[idx] = f8e4m3fn_to_f32(weight_kn.data[idx]) * s_f32[bk * expected_gn + bn];
+        }
+    }
+    Ok(out)
+}
+
+/// Dequantize an OCP MXFP4 `[K, N]` (`F4E2M1`) weight + `[K/group_size, N]` (`F8E8M0`) scales into `[K, N]` `Vec<f32>`.
+pub fn dequantize_mxfp4_kn(
+    weight_kn: &HostTensor,
+    scale_kn: &HostTensor,
+    group_size: usize,
+) -> InferResult<Vec<f32>> {
+    if weight_kn.dtype != DType::F4E2M1 {
+        return Err(InferError::DType(format!(
+            "dequantize_mxfp4_kn requires F4E2M1 weight, got {:?}",
+            weight_kn.dtype
+        )));
+    }
+    if !matches!(scale_kn.dtype, DType::F8E8M0 | DType::U8) {
+        return Err(InferError::DType(format!(
+            "dequantize_mxfp4_kn requires F8E8M0 or U8 scale, got {:?}",
+            scale_kn.dtype
+        )));
+    }
+    if weight_kn.shape.len() != 2 || scale_kn.shape.len() != 2 || group_size == 0 {
+        return Err(InferError::Shape(format!(
+            "dequantize_mxfp4_kn invalid shapes w={:?}, scale={:?}, group_size={group_size}",
+            weight_kn.shape, scale_kn.shape
+        )));
+    }
+    let (k, n) = (weight_kn.shape[0], weight_kn.shape[1]);
+    if !k.is_multiple_of(group_size) || !(k * n).is_multiple_of(2) {
+        return Err(InferError::Shape(format!(
+            "dequantize_mxfp4_kn invalid dims w={:?}, group_size={group_size}",
+            weight_kn.shape
+        )));
+    }
+    let expected_g = k / group_size;
+    if scale_kn.shape != [expected_g, n] {
+        return Err(InferError::Shape(format!(
+            "dequantize_mxfp4_kn scale shape {:?} != expected [{expected_g}, {n}]",
+            scale_kn.shape
+        )));
+    }
+    if weight_kn.data.len() != (k * n) / 2 || scale_kn.data.len() != expected_g * n {
+        return Err(InferError::Shape(format!(
+            "dequantize_mxfp4_kn buffer lengths ({}, {}) do not match dims ({k}, {n}, {expected_g})",
+            weight_kn.data.len(),
+            scale_kn.data.len()
+        )));
+    }
+    let mut out = vec![0.0f32; k * n];
+    for row in 0..k {
+        let g = row / group_size;
+        for col in 0..n {
+            let idx = row * n + col;
+            let (lo, hi) = unpack_f4e2m1_pair(weight_kn.data[idx / 2]);
+            let nib = if idx.is_multiple_of(2) { lo } else { hi };
+            out[idx] = f4e2m1_to_f32(nib) * e8m0_to_f32(scale_kn.data[g * n + col]);
+        }
+    }
+    Ok(out)
 }
 
 impl HostLinearWeight {
@@ -823,13 +962,102 @@ impl HostLinearWeight {
                         .map_or(0, |o| align_up_256(o.byte_len()))
                     + bias.as_ref().map_or(0, |b| align_up_256(b.byte_len()))
             }
+            HostLinearWeight::Fp8Block {
+                weight_kn,
+                scale_kn,
+                bias,
+                ..
+            }
+            | HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                bias,
+                ..
+            } => {
+                align_up_256(weight_kn.byte_len())
+                    + align_up_256(scale_kn.byte_len())
+                    + bias.as_ref().map_or(0, |b| align_up_256(b.byte_len()))
+            }
+        }
+    }
+
+    /// Normalize this host-staged projection for `backend`: when `backend` lacks native
+    /// FP8-block or MXFP4 kernels (e.g. Ascend 910B4), dequantizes once on load to
+    /// `backend.compute_dtype()` so BOTH HBM-resident uploads AND pinned-RAM MoE offloaded
+    /// experts execute via full-speed native Cube GEMM with zero runtime CPU roundtrips.
+    pub fn normalize_for_backend(self, backend: &dyn OpBackend) -> InferResult<Self> {
+        let compute_dtype = backend.compute_dtype();
+        match self {
+            HostLinearWeight::Fp8Block {
+                weight_kn,
+                scale_kn,
+                block_k,
+                block_n,
+                in_features,
+                out_features,
+                bias,
+            } if !backend.supports_native_fp8_block() => {
+                if !WARNED_FP8_LOAD_DEQUANT.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[velta INFO] backend {} lacks native FP8-block matmul; dequantizing FP8-block weights to {:?} on load",
+                        backend.device_name(),
+                        compute_dtype
+                    );
+                }
+                let deq = dequantize_fp8_block_kn(&weight_kn, &scale_kn, block_k, block_n)?;
+                let dense_kn =
+                    HostTensor::from_f32(vec![in_features, out_features], &deq, compute_dtype)?;
+                let bias = match bias {
+                    Some(b) => Some(b.into_dtype(compute_dtype)?),
+                    None => None,
+                };
+                Ok(HostLinearWeight::Dense {
+                    weight_kn: dense_kn,
+                    bias,
+                    in_features,
+                    out_features,
+                })
+            }
+            HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                group_size,
+                in_features,
+                out_features,
+                bias,
+            } if !backend.supports_native_mxfp4() => {
+                if !WARNED_MXFP4_LOAD_DEQUANT.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[velta INFO] backend {} lacks native MXFP4 matmul; dequantizing MXFP4 weights to {:?} on load",
+                        backend.device_name(),
+                        compute_dtype
+                    );
+                }
+                let deq = dequantize_mxfp4_kn(&weight_kn, &scale_kn, group_size)?;
+                let dense_kn =
+                    HostTensor::from_f32(vec![in_features, out_features], &deq, compute_dtype)?;
+                let bias = match bias {
+                    Some(b) => Some(b.into_dtype(compute_dtype)?),
+                    None => None,
+                };
+                Ok(HostLinearWeight::Dense {
+                    weight_kn: dense_kn,
+                    bias,
+                    in_features,
+                    out_features,
+                })
+            }
+            other => Ok(other),
         }
     }
 
     /// Upload this host-staged projection directly into permanent HBM weight memory.
+    ///
+    /// On backends without native FP8-block / MXFP4 matmul (e.g. Ascend 910B4), cleanly
+    /// dequantizes to `compute_dtype` (`BF16`) at load time via [`Self::normalize_for_backend`].
     pub fn upload_to_hbm(self, backend: &dyn OpBackend) -> InferResult<LinearWeight> {
         let compute_dtype = backend.compute_dtype();
-        match self {
+        match self.normalize_for_backend(backend)? {
             HostLinearWeight::Dense {
                 weight_kn,
                 bias,
@@ -861,6 +1089,54 @@ impl HostLinearWeight {
                     group_size: quant.group_size,
                     in_features: quant.in_features,
                     out_features: quant.out_features,
+                    bias: b_dev,
+                })))
+            }
+            HostLinearWeight::Fp8Block {
+                weight_kn,
+                scale_kn,
+                block_k,
+                block_n,
+                in_features,
+                out_features,
+                bias,
+            } => {
+                let b_dev = match bias {
+                    Some(b) => Some(backend.upload_weight(&b.into_dtype(compute_dtype)?)?),
+                    None => None,
+                };
+                let w_dev = backend.upload_weight(&weight_kn)?;
+                let sc_dev = backend.upload_weight(&scale_kn.into_dtype(DType::F32)?)?;
+                Ok(LinearWeight::Fp8Block(Box::new(Fp8BlockLinearData {
+                    weight_kn: w_dev,
+                    scale_kn: sc_dev,
+                    block_k,
+                    block_n,
+                    in_features,
+                    out_features,
+                    bias: b_dev,
+                })))
+            }
+            HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                group_size,
+                in_features,
+                out_features,
+                bias,
+            } => {
+                let b_dev = match bias {
+                    Some(b) => Some(backend.upload_weight(&b.into_dtype(compute_dtype)?)?),
+                    None => None,
+                };
+                let w_dev = backend.upload_weight(&weight_kn)?;
+                let sc_dev = backend.upload_weight(&scale_kn)?;
+                Ok(LinearWeight::Mxfp4(Box::new(Mxfp4LinearData {
+                    weight_kn: w_dev,
+                    scale_kn: sc_dev,
+                    group_size,
+                    in_features,
+                    out_features,
                     bias: b_dev,
                 })))
             }
@@ -978,6 +1254,38 @@ fn plan_linear_desc(w: &HostLinearWeight, cursor: &mut usize) -> PackedLinearDes
             in_features: quant.in_features,
             out_features: quant.out_features,
         },
+        HostLinearWeight::Fp8Block {
+            weight_kn,
+            scale_kn,
+            block_k,
+            block_n,
+            in_features,
+            out_features,
+            bias,
+        } => PackedLinearDesc::Fp8Block {
+            weight_kn: plan_tensor_slice(weight_kn, cursor),
+            scale_kn: plan_tensor_slice(scale_kn, cursor),
+            bias: bias.as_ref().map(|b| plan_tensor_slice(b, cursor)),
+            block_k: *block_k,
+            block_n: *block_n,
+            in_features: *in_features,
+            out_features: *out_features,
+        },
+        HostLinearWeight::Mxfp4 {
+            weight_kn,
+            scale_kn,
+            group_size,
+            in_features,
+            out_features,
+            bias,
+        } => PackedLinearDesc::Mxfp4 {
+            weight_kn: plan_tensor_slice(weight_kn, cursor),
+            scale_kn: plan_tensor_slice(scale_kn, cursor),
+            bias: bias.as_ref().map(|b| plan_tensor_slice(b, cursor)),
+            group_size: *group_size,
+            in_features: *in_features,
+            out_features: *out_features,
+        },
     }
 }
 
@@ -1036,6 +1344,41 @@ fn copy_linear_into_pinned(
             }
             Ok(())
         }
+        (
+            HostLinearWeight::Fp8Block {
+                weight_kn,
+                scale_kn,
+                bias,
+                ..
+            },
+            PackedLinearDesc::Fp8Block {
+                weight_kn: ws,
+                scale_kn: ss,
+                bias: bs,
+                ..
+            },
+        )
+        | (
+            HostLinearWeight::Mxfp4 {
+                weight_kn,
+                scale_kn,
+                bias,
+                ..
+            },
+            PackedLinearDesc::Mxfp4 {
+                weight_kn: ws,
+                scale_kn: ss,
+                bias: bs,
+                ..
+            },
+        ) => {
+            copy_one(dst, ws, weight_kn)?;
+            copy_one(dst, ss, scale_kn)?;
+            if let (Some(b), Some(b_slice)) = (bias, bs) {
+                copy_one(dst, b_slice, b)?;
+            }
+            Ok(())
+        }
         _ => Err(InferError::Runtime(
             "mismatched HostLinearWeight and PackedLinearDesc variants".into(),
         )),
@@ -1050,6 +1393,9 @@ pub fn pack_expert_to_pinned(
     up: HostLinearWeight,
     down: HostLinearWeight,
 ) -> InferResult<PinnedExpertWeights> {
+    let gate = gate.normalize_for_backend(backend)?;
+    let up = up.normalize_for_backend(backend)?;
+    let down = down.normalize_for_backend(backend)?;
     let mut cursor = 0usize;
     let gate_desc = plan_linear_desc(&gate, &mut cursor);
     let up_desc = plan_linear_desc(&up, &mut cursor);
@@ -1264,5 +1610,32 @@ mod tests {
             !tmp_path.exists(),
             "unfinished QuantCacheWriter Drop must clean up .tmp file"
         );
+    }
+
+    #[test]
+    fn fp8_and_mxfp4_dequant_reject_malformed_dtypes_and_shapes_without_panicking() {
+        // FP8 wrong dtype
+        let bad_fp8_w = HostTensor::zeros(vec![8, 8], DType::U8);
+        let ok_fp8_s = HostTensor::from_f32(vec![1, 1], &[1.0], DType::F32).unwrap();
+        assert!(dequantize_fp8_block_kn(&bad_fp8_w, &ok_fp8_s, 8, 8).is_err());
+
+        // FP8 mismatched scale shape (would OOB without check)
+        let ok_fp8_w = HostTensor::from_raw(vec![16, 16], DType::F8E4M3FN, vec![0u8; 256]).unwrap();
+        let tiny_s = HostTensor::from_f32(vec![1, 1], &[1.0], DType::F32).unwrap();
+        assert!(dequantize_fp8_block_kn(&ok_fp8_w, &tiny_s, 8, 8).is_err());
+
+        // MXFP4 wrong weight dtype & scale dtype
+        let bad_mx_w = HostTensor::zeros(vec![32, 4], DType::U8);
+        let ok_mx_s = HostTensor::from_raw(vec![1, 4], DType::F8E8M0, vec![127u8; 4]).unwrap();
+        assert!(dequantize_mxfp4_kn(&bad_mx_w, &ok_mx_s, 32).is_err());
+
+        let ok_mx_w = HostTensor::from_raw(vec![32, 4], DType::F4E2M1, vec![0u8; 64]).unwrap();
+        let bad_mx_s = HostTensor::from_f32(vec![1, 4], &[1.0; 4], DType::F32).unwrap();
+        assert!(dequantize_mxfp4_kn(&ok_mx_w, &bad_mx_s, 32).is_err());
+
+        // MXFP4 non-divisible group_size & short scale shape
+        assert!(dequantize_mxfp4_kn(&ok_mx_w, &ok_mx_s, 24).is_err());
+        let short_mx_s = HostTensor::from_raw(vec![1, 2], DType::F8E8M0, vec![127u8; 2]).unwrap();
+        assert!(dequantize_mxfp4_kn(&ok_mx_w, &short_mx_s, 32).is_err());
     }
 }
