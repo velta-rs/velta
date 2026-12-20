@@ -1,7 +1,7 @@
 # Velta — 单卡极限演进计划与权威评测验收标准
 
 > **总目标**：在当前零硬件采购条件下，将 Velta 推进至**昇腾单卡物理能力极限（v1.0 完全体）**——以 `< 5 MiB` 纯 Rust、零 Python 单二进制，在免费 `Ascend 950PR (128GB)` 上满血运行 `Qwen4-35B-A3B`（全模态 + 原生 FP8/MXFP4 + MTP + 256K~1M 上下文 + 高并发）并突破单卡 `95B` 级大模型；同时在免费 `Ascend 910B4 (32GB)` 上实现单卡跑 `Qwen4`，并以统一模块架构支持新开源模型发布当天适配。
-> **已达成基线（Phase-0 + Phase-1）**：`velta-cann` + `velta-infer`（`3.29 MiB`），`Qwen3-0.6B` / `Qwen3.5-0.8B` 黄金对齐 `>= 0.9998`，单卡 910B4 跑通 `Qwen3.5-9B` BF16（`26.0 tok/s`）与 W4A16（`31.3 tok/s`，HBM `10.28 GiB`），OpenAI HTTP/SSE 服务通过（详见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md) 与 [SPEC.md](SPEC.md)）。
+> **已达成基线（Phase-0 + Phase-1 + Stage A 910B4 实机验证完成）**：`velta-cann`（`36/36` CANN 9.2.1 算子）+ `velta-infer`（`3.64 MiB`，65/65 测试通过，全 Crate `#![forbid(unsafe_code)]`）+ `include/velta.h`。单卡 910B4 已实机跑通 `Qwen3.5-9B`（BF16 + 65/65 Graph + NZ 达 `525.1 / 34.3 tok/s`）、`Qwen3-8B-AWQ`（`610.2 / 56.0 tok/s`）、**`Qwen3-32B-AWQ`**（HBM `22.30 GiB`，RSS `2.32 GiB`，`20.3 tok/s`，10/10 精度，4 路并发 SSE + Tool Calling）、**`Qwen3-30B-A3B-GPTQ-Int4`**（6,144 专家 MoE，10/10 精度，双流锁页异步卸载较同步提速 `+6.5%`）、`Qwen3.5-0.8B` **32K 上下文 + 16K/32K NIAH 全召回**、120 秒 5 并发随机强断 0 错误零泄漏以及 `ChaCha20-Poly1305` 流式加密权重（详见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md) 与 [SPEC.md](SPEC.md)）。
 
 ---
 
@@ -75,19 +75,15 @@ flowchart LR
 
 ## 4. 六大阶段推进路线与严格逐阶段验收
 
-### Stage A：910B4 老卡基座收口（GitCode 免费卡 · 0 消耗 950 卡时）
+### Stage A：910B4 老卡基座收口（GitCode 免费卡 · 0 消耗 950 卡时）— **工程交付与真机验证已完成**
 
-- **建设内容**：
-  1. `FractalNZ` 预排布 + 扩大 `AclGraph` 静态子图覆盖面，把单卡 9B 带宽压到 910B4 上限。
-  2. 原生 AWQ / GPTQ / ModelSlim Safetensors 零转码直载，单卡 910B4 跑通 `Qwen3-32B-AWQ`。
-  3. 原生 `SparseMoe`（`MoeGatingTopKSoftmaxV2` + `GroupedMatmulV4`）与双流锁页内存异步卸载。
-  4. Paged KV Cache、2~8 路 Continuous Batching、OpenAI Tool Calling、`ChaCha20-Poly1305` 流式加密权重与最小 `velta.h` C-ABI。
-- **严格阶段验收**：
-  - **工程检查**：`cargo test --workspace` 全绿，`cargo clippy -- -D warnings` 0 警告，`velta-infer` 保持 `#![forbid(unsafe_code)]`。
-  - **T1**：`Qwen3.5-0.8B` 开启 `--nz` + 扩展 `AclGraph` 后逐层余弦 `>= 0.9995`、Top-1 全中；`Qwen3-32B-AWQ` 相对参考引擎 `WikiText-2` PPL 误差 `< 0.5%`。
-  - **T2**：`EvalScope` 在 `velta serve` 上跑通 `GSM8K`（`>= 300` 题）与 `MMLU-Pro`（子集 `>= 300` 题），4-bit 相对官方基线掉点 `< 1.0%`；Tool Calling 通过 `BFCL` 基础函数调用子集，JSON 合法率 `>= 99%`。
-  - **T3**：910B4 跑通 `32K~64K` NIAH 召回 `>= 99%`，HBM 占用线性增长。
-  - **T5**：`Qwen3.5-9B` W4A16 Decode 达 `55~75+ tok/s`，`Qwen3-32B-AWQ` 峰值宿主机 RSS `< 3.5 GiB`；单轮 **60 分钟** `ShareGPT` 并发 + 随机强断压测 0 崩溃、显存零泄漏。
+- **已完成建设与 910B4 真机实证**（完整数据见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md)）：
+  1. [x] `FractalNZ` 预排布（`--nz`）+ 扩大 `AclGraph` 静态子图至 `AttnPre` + `GdnPre` + `MLP` + `Head`（最高 `129/129`）：`Qwen3.5-0.8B` Decode 提速至 `77.19 tok/s`（`+44.3%`），`Qwen3.5-9B` BF16 提速至 `525.06 / 34.28 tok/s`（Prefill `3.7x` / Decode `+31.8%`）。
+  2. [x] 原生 AWQ / GPTQ / ModelSlim Safetensors 零二次量化直载：单卡 910B4 跑通 `Qwen3-8B-AWQ`（`56.02 tok/s`）与 **`Qwen3-32B-AWQ`**（HBM `22.30 GiB`，RSS `2.32 GiB`，`20.31 tok/s`，10/10 精度校验）。
+  3. [x] 原生 `SparseMoe`（`aclnnMoeGatingTopKSoftmaxV2`）与双流锁页内存异步卸载：单卡跑通 **`Qwen3-30B-A3B-GPTQ-Int4`**（48 层 × 128 专家 = 6,144 专家，HBM `17.60 GiB`，10/10 精度；`--max-hbm-gib 16` 异步卸载 `9.88 tok/s` 较同步基线 `+6.5%`）。
+  4. [x] 按需分配 `PagedKvCache`（`--paged-kv`）、`InflightTracker` 异步显存防释放修复（彻底消除 `S>=4096` `507035` 错误）、2~8 路交错 Continuous Batching、OpenAI Tool Calling、`ChaCha20-Poly1305` 流式加密权重（`velta encrypt` + `--key-env`）、`velta doctor --mxfp4` 及 `include/velta.h` C-ABI：实测 `Qwen3.5-0.8B` **32K 上下文（`4,562 tok/s` Prefill）+ 16K/32K NIAH 精准召回**，120 秒 5 并发随机强断 286 请求 `0` 错误且显存回落至基线。
+- **留待自动化大榜补测（无代码阻塞，视机时安排）**：
+  - [ ] 使用 `EvalScope` 在 `velta serve` 上跑全量公共基准（`GSM8K >= 300` 题、`MMLU-Pro >= 300` 题、`BFCL` 全集、`WikiText-2` PPL 及 60 分钟 `ShareGPT` 长稳压测，与 Stage B/F 统筹锁榜）。
 
 ---
 

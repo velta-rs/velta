@@ -24,27 +24,29 @@
 
 ## 2. 模块架构（2 Crate + 1 比对工具，内部按 5 层隔离）
 
-不拆 7 个空 Crate，保持 **2 个 Crate + 1 个黄金比对工具**，当前已完成双架构（`Qwen3` + `Qwen3.5`）真机验收：
+不拆 7 个空 Crate，保持 **2 个 Crate + 1 个黄金比对工具 + C 头文件**，当前已完成三架构（`Qwen3` + `Qwen3.5` + `Qwen3-MoE`）及 Stage A 全特性真机验收：
 
 ```text
 velta/
 ├── Cargo.toml
+├── include/
+│   └── velta.h                  # 最小 C99/C++ 嵌入式接口头文件
 ├── crates/
 │   ├── velta-cann/              # [唯一允许 unsafe，严格隔离在 ffi/ 内，其余模块 #[forbid(unsafe_code)]]
 │   │   └── src/
 │   │       ├── ffi/             # libloading 动态加载 libascendcl.so / libnnopbase.so / libopapi.so
-│   │       ├── runtime.rs       # Device / Stream / Event / DeviceBuffer / HostPinnedBuf RAII 管理
+│   │       ├── runtime.rs       # Device / Stream / Event / DeviceBuffer(is_unique) / HostPinnedBuf 异步 DMA
 │   │       ├── arena.rs         # WeightArena（256B 对齐常驻权重）与 WorkspaceArena（推理期零分配）
-│   │       ├── aclnn.rs         # 两阶段调用封装（GetWorkspaceSize + Execute）与 30 个实测算子
+│   │       ├── aclnn.rs         # 两阶段调用封装与 36 个实测算子（含 FractalNZ / MoE / PagedAttention）
 │   │       └── graph.rs         # 静态子图 AclGraph（aclmdlRI*）捕获、重放与隔离冻结池
 │   └── velta-infer/             # 全 Crate 开启 #![forbid(unsafe_code)]，内部按 5 层模块严格隔离
 │       └── src/
-│           ├── core/            # TensorMeta（Dense/FractalNZ）、OpBackend Trait、CpuMockBackend、CannBackend
-│           ├── weights/         # 零 unsafe 流式 Safetensors、原生 AWQ/GPTQ/W4A16、敏感层保护、原子 .velta-w4 缓存、解密 Hook
-│           ├── state/           # 多态层状态（KvCache / RecurrentState）与 ModelState
-│           ├── primitives/      # 5 类组合积木：TokenMixer / ChannelMixer / Norm / PosEmb / DepthSchedule
-│           ├── archs/           # 轻量模型装配：config.rs、qwen3.rs、qwen3_5.rs
-│           └── serve/           # 纯 Rust ByteLevel BPE 分词、采样器、独立 NPU 线程 OpenAI HTTP/SSE、CLI
+│           ├── core/            # TensorMeta（Dense/FractalNZ）、OpBackend、InflightTracker、双流异步卸载 offload.rs
+│           ├── weights/         # 零 unsafe 流式 Safetensors、原生 AWQ/GPTQ/ModelSlim、W4A16 缓存、ChaCha20-Poly1305 加密
+│           ├── state/           # 多态层状态（KvCache / PagedKvCache / RecurrentState）与 ModelState
+│           ├── primitives/      # 5 类组合积木：TokenMixer / ChannelMixer(Dense+SparseMoe) / Norm / PosEmb / DepthSchedule
+│           ├── archs/           # 轻量模型装配：config.rs、qwen3.rs、qwen3_5.rs、qwen3_moe.rs
+│           └── serve/           # 纯 Rust BPE 分词、采样器、2~8 路交错 Continuous Batching、OpenAI Tool Calling、CLI
 └── tools/
     └── golden-diff/             # PyTorch 单层黄金张量导出（.vgold）与 Rust 逐层误差校验
 ```
@@ -53,11 +55,12 @@ velta/
 1. **信号安全与三库动态加载**：`dlopen` 前必须先设 `ASCEND_COREDUMP_SIGNAL=none`，并在 Unix 上以 `RTLD_NOW | RTLD_GLOBAL` 按序加载 `libascendcl.so` → `libnnopbase.so`（`aclCreateTensor` 实际导出在此库）→ `libopapi.so`；`aclInit` 按进程仅执行一次，避免 `aclFinalize` 后无法重入。
 2. **原生规整按组量化直通（AWQ / GPTQ / ModelSlim / MXFP4）**：线性层权重要求 `group_size = 0` 或 `32` 的正整数倍、`N` 为偶数（`I4`），敏感层（`embed_tokens`、`lm_head`、`norm`、`q_norm`、`k_norm`、`conv1d`、`gate`、`A_log`、`dt_bias`）默认保持高精度；直通 `aclnnWeightQuantBatchMatmulV3 / Nz`，彻底避开 GGUF 二次量化。
 3. **8GB 宿主机防 OOM 流式加载**：低内存容器（如 4vCPU / 8GB RAM）严禁整文件读入或不受控 `mmap` 撑爆页缓存；按张量 `File::seek + read_exact` 流式读取并按 16 MiB 分条转置 H2D，实测 19.33 GB `Qwen3.5-9B` 峰值宿主机 RSS 仅 `2.56 GiB`。
-4. **异步显存安全与 `AclGraph` 隔离池**：所有推理期临时显存挂入流级延迟释放池，仅在 `stream.synchronize()` 后统一释放；`AclGraph` 仅捕获静态 Decode 子图（MLP + Residual），捕获前预分配独立 `CapturePool` 并永久冻结 `graph_workspace` 与 `graph_rstd`，确保捕获期零 `aclrtMalloc` 且与长上下文 Prefill 扩容完全隔离；动态注意力与线性注意力保持 Eager 执行。
+4. **异步显存安全与 `AclGraph` 隔离池**：所有推理期临时显存挂入 `InflightTracker`，仅在 `stream.synchronize()` 后释放调用方已释放（`DeviceBuffer::is_unique()`）的缓冲，仍在调用栈上的张量持续保活，彻底根治长上下文（`S >= 4096`）SMMU 提前释放错误（Ascend `507035`）；`AclGraph` 覆盖全层静态 Decode 子图（`AttnPre` + `GdnPre` + `MLP` + `Head`，最高 `129/129`），捕获前预分配独立 `CapturePool` 并永久冻结 `graph_workspace` 与 `graph_rstd`，捕获期零 `aclrtMalloc`。
 5. **CANN 9.2.1 在 910B4 上的真实算子边界**（详见 [docs/CANN_921_ABI.md](CANN_921_ABI.md)）：
-   - `aclnnPromptFlashAttentionV3`：`sparseMode=0` 配空掩码会退化为双向注意力，必须常驻 `[2048, 2048]` 上三角 `U8` 因果掩码并配 `sparseMode=3`。
+   - `aclnnPromptFlashAttentionV3`：常驻 `[2048, 2048]` 上三角 `U8` 因果掩码并配 `sparseMode=3`，实测直通 `S = 32,768`。
    - `aclnnChunkGatedDeltaRule` / `aclnnRecurrentGatedDeltaRule`：910B4 要求状态为 `BF16`（`FP32` 状态仅 Ascend 950 支持），序列长/索引须为 `I32`，`beta` 为 `BF16`，`g` 为 `F32`。
-   - `aclnnCausalConv1dFn` / `aclnnCausalConv1dUpdate`：CANN 9.2.1 在 910B4 未内置预编译二进制（`561112/561002`），由纯 NPU Vector 核 4-tap `aclnnMul + aclnnInplaceAdd + aclnnSilu + d2d_async` 替代，零 CPU 往返。
+   - `aclnnCausalConv1dFn` / `aclnnCausalConv1dUpdate`：CANN 9.2.1 在 910B4 未内置预编译二进制（`561112/561002`），由纯 NPU Vector 核 4-tap 算子链替代，零 CPU 往返。
+   - `aclnnTransMatmulWeight` 与 `MXFP4`：`TransMatmulWeight` 支持 `BF16/F16/I8`（不接受 `I4/F32`）；`MXFP4`（`F4E2M1`/`F8E8M0`）在 910B4 返回 `161002`（需 Ascend 950+）。
 
 ---
 
@@ -76,8 +79,9 @@ velta/
 
 ## 4. 分阶段路线与验收入口
 
-- **Phase 0 & Phase 1（已完成核心真机交付：2-Crate 底座 + 双架构对齐 + 9B 满血与 W4A16 + OpenAI 服务）**
-  - [x] `velta-cann` + `velta-infer` + `tools/golden-diff` 全部落地并通过独立审查，43/43 单测/属性测试 + 0 Clippy 警告，`velta` 单二进制 `3.29 MiB`。
-  - [x] **双架构逐层黄金对齐**：`Qwen3-0.6B` BF16（`logits_last=0.999889`，Top-1 匹配，`28/28` AclGraph Decode `96.60 tok/s`）与混合线性注意力 `Qwen3.5-0.8B` BF16（`logits_last=0.999971`，Top-1 匹配，100% NPU 原生 + `24/24` AclGraph Prefill `133.19 tok/s` / Decode `53.48 tok/s`）。
-  - [x] **单卡 9B 实测与在线服务**：`Qwen3.5-9B`（19.33 GB）单卡 910B4 满血 BF16（HBM `19.82 GiB`，峰值宿主机 RSS `2.56 GiB`，`32/32` AclGraph，Prefill `141.78 tok/s` / Decode `26.18 tok/s`）与 W4A16 INT4 缓存加载（HBM 降至 `10.28 GiB` 省 `48.1%`，Decode `31.30 tok/s`，加载快 `7.1x`），以及 `velta serve` OpenAI HTTP/SSE 与中途强断恢复。详细报表见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md)。
+- **Phase 0 + Phase 1 + Stage A（已完成 910B4 单卡全能力真机交付）**
+  - [x] `velta-cann`（`36/36` CANN 9.2.1 算子）+ `velta-infer` + `tools/golden-diff` + `include/velta.h` 全部通过独立审查，**65/65** 测试全绿 + 0 Clippy 警告，`velta` 单二进制 **`3.64 MiB`**。
+  - [x] **双架构黄金对齐 + `FractalNZ` & 扩展 `AclGraph`**：`Qwen3-0.6B`（`logits=0.999889`）与 `Qwen3.5-0.8B`（`logits=0.999971`，`49/49` Graph + NZ Decode `77.19 tok/s`），`Qwen3.5-9B` BF16（`65/65` Graph + NZ 达 `525.06 / 34.28 tok/s`，RSS `2.56 GiB`）及 W4A16 缓存（HBM `10.28 GiB`）。
+  - [x] **单卡 32B 原生 AWQ 与 30B-A3B 稀疏 MoE + 异步卸载**：`Qwen3-32B-AWQ`（`129/129` Graph，HBM `22.30 GiB`，RSS `2.32 GiB`，`20.31 tok/s`，10/10 精度，4 路并发 + Tool Calling）与 `Qwen3-30B-A3B-GPTQ-Int4`（6,144 专家 MoE，HBM `17.60 GiB`，10/10 精度，双流锁页异步卸载较同步提速 `+6.5%`）。
+  - [x] **32K 长上下文 + 混沌长稳 + 商用加密**：`Qwen3.5-0.8B` 32K Prefill `4,562 tok/s`、16K/32K NIAH 精准召回、120 秒 5 并发随机强断 286 请求 0 错误零泄漏，以及 `ChaCha20-Poly1305` 流式加密权重全流程通过。详细报表见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md)。
 - **后续单卡极限演进计划（Stage A ~ Stage F）与标准公共权威评测体系（T1 ~ T5）**：统一维护于 [ROADMAP.md](ROADMAP.md)，涵盖 `910B4 (32GB)` + `950PR (128GB)` 双免费算力池分工、7 模块未来底座、`Qwen4-35B-A3B` 全模态满血、百亿级单卡运行及 `EvalScope` / `lm-evaluation-harness` / `RULER` / `VLMEvalKit` / `ShareGPT` + `MLPerf` 规范验收标准。

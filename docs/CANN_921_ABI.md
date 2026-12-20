@@ -160,6 +160,8 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
 - `aclnnGroupedMatmulV4GetWorkspaceSize(xList, weightList, biasOpt, scaleOpt, offsetOpt, antiquantScaleOpt, antiquantOffsetOpt, perTokenScaleOpt, groupListOpt, actInOpt, actQScaleOpt, actQOffOpt, splitItem: i64, groupType: i64, groupListType: i64, actType: i64, outList, actFeatOutOpt, dynQScaleOutOpt, wsSize, exec) -> i32` + `aclnnGroupedMatmulV4(...)`
 
 ### Locked Rust Methods Added on `velta-cann`
+- On `DType`: added `F8E8M0` (`ACL_FLOAT8_E8M0 = 37`) and `F4E2M1` (`ACL_FLOAT4_E2M1 = 40`, packed 2 values/byte) for MXFP4 hardware probing & Ascend 950+ readiness.
+- On `DeviceBuffer`: added `pub fn is_unique(&self) -> bool` (`Arc::strong_count(&self.slab) == 1`) enabling safe async buffer lifetime tracking across intermediate stream synchronizations.
 - On `CannRuntime`:
   - `pub fn h2d_pinned_async(&self, dst: &DeviceBuffer, src: &HostPinnedBuf, byte_len: usize, stream: &Stream) -> CannResult<()>`
   - `pub fn h2d_pinned_at_async(&self, dst: &DeviceBuffer, dst_offset: usize, src: &HostPinnedBuf, src_offset: usize, byte_len: usize, stream: &Stream) -> CannResult<()>`
@@ -171,4 +173,5 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
   - `pub fn weight_quant_batch_matmul_nz(&self, x: &TensorView, weight_nz: &TensorView, antiquant_scale: &TensorView, antiquant_offset: Option<&TensorView>, bias: Option<&TensorView>, group_size: i32, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
   - `pub fn moe_gating_top_k_softmax_v2(&self, x: &TensorView, k: i64, renorm: i64, y_out: &TensorView, expert_idx_out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
   - `pub fn grouped_matmul_v4(&self, x: &[TensorView], weight: &[TensorView], bias: Option<&[TensorView]>, antiquant_scale: Option<&[TensorView]>, antiquant_offset: Option<&[TensorView]>, group_list: Option<&TensorView>, split_item: i64, group_type: i64, group_list_type: i64, act_type: i64, out: &[TensorView], ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
-- On `SymbolReport`: add booleans `has_trans_matmul_weight`, `has_matmul_weight_nz`, `has_weight_quant_batch_matmul_nz`, `has_moe_gating_top_k_softmax_v2`, `has_grouped_matmul_v4` (and include in `count_available`).
+  - `pub fn incre_flash_attention_v4_paged(&self, q: &TensorView, k_pool: &TensorView, v_pool: &TensorView, block_table: &TensorView, block_size: i64, kv_len: i64, num_heads: i64, num_kv_heads: i64, scale: f64, input_layout: &str, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
+- On `SymbolReport`: `36/36` verified CANN 9.2.1 ops including `has_trans_matmul_weight`, `has_matmul_weight_nz`, `has_weight_quant_batch_matmul_nz`, `has_moe_gating_top_k_softmax_v2`, `has_grouped_matmul_v4`.
