@@ -1,0 +1,21 @@
+# Personal AI Brain OS — Project Standard .gitignore
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.secret.*
+scratch/
+data/
+.agents/skills/
+.claude/skills/
+.brain-project.json
+AGENTS.md
+CLAUDE.md
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+target/

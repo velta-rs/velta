@@ -1,0 +1,649 @@
+//! Safe RAII runtime types: `CannRuntime`, `DeviceBuffer`, `HostPinnedBuf`, `Stream`, `Event`,
+//! `DType`, `Format`, `MemInfo`, and `SymbolReport`.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::aclnn::AclnnOps;
+use crate::error::{CannError, CannResult};
+use crate::ffi::abi;
+use crate::ffi::handles::{
+    DeviceContext, RawDeviceSlab, RawEvent, RawHostPinned, RawStream,
+};
+
+/// Element data types verified against CANN 9.2.1 `aclDataType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    I8,
+    I32,
+    I64,
+    U8,
+    Bool,
+    I4,
+    /// Microscaling (MX) 8-bit unsigned exponent scale (`ACL_FLOAT8_E8M0 = 37`).
+    F8E8M0,
+    /// Native packed 4-bit MXFP4 float (`ACL_FLOAT4_E2M1 = 40`, 2 elements per byte).
+    F4E2M1,
+}
+
+impl DType {
+    /// Returns the number of bytes required to store `num_elems` elements of this dtype.
+    ///
+    /// For packed 4-bit types (`DType::I4`, `DType::F4E2M1`), two elements share one byte (`div_ceil(2)`).
+    pub fn byte_len(self, num_elems: usize) -> usize {
+        match self {
+            DType::F32 | DType::I32 => num_elems * 4,
+            DType::F16 | DType::BF16 => num_elems * 2,
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => num_elems,
+            DType::I64 => num_elems * 8,
+            DType::I4 | DType::F4E2M1 => num_elems.div_ceil(2),
+        }
+    }
+
+    /// Overflow-checked variant of [`DType::byte_len`].
+    pub fn checked_byte_len(self, num_elems: usize) -> Option<usize> {
+        match self {
+            DType::F32 | DType::I32 => num_elems.checked_mul(4),
+            DType::F16 | DType::BF16 => num_elems.checked_mul(2),
+            DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 => Some(num_elems),
+            DType::I64 => num_elems.checked_mul(8),
+            DType::I4 | DType::F4E2M1 => Some(num_elems.div_ceil(2)),
+        }
+    }
+
+    /// Converts to the verified CANN 9.2.1 `aclDataType` integer enum value.
+    pub fn to_acl(self) -> i32 {
+        match self {
+            DType::F32 => abi::ACL_FLOAT,
+            DType::F16 => abi::ACL_FLOAT16,
+            DType::BF16 => abi::ACL_BF16,
+            DType::I8 => abi::ACL_INT8,
+            DType::I32 => abi::ACL_INT32,
+            DType::I64 => abi::ACL_INT64,
+            DType::U8 => abi::ACL_UINT8,
+            DType::Bool => abi::ACL_BOOL,
+            DType::I4 => abi::ACL_INT4,
+            DType::F8E8M0 => abi::ACL_FLOAT8_E8M0,
+            DType::F4E2M1 => abi::ACL_FLOAT4_E2M1,
+        }
+    }
+}
+
+/// Tensor memory layout formats verified against CANN 9.2.1 `aclFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Format {
+    Nd,
+    FractalNz,
+}
+
+impl Format {
+    /// Converts to the verified CANN 9.2.1 `aclFormat` integer enum value.
+    pub fn to_acl(self) -> i32 {
+        match self {
+            Format::Nd => abi::ACL_FORMAT_ND,
+            Format::FractalNz => abi::ACL_FORMAT_FRACTAL_NZ,
+        }
+    }
+}
+
+/// Device HBM memory availability snapshot returned by [`CannRuntime::mem_info`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemInfo {
+    pub free_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Availability report of optional AclGraph and ACLNN symbols in the loaded CANN libraries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolReport {
+    pub acl_graph: bool,
+    pub has_trans_matmul_weight: bool,
+    pub has_matmul_weight_nz: bool,
+    pub has_weight_quant_batch_matmul_nz: bool,
+    pub has_moe_gating_top_k_softmax_v2: bool,
+    pub has_grouped_matmul_v4: bool,
+    pub ops: Vec<(&'static str, bool)>,
+}
+
+impl SymbolReport {
+    /// Returns `true` if the named ACLNN operator symbol pair is present.
+    pub fn has_op(&self, name: &str) -> bool {
+        self.ops
+            .iter()
+            .find(|(op, _)| *op == name)
+            .is_some_and(|(_, ok)| *ok)
+    }
+
+    /// Returns the list of unavailable ACLNN operator names.
+    pub fn missing_ops(&self) -> Vec<&'static str> {
+        self.ops
+            .iter()
+            .filter_map(|&(name, ok)| (!ok).then_some(name))
+            .collect()
+    }
+
+    /// Number of available ACLNN operators.
+    pub fn available_count(&self) -> usize {
+        self.ops.iter().filter(|(_, ok)| *ok).count()
+    }
+
+    /// Alias for [`SymbolReport::available_count`].
+    pub fn count_available(&self) -> usize {
+        self.available_count()
+    }
+
+    /// Total number of probed ACLNN operators.
+    pub fn total_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Alias for [`SymbolReport::total_count`].
+    pub fn total_ops(&self) -> usize {
+        self.total_count()
+    }
+}
+
+impl fmt::Display for SymbolReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "CANN Symbols: AclGraph={}, ACLNN ops={}/{}",
+            self.acl_graph,
+            self.available_count(),
+            self.total_count()
+        )?;
+        let missing = self.missing_ops();
+        if !missing.is_empty() {
+            writeln!(f, "  Missing ops: {}", missing.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+/// Cheaply cloneable (`Arc`-backed) view into a device HBM allocation slab.
+#[derive(Debug, Clone)]
+pub struct DeviceBuffer {
+    slab: Arc<RawDeviceSlab>,
+    byte_offset: usize,
+    byte_len: usize,
+}
+
+impl DeviceBuffer {
+    pub(crate) fn from_slab(slab: Arc<RawDeviceSlab>, byte_len: usize) -> Self {
+        Self {
+            slab,
+            byte_offset: 0,
+            byte_len,
+        }
+    }
+
+    pub(crate) fn slab(&self) -> &RawDeviceSlab {
+        &self.slab
+    }
+
+    pub(crate) fn same_context(&self, ctx: &Arc<DeviceContext>) -> bool {
+        self.slab.same_context(ctx)
+    }
+
+    /// Returns a host-only mock buffer of `byte_len` bytes for unit testing without NPU hardware.
+    pub fn mock_for_test(byte_len: usize) -> Self {
+        Self {
+            slab: RawDeviceSlab::mock(byte_len),
+            byte_offset: 0,
+            byte_len,
+        }
+    }
+
+    /// Byte length of this buffer slice.
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Byte offset of this slice relative to the underlying HBM slab.
+    pub fn byte_offset(&self) -> usize {
+        self.byte_offset
+    }
+
+    /// Returns `true` if `byte_len() == 0`.
+    pub fn is_empty(&self) -> bool {
+        self.byte_len == 0
+    }
+
+    /// Returns `true` if no other [`DeviceBuffer`] (or `TensorView` / subslice) shares
+    /// ownership of the underlying HBM slab.
+    ///
+    /// Used by higher-level async lifetime trackers to release dead temporary slabs after
+    /// stream synchronization while keeping still-referenced caller tensors pinned.
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.slab) == 1
+    }
+
+    /// Returns a bounds-checked zero-copy sub-buffer sharing the same underlying HBM slab.
+    pub fn subslice(&self, offset: usize, len: usize) -> CannResult<Self> {
+        let end = offset.checked_add(len).ok_or(CannError::OutOfBounds {
+            offset,
+            len,
+            capacity: self.byte_len,
+        })?;
+        if end > self.byte_len {
+            return Err(CannError::OutOfBounds {
+                offset,
+                len,
+                capacity: self.byte_len,
+            });
+        }
+        let new_offset = self
+            .byte_offset
+            .checked_add(offset)
+            .ok_or(CannError::OutOfBounds {
+                offset,
+                len,
+                capacity: self.byte_len,
+            })?;
+        Ok(Self {
+            slab: Arc::clone(&self.slab),
+            byte_offset: new_offset,
+            byte_len: len,
+        })
+    }
+}
+
+/// Convenience helper creating a host-only mock [`DeviceBuffer`] for unit tests without NPU hardware.
+pub fn create_mock_buffer_for_test(byte_len: usize) -> DeviceBuffer {
+    DeviceBuffer::mock_for_test(byte_len)
+}
+
+/// RAII host page-locked (pinned) memory buffer allocated via `aclrtMallocHost`.
+#[derive(Debug)]
+pub struct HostPinnedBuf {
+    raw: RawHostPinned,
+}
+
+impl HostPinnedBuf {
+    pub(crate) fn raw(&self) -> &RawHostPinned {
+        &self.raw
+    }
+
+    pub(crate) fn raw_mut(&mut self) -> &mut RawHostPinned {
+        &mut self.raw
+    }
+
+    pub(crate) fn same_context(&self, ctx: &Arc<DeviceContext>) -> bool {
+        self.raw.same_context(ctx)
+    }
+
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.raw.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.raw.as_mut_slice()
+    }
+}
+
+/// RAII Ascend NPU execution stream (`aclrtStream`).
+#[derive(Debug)]
+pub struct Stream {
+    raw: RawStream,
+}
+
+impl Stream {
+    pub(crate) fn raw(&self) -> &RawStream {
+        &self.raw
+    }
+
+    pub(crate) fn same_context(&self, ctx: &Arc<DeviceContext>) -> bool {
+        self.raw.same_context(ctx)
+    }
+
+    /// Blocks the host thread until all queued tasks on this stream finish.
+    pub fn synchronize(&self) -> CannResult<()> {
+        self.raw.synchronize()
+    }
+
+    /// Makes all future tasks on this stream wait until `ev` has been signaled.
+    pub fn wait_event(&self, ev: &Event) -> CannResult<()> {
+        self.raw.wait_event(&ev.raw)
+    }
+}
+
+/// RAII Ascend NPU event (`aclrtEvent`) for cross-stream synchronization and timing.
+#[derive(Debug)]
+pub struct Event {
+    raw: RawEvent,
+}
+
+impl Event {
+    /// Records this event onto `stream`.
+    pub fn record(&self, stream: &Stream) -> CannResult<()> {
+        self.raw.record(stream.raw())
+    }
+
+    /// Blocks the host thread until this event completes.
+    pub fn synchronize(&self) -> CannResult<()> {
+        self.raw.synchronize()
+    }
+
+    /// Returns elapsed device time in milliseconds between `self` (start) and `end`.
+    pub fn elapsed_ms(&self, end: &Event) -> CannResult<f32> {
+        self.raw.elapsed_ms(&end.raw)
+    }
+}
+
+/// Safe RAII owner of an initialized Ascend CANN device runtime and default execution stream.
+#[derive(Debug)]
+pub struct CannRuntime {
+    // Drop order is critical: `default_stream` MUST drop before `ctx`!
+    default_stream: Stream,
+    ctx: Arc<DeviceContext>,
+}
+
+impl CannRuntime {
+    /// Initializes CANN via runtime `dlopen`, binds `device_id`, and creates the default stream.
+    pub fn init(device_id: i32) -> CannResult<Self> {
+        let ctx = DeviceContext::init(device_id)?;
+        let default_stream = Stream {
+            raw: ctx.create_stream()?,
+        };
+        Ok(Self {
+            default_stream,
+            ctx,
+        })
+    }
+
+    pub(crate) fn ctx(&self) -> &Arc<DeviceContext> {
+        &self.ctx
+    }
+
+    /// Returns the logical Ascend device ID bound to this runtime.
+    pub fn device_id(&self) -> i32 {
+        self.ctx.device_id()
+    }
+
+    /// Binds this runtime's device context to the calling OS thread (for multi-threaded workers).
+    pub fn bind_current_thread(&self) -> CannResult<()> {
+        self.ctx.bind_current_thread()
+    }
+
+    /// Queries the number of Ascend devices visible in this environment.
+    pub fn device_count(&self) -> CannResult<u32> {
+        self.ctx.device_count()
+    }
+
+    /// Queries free and total HBM memory on the active Ascend device.
+    pub fn mem_info(&self) -> CannResult<MemInfo> {
+        let (free_bytes, total_bytes) = self.ctx.mem_info()?;
+        Ok(MemInfo {
+            free_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Returns a reference to the runtime's default execution stream.
+    pub fn default_stream(&self) -> &Stream {
+        &self.default_stream
+    }
+
+    /// Creates a new independent NPU execution stream.
+    pub fn create_stream(&self) -> CannResult<Stream> {
+        Ok(Stream {
+            raw: self.ctx.create_stream()?,
+        })
+    }
+
+    /// Creates a new NPU synchronization/timing event.
+    pub fn create_event(&self) -> CannResult<Event> {
+        Ok(Event {
+            raw: self.ctx.create_event()?,
+        })
+    }
+
+    /// Allocates `bytes` of HBM device memory managed by an RAII `DeviceBuffer`.
+    pub fn alloc_device(&self, bytes: usize) -> CannResult<DeviceBuffer> {
+        let slab = self.ctx.alloc_device_slab(bytes)?;
+        Ok(DeviceBuffer::from_slab(slab, bytes))
+    }
+
+    /// Allocates `bytes` of page-locked host memory for high-throughput H2D/D2H transfers.
+    pub fn alloc_host_pinned(&self, bytes: usize) -> CannResult<HostPinnedBuf> {
+        Ok(HostPinnedBuf {
+            raw: self.ctx.alloc_host_pinned(bytes)?,
+        })
+    }
+
+    /// Synchronously copies `src` host bytes to the start of `dst` device buffer.
+    pub fn h2d(&self, dst: &DeviceBuffer, src: &[u8]) -> CannResult<()> {
+        self.h2d_at(dst, 0, src)
+    }
+
+    /// Synchronously copies `src` host bytes into `dst` starting at `dst_offset`.
+    pub fn h2d_at(&self, dst: &DeviceBuffer, dst_offset: usize, src: &[u8]) -> CannResult<()> {
+        let end = dst_offset
+            .checked_add(src.len())
+            .ok_or(CannError::OutOfBounds {
+                offset: dst_offset,
+                len: src.len(),
+                capacity: dst.byte_len(),
+            })?;
+        if end > dst.byte_len() {
+            return Err(CannError::OutOfBounds {
+                offset: dst_offset,
+                len: src.len(),
+                capacity: dst.byte_len(),
+            });
+        }
+        let abs_offset = dst
+            .byte_offset()
+            .checked_add(dst_offset)
+            .ok_or(CannError::OutOfBounds {
+                offset: dst_offset,
+                len: src.len(),
+                capacity: dst.byte_len(),
+            })?;
+        self.ctx
+            .h2d(dst.slab(), abs_offset, dst.byte_len() - dst_offset, src)
+    }
+
+    /// Synchronously copies `dst.len()` bytes from `src` device buffer into `dst` host slice.
+    pub fn d2h(&self, dst: &mut [u8], src: &DeviceBuffer) -> CannResult<()> {
+        if dst.len() > src.byte_len() {
+            return Err(CannError::OutOfBounds {
+                offset: 0,
+                len: dst.len(),
+                capacity: src.byte_len(),
+            });
+        }
+        self.ctx.d2h(dst, src.slab(), src.byte_offset())
+    }
+
+    /// Asynchronously copies `byte_len` bytes from page-locked `src` host buffer to `dst` device
+    /// buffer on `stream`.
+    ///
+    /// Callers must keep `src` alive and unmodified until `stream` completes this copy.
+    pub fn h2d_pinned_async(
+        &self,
+        dst: &DeviceBuffer,
+        src: &HostPinnedBuf,
+        byte_len: usize,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        self.h2d_pinned_at_async(dst, 0, src, 0, byte_len, stream)
+    }
+
+    /// Asynchronously copies `byte_len` bytes from `src[src_offset..src_offset + byte_len]`
+    /// (page-locked host memory) into `dst[dst_offset..dst_offset + byte_len]` (device HBM)
+    /// on `stream`.
+    ///
+    /// Callers must keep `src` alive and unmodified until `stream` completes this copy.
+    pub fn h2d_pinned_at_async(
+        &self,
+        dst: &DeviceBuffer,
+        dst_offset: usize,
+        src: &HostPinnedBuf,
+        src_offset: usize,
+        byte_len: usize,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_pinned_copy_bounds(dst_offset, dst.byte_len(), src_offset, src.len(), byte_len)?;
+        if !dst.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "h2d_pinned_at_async: dst DeviceBuffer does not belong to this CannRuntime".into(),
+            ));
+        }
+        if !src.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "h2d_pinned_at_async: src HostPinnedBuf does not belong to this CannRuntime".into(),
+            ));
+        }
+        if !stream.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "h2d_pinned_at_async: stream does not belong to this CannRuntime".into(),
+            ));
+        }
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let abs_dst_offset = dst
+            .byte_offset()
+            .checked_add(dst_offset)
+            .ok_or(CannError::OutOfBounds {
+                offset: dst_offset,
+                len: byte_len,
+                capacity: dst.byte_len(),
+            })?;
+        self.ctx.h2d_pinned_at_async(
+            dst.slab(),
+            abs_dst_offset,
+            dst.byte_len() - dst_offset,
+            src.raw(),
+            src_offset,
+            byte_len,
+            stream.raw(),
+        )
+    }
+
+    /// Asynchronously copies `byte_len` bytes from `src` device buffer into page-locked `dst`
+    /// host buffer on `stream`.
+    ///
+    /// Callers must keep `dst` alive and unread/unmodified until `stream` completes this copy.
+    pub fn d2h_pinned_async(
+        &self,
+        dst: &mut HostPinnedBuf,
+        src: &DeviceBuffer,
+        byte_len: usize,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_pinned_copy_bounds(0, dst.len(), 0, src.byte_len(), byte_len)?;
+        if !dst.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "d2h_pinned_async: dst HostPinnedBuf does not belong to this CannRuntime".into(),
+            ));
+        }
+        if !src.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "d2h_pinned_async: src DeviceBuffer does not belong to this CannRuntime".into(),
+            ));
+        }
+        if !stream.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "d2h_pinned_async: stream does not belong to this CannRuntime".into(),
+            ));
+        }
+        if byte_len == 0 {
+            return Ok(());
+        }
+        self.ctx
+            .d2h_pinned_async(dst.raw_mut(), src.slab(), src.byte_offset(), byte_len, stream.raw())
+    }
+
+    /// Asynchronously copies all bytes of `src` into `dst` on `stream`.
+    pub fn d2d_async(
+        &self,
+        dst: &DeviceBuffer,
+        src: &DeviceBuffer,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        if src.byte_len() > dst.byte_len() {
+            return Err(CannError::OutOfBounds {
+                offset: 0,
+                len: src.byte_len(),
+                capacity: dst.byte_len(),
+            });
+        }
+        self.ctx.d2d_async(
+            dst.slab(),
+            dst.byte_offset(),
+            dst.byte_len(),
+            src.slab(),
+            src.byte_offset(),
+            src.byte_len(),
+            stream.raw(),
+        )
+    }
+
+    /// Asynchronously zeroes all bytes of `dst` on `stream`.
+    pub fn memset_zero_async(&self, dst: &DeviceBuffer, stream: &Stream) -> CannResult<()> {
+        self.ctx
+            .memset_zero_async(dst.slab(), dst.byte_offset(), dst.byte_len(), stream.raw())
+    }
+
+    /// Returns a lightweight operator dispatcher bound to this runtime.
+    pub fn ops(&self) -> AclnnOps<'_> {
+        AclnnOps::new(self)
+    }
+
+    /// Reports which optional AclGraph and ACLNN symbols are available in the loaded libraries.
+    pub fn probe_symbols(&self) -> SymbolReport {
+        self.ctx.probe_symbols()
+    }
+}
+
+/// Validates byte offsets and copy length for asynchronous pinned host <-> device transfers.
+pub(crate) fn validate_pinned_copy_bounds(
+    dst_offset: usize,
+    dst_len: usize,
+    src_offset: usize,
+    src_len: usize,
+    byte_len: usize,
+) -> CannResult<()> {
+    let dst_end = dst_offset
+        .checked_add(byte_len)
+        .ok_or(CannError::OutOfBounds {
+            offset: dst_offset,
+            len: byte_len,
+            capacity: dst_len,
+        })?;
+    if dst_end > dst_len {
+        return Err(CannError::OutOfBounds {
+            offset: dst_offset,
+            len: byte_len,
+            capacity: dst_len,
+        });
+    }
+    let src_end = src_offset
+        .checked_add(byte_len)
+        .ok_or(CannError::OutOfBounds {
+            offset: src_offset,
+            len: byte_len,
+            capacity: src_len,
+        })?;
+    if src_end > src_len {
+        return Err(CannError::OutOfBounds {
+            offset: src_offset,
+            len: byte_len,
+            capacity: src_len,
+        });
+    }
+    Ok(())
+}

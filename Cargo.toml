@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/velta-cann",
+    "crates/velta-infer",
+]
+exclude = [
+    "scratch",
+    "scratch/phase0-probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://gitcode.com/u011089432/velta"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

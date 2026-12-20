@@ -1,0 +1,24 @@
+[package]
+name = "velta-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust zero-Python single-binary multi-architecture LLM inference engine for Huawei Ascend NPU"
+
+[[bin]]
+name = "velta"
+path = "src/main.rs"
+
+[dependencies]
+velta-cann = { path = "../velta-cann" }
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.14"
+half = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+
+[dev-dependencies]
+proptest = "1"
