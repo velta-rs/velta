@@ -160,8 +160,10 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
 - `aclnnGroupedMatmulV4GetWorkspaceSize(xList, weightList, biasOpt, scaleOpt, offsetOpt, antiquantScaleOpt, antiquantOffsetOpt, perTokenScaleOpt, groupListOpt, actInOpt, actQScaleOpt, actQOffOpt, splitItem: i64, groupType: i64, groupListType: i64, actType: i64, outList, actFeatOutOpt, dynQScaleOutOpt, wsSize, exec) -> i32` + `aclnnGroupedMatmulV4(...)`
 
 ### Locked Rust Methods Added on `velta-cann`
-- On `DType`: added `F8E8M0` (`ACL_FLOAT8_E8M0 = 37`) and `F4E2M1` (`ACL_FLOAT4_E2M1 = 40`, packed 2 values/byte) for MXFP4 hardware probing & Ascend 950+ readiness.
+- On `DType`: added `F8E4M3FN` (`ACL_FLOAT8_E4M3FN = 36`), `F8E8M0` (`ACL_FLOAT8_E8M0 = 37`), and `F4E2M1` (`ACL_FLOAT4_E2M1 = 40`, packed 2 values/byte) for FP8/MXFP4 hardware probing & Ascend 950+ readiness.
+- On `runtime`: added `SocFamily { Ascend910B, Ascend950, Ascend310P, Unknown }`, `classify_soc_family`, `HardwareProfile`, optional `aclrtGetSocName` lookup, and `CannRuntime::hardware_profile(&self) -> HardwareProfile` (gating `has_fp8_quant_ops` / `has_mxfp4_quant_ops` / `supports_fp32_gdn_default` strictly on `SocFamily::Ascend950`).
 - On `DeviceBuffer`: added `pub fn is_unique(&self) -> bool` (`Arc::strong_count(&self.slab) == 1`) enabling safe async buffer lifetime tracking across intermediate stream synchronizations.
+- On `SymbolReport`: `36/36` verified CANN 9.2.1 baseline ops + `probe_950_ops(&self)` informational `dlsym`-only probes (`aclnnDynamicQuant`, `aclnnQuantBatchMatmulV3`, `aclnnQuantMatmulV4`, `aclnnAddRmsNormDynamicMxQuant`, `aclnnSwigluMxQuant`, `aclnnGroupedMatmulMxQuant` — zero unverified execution prototypes).
 - On `CannRuntime`:
   - `pub fn h2d_pinned_async(&self, dst: &DeviceBuffer, src: &HostPinnedBuf, byte_len: usize, stream: &Stream) -> CannResult<()>`
   - `pub fn h2d_pinned_at_async(&self, dst: &DeviceBuffer, dst_offset: usize, src: &HostPinnedBuf, src_offset: usize, byte_len: usize, stream: &Stream) -> CannResult<()>`

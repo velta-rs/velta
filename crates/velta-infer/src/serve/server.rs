@@ -648,6 +648,8 @@ pub fn splice_multimodal_prompt_ids(
     image_token_counts: &[usize],
     image_token_id: u32,
 ) -> Result<Vec<u32>, String> {
+    let vision_start = tokenizer.token_to_id("<|vision_start|>");
+    let vision_end = tokenizer.token_to_id("<|vision_end|>");
     let mut out = Vec::new();
     let mut rest = prompt_text;
 
@@ -668,7 +670,13 @@ pub fn splice_multimodal_prompt_ids(
             }
             out.extend_from_slice(&seg_ids);
         }
+        if let Some(vs) = vision_start {
+            out.push(vs);
+        }
         out.extend(std::iter::repeat_n(image_token_id, count));
+        if let Some(ve) = vision_end {
+            out.push(ve);
+        }
         rest = &rest[pos + sentinel.len()..];
     }
 
@@ -863,12 +871,50 @@ fn admit_job<'a>(
             }
         }
     } else if let Some(cache) = prefix_cache {
-        match engine.model.prefill_with_prefix_cache(
-            engine.backend.as_ref(),
-            &prompt_ids,
-            &mut state,
-            cache,
-        ) {
+        // For multi-message prompts (e.g. shared system prompt + varying user turn, or multi-turn
+        // chat history), also snapshot the reusable prefix `chat_messages[..len - 1]` on a cold miss
+        // so subsequent turns with the same system/history immediately hit `PrefixCache` even on
+        // recurrent hybrid models like Qwen3.5!
+        let shared_prefix_len = if job.chat_messages.len() >= 2 {
+            let prefix_text = format_chatml_with_tools(
+                &job.chat_messages[..job.chat_messages.len() - 1],
+                job.req.tools.as_deref(),
+                false,
+            );
+            engine
+                .tokenizer
+                .encode(&prefix_text)
+                .ok()
+                .filter(|ids| !ids.is_empty() && ids.len() < prompt_ids.len() && prompt_ids.starts_with(ids))
+                .map(|ids| ids.len())
+        } else {
+            None
+        };
+
+        let existing_match = cache.match_longest(&prompt_ids).map(|(n, _)| n).unwrap_or(0);
+        let prefill_res = if let Some(sp_len) = shared_prefix_len.filter(|&l| existing_match < l) {
+            match engine.model.prefill_with_prefix_cache(
+                engine.backend.as_ref(),
+                &prompt_ids[..sp_len],
+                &mut state,
+                cache,
+            ) {
+                Ok((_, reused)) => engine
+                    .model
+                    .prefill(engine.backend.as_ref(), &prompt_ids[sp_len..], &mut state)
+                    .map(|l| (l, reused)),
+                Err(e) => Err(e),
+            }
+        } else {
+            engine.model.prefill_with_prefix_cache(
+                engine.backend.as_ref(),
+                &prompt_ids,
+                &mut state,
+                cache,
+            )
+        };
+
+        match prefill_res {
             Ok((logits, reused_tokens)) => {
                 metrics.record_prefix_cache(reused_tokens as u64);
                 logits

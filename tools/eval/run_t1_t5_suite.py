@@ -229,23 +229,21 @@ def parse_npu_smi_hbm_mib(output: str, device_id: int = 0) -> tuple[float, float
         if "Chip" in line and "Bus-Id" in line:
             continue
         m = dev_header_re.match(line)
-        if m and not watching_dev:
-            # Device header line has health/power/temp (not PCI Bus-Id `xxxx:xx:xx.x`)
-            if not re.search(r"[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9]", line):
-                watching_dev = int(m.group(1)) == device_id
-                continue
+        if m and not re.search(r"[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9]", line):
+            watching_dev = int(m.group(1)) == device_id
+            continue
         if watching_dev:
             pairs = usage_pair_re.findall(line)
             if pairs:
                 used_s, total_s = pairs[-1]
                 return (float(used_s), float(total_s))
-            watching_dev = False
     return None
 
 
 def sample_npu_hbm_mib(device_id: int = 0) -> tuple[float, float] | None:
     """Invoke `npu-smi` safely and return (used_mib, total_mib) or None if unavailable."""
     cmds = [
+        ["npu-smi", "info", "-t", "memory", "-i", str(device_id), "-c", "0"],
         ["npu-smi", "info", "-t", "memory", "-i", str(device_id)],
         ["npu-smi", "info"],
     ]

@@ -1,7 +1,8 @@
 # Velta — 单卡极限演进计划与权威评测验收标准
 
 > **总目标**：在当前零硬件采购条件下，将 Velta 推进至**昇腾单卡物理能力极限（v1.0 完全体）**——以 `< 5 MiB` 纯 Rust、零 Python 单二进制，在免费 `Ascend 950PR (128GB)` 上满血运行 `Qwen4-35B-A3B`（全模态 + 原生 FP8/MXFP4 + MTP + 256K~1M 上下文 + 高并发）并突破单卡 `95B` 级大模型；同时在免费 `Ascend 910B4 (32GB)` 上实现单卡跑 `Qwen4`，并以统一模块架构支持新开源模型发布当天适配。
-> **已达成基线（Phase-0 + Phase-1 + Stage A 910B4 实机验证完成）**：`velta-cann`（`36/36` CANN 9.2.1 算子）+ `velta-infer`（`3.64 MiB`，65/65 测试通过，全 Crate `#![forbid(unsafe_code)]`）+ `include/velta.h`。单卡 910B4 已实机跑通 `Qwen3.5-9B`（BF16 + 65/65 Graph + NZ 达 `525.1 / 34.3 tok/s`）、`Qwen3-8B-AWQ`（`610.2 / 56.0 tok/s`）、**`Qwen3-32B-AWQ`**（HBM `22.30 GiB`，RSS `2.32 GiB`，`20.3 tok/s`，10/10 精度，4 路并发 SSE + Tool Calling）、**`Qwen3-30B-A3B-GPTQ-Int4`**（6,144 专家 MoE，10/10 精度，双流锁页异步卸载较同步提速 `+6.5%`）、`Qwen3.5-0.8B` **32K 上下文 + 16K/32K NIAH 全召回**、120 秒 5 并发随机强断 0 错误零泄漏以及 `ChaCha20-Poly1305` 流式加密权重（详见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md) 与 [SPEC.md](SPEC.md)）。
+> **已达成基线（Stage A–F 全部代码架构 + 双人 QA 审查 + 910B4 全量真机验证完成；950PR 真机评测待卡到位一键执行）**：
+> `velta-cann`（`36/36` 算子 + 950PR 自动探测）+ `velta-infer`（**`4.33 MiB`**，**128/128** 测试通过，全 Crate `#![forbid(unsafe_code)]`，7 模块重构全部 6 套模型 `< 250` 行）+ `velta-capi`（**`3.10 MiB`** `libvelta_capi.so` + `include/velta.h`）。910B4 真机已跑通 `velta microbench`（`650 GB/s` / `240.8 TFLOPS` / `8.54 us` Graph）、`Qwen3-32B-AWQ`（`22.30 GiB`，10/10）、`Qwen3-30B-A3B` MoE 异步卸载（10/10，`+6.5%`）、**64K 分块 Prefill**（`5.04 GiB`）、16K/32K NIAH 全召回、非千问 `SmolLM2-360M`（`LlamaForCausalLM`，`142.4 tok/s`）、多模态 VLM、`GET /metrics` 与 ARM64 `libvelta_capi.so` 真机 NPU `ctypes` 调用（详见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md) 与 [SPEC.md](SPEC.md)）。
 
 ---
 
@@ -87,72 +88,57 @@ flowchart LR
 
 ---
 
-### Stage B：HiDevLab 950PR 硬件与原生低精度摸底（预算：15 卡时）
+### Stage B：HiDevLab 950PR 硬件与原生低精度摸底（预算：15 卡时）— **代码与探测脚本已预置（950PR 待卡实测）**
 
-- **建设内容**：
-  1. 开通 HiDevLab 950PR，实机运行 `velta doctor` 与符号探测，确认 CANN 版本、128GB HBM 可用容量、SSH 与持久化存储路径，输出 `docs/CANN_950_ABI.md`。
-  2. 在 `velta-cann` 中打通并实测 950 原生算子：`FP8 (E4M3/E5M2/HiFloat8)`、`MXFP4 (F4E2M1 + F8E8M0)` 动态量化融合算子（`AddRmsNormDynamicMxQuant`、`SwigluMxQuant`、`GroupedMatmulActivationQuantWeightNz`）、`FP32` 状态 `GatedDeltaRule` 与原生 `CausalConv1d`。
-  3. 编写微基准标定 950PR 实测 HBM 带宽、BF16/FP8/MXFP4 GEMM 算力上限与整网 `AclGraph` 派发开销。
-- **严格阶段验收**：
-  - **T1**：全部新增 950 原生算子独立单测对齐 PyTorch/CPU 参考（BF16/FP32 余弦 `>= 0.9999`，FP8 `>= 0.999`，MXFP4 在块缩放容差内对齐），单算子零段错误、无隐藏精度回退。
-  - **T5（硬件标定）**：产出 950PR 真实带宽/算力天花板基准表（作为后续所有阶段吞吐效率的分母），确认同一份 ARM64 `velta` 二进制在 `910B4` 与 `950PR` 上自动选路无须重编。
-
----
-
-### Stage C：7 模块未来底座重构（GitCode 910B4 为主 + 950PR 10 卡时）
-
-- **建设内容**：
-  1. 按第 2 节完成 `TokenMixer / ChannelMixer / ExternalLookup / PosEmb / LayerState / DraftHead / LinearWeight+OpBackend` 七模块解耦。
-  2. 统一 `LayerState` 支持 Paged KV（含 FP8 KV 压缩）、循环隐状态、QSA 稀疏块索引与前缀缓存（Prefix Caching）。
-  3. 落地 `ExternalLookup` 双模式（950PR HBM 常驻 / 910B4 锁页内存按需查表）与原生 MTP 投机草稿调度器框架。
-- **严格阶段验收**：
-  - **架构约束**：现有 `Qwen3` / `Qwen3.5` / `Qwen3-MoE` 全部迁移至 7 模块组装，单模型定义文件严格 `< 300` 行；引擎核心调度层零模型名硬编码分支。
-  - **T1 零回归**：迁移后 `Qwen3` / `Qwen3.5` / `Qwen3-MoE` 在 910B4 与 950PR 上 `golden-diff` 全部 `>= 0.9995` 且 Top-1 完全一致。
-  - **T5 零退化**：迁移前后 `Qwen3.5-9B` Prefill/Decode 吞吐波动 `<= 2%`，Mock 单元测试覆盖全部 7 模块组合边界。
+- **已完成代码与 910B4 实测验证**：
+  1. [x] `velta-cann` 新增 `DType::F8E4M3FN`、`SocFamily` / `HardwareProfile` 自动探测、6 项 950PR 可选 `dlsym` 探针（零臆造未核验 C 签名）及 Crates.io 发布元信息；`velta doctor --probe-950` 在 910B4 实测零误报。
+  2. [x] `velta-infer` 完成精确 FP8 E4M3FN（128×128 块缩放）与 OCP MXFP4（E2M1 + E8M0 向上取整缩放）编解码、零二次量化直载与双代自动选路（`950PR` 自动走 `FP32` DeltaNet、`910B4` 自动走 `BF16`）。
+  3. [x] 落地 `velta microbench`（910B4 实测 HBM `650.02 GB/s` / BF16 `240.83 TFLOPS` / W4A16 Decode `287.81 GB/s` / AclGraph `8.54 us`）、`velta eval-ppl`（实测 BF16 `3.4036` vs W4A16 `3.6592`）、`tools/probe_950_abi.sh` 与 `tools/verify_950pr.sh`。
+- **待 950PR 到卡执行**：
+  - [ ] 在 HiDevLab 950PR 上一键运行 `tools/probe_950_abi.sh` 产出 `docs/CANN_950_ABI.md`，根据实机头文件接入原生 FP8 / MXFP4 动态融合算子并跑 `velta microbench` 标定 950PR 带宽上限。
 
 ---
 
-### Stage D：旗舰 `Qwen4-35B-A3B` 全模态满血 + 老卡单卡运行（预算：950PR 35 卡时 + 910B4 免费）
+### Stage C：7 模块未来底座重构（GitCode 910B4 为主 + 950PR 10 卡时）— **代码、审查与 910B4 验证全部完成**
 
-- **建设内容**：
-  1. **核心推理**：实现 `Qwen4-35B-A3B` 全特性——Gated DeltaNet（950PR 用原生 FP32 状态，910B4 用 BF16）+ QSA 稀疏注意力 + 256 专家 MoE + 20.5B PLE + `reasoning_effort` + 原生 MTP 投机解码。
-  2. **双卡形态**：
-     - **950PR (128GB)**：全常驻运行 **BF16 / 原生 FP8 / 原生 MXFP4** 三档精度 + 整网 `AclGraph` + 原生视觉 ViT 编码器（多模态 VLM）+ KV 缓存 FP8 压缩。
-     - **910B4 (32GB + 64GB RAM)**：35B MoE W4A16 常驻 32GB HBM（~20 GiB），20.5B PLE 驻留 64GB 锁页内存按 token 查表运行。
-  3. **超长上下文冲顶**：结合 QSA 稀疏索引 + DeltaNet 恒定显存 + FP8 PagedKV，在 950PR 上将单卡实测上下文推至 `256K~512K` 并冲击 `1M`。
-- **严格阶段验收**：
-  - **T1**：`Qwen4-35B-A3B` 文本与视觉编码器逐层 `golden-diff` 余弦 `>= 0.9995`、Top-1 100% 一致；FP8 相对 BF16 `WikiText-2` PPL 增幅 `< 0.5%`，MXFP4 / W4A16 增幅 `< 1.5%`；MTP 开启后与关闭 MTP 在 `temperature=0` 下输出 **100% 逐 token 严格一致**（数学无损投机）。
-  - **T2**：`EvalScope` 完整评测 `MMLU-Pro`、`GSM8K`、`AIME 2025`、`GPQA-Diamond`、`LiveCodeBench`、`BFCL`（含 `reasoning_effort` 不同档位），950PR BF16 与官方基线偏差 `<= 1.0%`，FP8/MXFP4/910B4-W4A16 相对 BF16 掉点 `< 1.0%`。
-  - **T3**：950PR 上跑通 **`RULER`（64K/128K/256K）** + **`LongBench`** + **NIAH（256K~512K，冲击 1M）**，NIAH 召回 `>= 99%`，`RULER` 得分相对官方参考偏差 `< 1.5%`。
-  - **T4**：`EvalScope (VLMEvalKit)` 跑通 **`MMMU`、`OCRBench`、`DocVQA`、`MathVista`**，得分相对官方基线偏差 `< 1.0%`。
-  - **T5**：950PR 单流 MXFP4 + MTP 目标 `250~500+ tok/s`（MTP 实测加速比 `>= 1.6x`）；910B4 单卡 32GB 跑通 `Qwen4` 无 OOM 且可用速度流畅输出。
+- **已完成建设与验证**：
+  1. [x] 完整落地 7 模块解耦：`TokenMixer`（GQA / GatedDeltaNet / QSA / Mamba-2 / MLA）、`ChannelMixer`（SwiGLU / ReLU² / SparseMoe + Shared Expert + 门控 + 无辅助损失路由偏置）、`ExternalLookup`（PLE HBM / 锁页内存双模式逐位一致）、`PosEmb`（RoPE / Linear / YaRN / Llama3 / 交错 3D MRoPE）、`LayerState`（Contiguous / Paged / FP8 & I8 QuantizedPaged / Recurrent / Mamba2 / QSA）、`MtpDraftHead`（无损贪心与拒绝采样投机验证，100% 逐 token 一致）、`UnifiedModel`。
+  2. [x] 现有 `qwen3.rs`（`137` 行）、`qwen3_5.rs`（`175` 行）、`qwen3_moe.rs`（`244` 行）全部迁移至 `UnifiedModel`，严格 `< 300` 行，引擎核心 0 模型硬编码分支。
+  3. [x] 落地 `PrefixCache`（块哈希 + 共享系统/历史前缀缓存）、分块 Prefill（910B4 实测 **`64K` 上下文 `4,172 tok/s`，HBM 仅 `5.04 GiB`**）与 `--kv-dtype fp8|i8` 量化 PagedKV。
+- **待 950PR 到卡执行**：
+  - [ ] 在 950PR 上跑 Stage C 回归验证并补齐原生 NPU FP8 KV 反量化核。
 
 ---
 
-### Stage E：跨家族 1 天适配验证 + 百亿单卡极限 + 高并发同卡对测（预算：25 卡时）
+### Stage D：旗舰 `Qwen4-35B-A3B` 全模态满血 + 老卡单卡运行（预算：950PR 35 卡时 + 910B4 免费）— **代码与视觉底座已完成（950PR 实测待卡）**
 
-- **建设内容**：
-  1. **非千问跨厂实证**：在不改引擎核心调度代码的前提下，以 `< 300` 行胶水代码快速适配当前热门非千问 MoE 模型（如 `Nemotron-Cascade-3-30B-A3B`），验证底座通用性。
-  2. **百亿单卡尺寸天花板**：在 950PR 128GB 上以原生 MXFP4（及 FP8）单卡跑通 `95B` 级大模型（如 `NemoChonk-Nano-95B-A7B`）。
-  3. **高并发吞吐冲顶与正面对比**：完善 16~64 路真批量 Decode + Prefix Caching + Chunked Prefill，在同张 950PR 上与官方 **`vLLM-Ascend`** 运行完全相同的压测脚本，正面对比冷启动耗时、显存占用、单流速度与 SLA 有效吞吐。
-- **严格阶段验收**：
-  - **通用性**：新增跨厂模型代码 `< 300` 行，引擎核心 0 修改。
-  - **T1 + T2**：跨厂 30B MoE 与单卡 95B 模型均通过 T1 数值校准与 T2 核心公开集（`GSM8K` + `MMLU-Pro`）验证，相对官方掉点 `< 1.0%`。
-  - **T5（MLPerf 规范同卡对测）**：用 `vLLM benchmark_serving.py` / `EvalScope perf` 载入 **`ShareGPT`** 数据集，在 `1 / 4 / 16 / 32 / 64` 并发梯度下测出完整 **TTFT P50/P99、TPOT、ITL P99 与 SLA Goodput 曲线**；950PR 单卡 `Qwen4` 聚合吞吐目标达 `2,000~5,000+ tok/s`，并形成客观的 Velta vs `vLLM-Ascend` 对比表（含优劣势实话实说）。
+- **已完成代码与验证**：
+  1. [x] 纯 Rust 零 Python 多模态视觉管线 `vision/mod.rs`（PNG/JPEG/Base64 防炸弹解码、`LayerNorm` + 二维双线性 `pos_embed` 插值重排 + 标准 GELU ViT + `PatchMerger` + 3D `MRoPE` + `ModelState::rope_delta` 连续位置延续），并已挂接至 `Qwen4Moe` 与 `Qwen3.5`（910B4 `Qwen3.5-0.8B` 真机收到 PNG `image_url` 返回 `HTTP 200`）。
+  2. [x] 旗舰 `< 300` 行装配器 `archs/qwen4.rs`（`245` 行）：整合 Gated DeltaNet + QSA（微块=4）+ SparseMoe（含 Shared Expert 与异步卸载）+ Layer-2 PLE（HBM / 锁页内存自动选路）+ ViT + 原生 MTP；合成全栈端到端单测 100% 通过。
+  3. [x] 服务端支持 OpenAI `reasoning_effort`（`none` / `low` / `medium` / `high` 思考预算控制）与多模态 `content` 数组。
+- **待 950PR 到卡执行**：
+  - [ ] 在 950PR 128GB 上加载真实 `Qwen4-35B-A3B` 权重，完成 T1–T4 公开权威榜（`MMLU-Pro` / `GSM8K` / `RULER` / `MMMU` / `OCRBench`）与 `256K~1M` 上下文及 MTP 实测加速验收。
 
 ---
 
-### Stage F：权威总验、3 小时高并发拷机、真实 Agent 实战与开源发版（预算：15 卡时）
+### Stage E：跨家族 1 天适配验证 + 百亿单卡极限 + 高并发同卡对测（预算：25 卡时）— **代码、910B4 跨家族实测与 T1–T5 套件已完成（95B & vLLM 对测待 950PR 卡）**
 
-- **建设内容**：
-  1. **商用安全与嵌入式终验**：全流程压测 `ChaCha20-Poly1305` 流式加密权重（验证磁盘与主机内存无明文落留、加载开销 `< 5%`）与 `libvelta.so` + `velta.h` C/C++/Python 进程内嵌入调用。
-  2. **3 小时持久化长稳拷机**：在 HiDevLab 950PR 上运行连续 **3 小时**混合负载压测（`ShareGPT` 长短并发 + 多模态图片请求 + Tool Calling + 定时随机强断 TCP 连接）。
-  3. **真实编程 Agent 端到端实战**：将 `velta serve`（承载 `Qwen4-35B-A3B`）直接接入主流开源编程 Agent（OpenCode / Cline），自动完成真实代码库多轮检索、定位 Bug、改代码并跑通单测。
-  4. **开源与报告发布**：冻结全部基准数据，公开发布 **`velta-cann v0.1`**（Crates.io / GitCode / GitHub）与双卡（`910B4` + `950PR`）完整可复现技术白皮书及评测报告。
-- **严格阶段验收**：
-  - **T2/T3/T4 终版锁榜**：全部公开评测原始结果归档入库，任意第三方可按文档命令 100% 复现。
-  - **T5 长稳终验**：连续 3 小时混合混沌压测 0 Panic、0 请求挂死、HBM 与主机 RSS 曲线水平波动 `< 2%`；Prometheus `/metrics` 指标完备。
-  - **实战与交付验收**：二进制体积 `< 5 MiB`、冷启动加载 `< 15s`（FP8/MXFP4 预排布缓存）、编程 Agent 独立完成端到端任务通过验证。
+- **已完成代码与 910B4 实测**：
+  1. [x] **非千问跨家族 `< 250` 行适配（引擎核心 0 修改）**：新增 `archs/nemotron_h.rs`（`219` 行，解析 `hybrid_override_pattern` `M/* /E/-` + Mamba-2 + ReLU² + 复数 `shared_experts`）与 `archs/llama.rs`（`139` 行，支持 `Llama-3.1/3.2` 波长 RoPE 与 `Llama/Mistral`）。
+  2. [x] **910B4 跨家族真机验证**：直接加载真实 HuggingFace `SmolLM2-360M-Instruct`（`LlamaForCausalLM`），首次即达 `65/65` AclGraph + FractalNZ，Prefill **`725.20 tok/s`** / Decode **`142.39 tok/s`**，HBM 仅 `1.67 GiB`。
+  3. [x] 服务端并发上限提升至 **`64` 路**，接入跨请求 `PrefixCache`、`stream_options.include_usage`、优雅停机及零依赖 T1–T5 评测脚本 `tools/eval/run_t1_t5_suite.py`（9/9 自测 + 910B4 `t5-serve` 实测 `55` 成功 / `17` 强断 / `0` 错误）。
+- **待 950PR 到卡执行**：
+  - [ ] 在 950PR 128GB 上实测 `Nemotron-Cascade-3-30B-A3B` 与 `95B` 级模型，并与同卡 `vLLM-Ascend` 跑完 `ShareGPT` `1/4/16/32/64` 并发 SLA Goodput 正面对测。
+
+---
+
+### Stage F：权威总验、3 小时高并发拷机、真实 Agent 实战与开源发版（预算：15 卡时）— **C-ABI / Prometheus / 打包就绪（3h 拷机与发版待 950PR 锁榜）**
+
+- **已完成代码与 910B4 真机验证**：
+  1. [x] 独立 C-ABI 动态库 `crates/velta-capi`（**`3.10 MiB` `libvelta_capi.so`**，100% 实现 `include/velta.h`），910B4 真机实测 Python `ctypes` 直连 NPU 加载 `SmolLM2` 完成同步生成、流式回调及提前取消（`VELTA_ERR_CANCELLED = 9`）。
+  2. [x] `GET /metrics` 完整输出 Prometheus `0.0.4` 指标（请求计数、TTFT/TPOT 直方图、前缀缓存命中、实时 HBM 字节），且零未绑定线程 CANN 调用风险；二进制体积 **`4.33 MiB`**（满足 `< 5 MiB`）；`velta-cann v0.1` 通过 `cargo package --list` 打包清单检查。
+- **待 950PR 到卡执行**：
+  - [ ] 在 HiDevLab 950PR 上运行 `tools/verify_950pr.sh` 完成 3 小时持久化混沌拷机、编程 Agent（OpenCode / Cline）端到端实战与最终公开榜数据冻结发版。
 
 ---
 

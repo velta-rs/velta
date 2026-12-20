@@ -22,33 +22,39 @@
 
 ---
 
-## 2. 模块架构（2 Crate + 1 比对工具，内部按 5 层隔离）
+## 2. 模块架构（3 Crate + 工具集 + C 头文件，引擎内部 7 模块解耦）
 
-不拆 7 个空 Crate，保持 **2 个 Crate + 1 个黄金比对工具 + C 头文件**，当前已完成三架构（`Qwen3` + `Qwen3.5` + `Qwen3-MoE`）及 Stage A 全特性真机验收：
+保持极简 Crate 边界（`velta-cann` 独占底层 CANN FFI、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-capi` 独占 C-ABI 动态库导出），当前已完成 **6 套跨家族架构**（`Qwen3` / `Qwen3.5` / `Qwen3-MoE` / `Qwen4-MoE` / `Nemotron-H` / `Llama`）与 Stage A–F 全量架构落地：
 
 ```text
 velta/
 ├── Cargo.toml
 ├── include/
-│   └── velta.h                  # 最小 C99/C++ 嵌入式接口头文件
+│   └── velta.h                  # C99/C++ 嵌入式接口头文件（匹配 libvelta_capi.so）
 ├── crates/
-│   ├── velta-cann/              # [唯一允许 unsafe，严格隔离在 ffi/ 内，其余模块 #[forbid(unsafe_code)]]
+│   ├── velta-cann/              # [底层 CANN 运行时，unsafe 严格隔离在 ffi/，其余 #[forbid(unsafe_code)]]
 │   │   └── src/
-│   │       ├── ffi/             # libloading 动态加载 libascendcl.so / libnnopbase.so / libopapi.so
-│   │       ├── runtime.rs       # Device / Stream / Event / DeviceBuffer(is_unique) / HostPinnedBuf 异步 DMA
-│   │       ├── arena.rs         # WeightArena（256B 对齐常驻权重）与 WorkspaceArena（推理期零分配）
-│   │       ├── aclnn.rs         # 两阶段调用封装与 36 个实测算子（含 FractalNZ / MoE / PagedAttention）
+│   │       ├── ffi/             # libloading 动态加载三库 + aclrtGetSocName + 950PR 可选符号探测
+│   │       ├── runtime.rs       # RAII 设备/流/事件、DeviceBuffer::is_unique、HardwareProfile/SocFamily、异步锁页 DMA
+│   │       ├── arena.rs         # WeightArena（256B 对齐）与 WorkspaceArena（推理期零分配）
+│   │       ├── aclnn.rs         # 两阶段调用封装与 36 个实测算子（含 FractalNZ / MoE / PagedAttention / F8E4M3FN）
 │   │       └── graph.rs         # 静态子图 AclGraph（aclmdlRI*）捕获、重放与隔离冻结池
-│   └── velta-infer/             # 全 Crate 开启 #![forbid(unsafe_code)]，内部按 5 层模块严格隔离
-│       └── src/
-│           ├── core/            # TensorMeta（Dense/FractalNZ）、OpBackend、InflightTracker、双流异步卸载 offload.rs
-│           ├── weights/         # 零 unsafe 流式 Safetensors、原生 AWQ/GPTQ/ModelSlim、W4A16 缓存、ChaCha20-Poly1305 加密
-│           ├── state/           # 多态层状态（KvCache / PagedKvCache / RecurrentState）与 ModelState
-│           ├── primitives/      # 5 类组合积木：TokenMixer / ChannelMixer(Dense+SparseMoe) / Norm / PosEmb / DepthSchedule
-│           ├── archs/           # 轻量模型装配：config.rs、qwen3.rs、qwen3_5.rs、qwen3_moe.rs
-│           └── serve/           # 纯 Rust BPE 分词、采样器、2~8 路交错 Continuous Batching、OpenAI Tool Calling、CLI
+│   ├── velta-infer/             # [全 Crate #![forbid(unsafe_code)]，7 模块解耦]
+│   │   └── src/
+│   │       ├── core/            # Tensor(BF16/F8E4M3FN/MXFP4)、OpBackend、InflightTracker、双流异步卸载 offload.rs
+│   │       ├── weights/         # 流式 Safetensors、原生 AWQ/GPTQ/ModelSlim/FP8/MXFP4、W4A16 缓存、ChaCha20-Poly1305
+│   │       ├── state/           # 统一 LayerState(Paged/QuantizedPaged/Recurrent/Mamba2/QSA) + PrefixCache
+│   │       ├── primitives/      # TokenMixer / ChannelMixer / ExternalLookup(PLE) / PosEmb(YaRN/Llama3/MRoPE) / DraftHead(MTP) / Norm / Depth
+│   │       ├── vision/          # 纯 Rust PNG/JPEG/Base64 防炸弹解码、LayerNorm ViT、PatchMerger、3D MRoPE
+│   │       ├── archs/           # 通用 UnifiedModel + 6 个 <250 行装配器（qwen3 / qwen3_5 / qwen3_moe / qwen4 / nemotron_h / llama）
+│   │       └── serve/           # BPE 分词、64 路并发/PrefixCache/reasoning_effort/多模态、Prometheus /metrics、microbench、eval-ppl
+│   └── velta-capi/              # [独立 C-ABI 动态库，产出 libvelta_capi.so / velta_capi.dll，全入口 catch_unwind]
 └── tools/
-    └── golden-diff/             # PyTorch 单层黄金张量导出（.vgold）与 Rust 逐层误差校验
+    ├── golden-diff/             # PyTorch 逐层黄金张量导出（.vgold）
+    ├── eval/run_t1_t5_suite.py  # T1–T5 零依赖权威评测与 SLA/混沌压测脚本
+    ├── probe_950_abi.sh         # HiDevLab 950PR 到卡一键 ABI 采集脚本
+    ├── verify_950pr.sh          # 950PR Stage B–F 一键回归编排脚本
+    └── test_capi.py             # Python ctypes 跨线程/流式取消 C-ABI 验证脚本
 ```
 
 ### 经 910B4 真机验证的 5 条底层红线（已固化至代码）
@@ -79,9 +85,8 @@ velta/
 
 ## 4. 分阶段路线与验收入口
 
-- **Phase 0 + Phase 1 + Stage A（已完成 910B4 单卡全能力真机交付）**
-  - [x] `velta-cann`（`36/36` CANN 9.2.1 算子）+ `velta-infer` + `tools/golden-diff` + `include/velta.h` 全部通过独立审查，**65/65** 测试全绿 + 0 Clippy 警告，`velta` 单二进制 **`3.64 MiB`**。
-  - [x] **双架构黄金对齐 + `FractalNZ` & 扩展 `AclGraph`**：`Qwen3-0.6B`（`logits=0.999889`）与 `Qwen3.5-0.8B`（`logits=0.999971`，`49/49` Graph + NZ Decode `77.19 tok/s`），`Qwen3.5-9B` BF16（`65/65` Graph + NZ 达 `525.06 / 34.28 tok/s`，RSS `2.56 GiB`）及 W4A16 缓存（HBM `10.28 GiB`）。
-  - [x] **单卡 32B 原生 AWQ 与 30B-A3B 稀疏 MoE + 异步卸载**：`Qwen3-32B-AWQ`（`129/129` Graph，HBM `22.30 GiB`，RSS `2.32 GiB`，`20.31 tok/s`，10/10 精度，4 路并发 + Tool Calling）与 `Qwen3-30B-A3B-GPTQ-Int4`（6,144 专家 MoE，HBM `17.60 GiB`，10/10 精度，双流锁页异步卸载较同步提速 `+6.5%`）。
-  - [x] **32K 长上下文 + 混沌长稳 + 商用加密**：`Qwen3.5-0.8B` 32K Prefill `4,562 tok/s`、16K/32K NIAH 精准召回、120 秒 5 并发随机强断 286 请求 0 错误零泄漏，以及 `ChaCha20-Poly1305` 流式加密权重全流程通过。详细报表见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md)。
+- **Phase 0 + Phase 1 + Stage A–F（全部代码架构与 910B4 真机验收完成；950PR 实测待卡到位一键执行）**
+  - [x] `velta-cann` + `velta-infer` + `velta-capi` + T1–T5 评测工具全量通过双人独立审查（0 P0 / 0 P1），**128/128** 测试全绿 + 0 Clippy 警告，`velta` 单二进制 **`4.33 MiB`**，`libvelta_capi.so` **`3.10 MiB`**。
+  - [x] **7 模块底座 + 6 套 `< 250` 行模型装配**：`Qwen3`、`Qwen3.5`（含 VLM）、`Qwen3-MoE`、`Qwen4-MoE`（QSA + PLE + MTP + VLM）、`Nemotron-H`（Mamba-2 + ReLU² MoE）、`Llama`（实机 910B4 跑通 `SmolLM2-360M` `142.39 tok/s`）。
+  - [x] **910B4 极限实测**：`velta microbench` 标定 `650 GB/s` HBM / `240.8 TFLOPS` BF16 / `8.54 us` Graph；单卡跑通 `Qwen3-32B-AWQ`（10/10）、`Qwen3-30B-A3B` 6,144 专家 MoE + 异步卸载（10/10、`+6.5%`）、**64K 分块 Prefill**（`5.04 GiB`）、16K/32K NIAH 全召回、120s 混沌压测 0 错误、`ChaCha20-Poly1305` 加密、Prometheus `/metrics` 及 ARM64 `libvelta_capi.so` 真机 NPU `ctypes` 调用。详细报表见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md)。
 - **后续单卡极限演进计划（Stage A ~ Stage F）与标准公共权威评测体系（T1 ~ T5）**：统一维护于 [ROADMAP.md](ROADMAP.md)，涵盖 `910B4 (32GB)` + `950PR (128GB)` 双免费算力池分工、7 模块未来底座、`Qwen4-35B-A3B` 全模态满血、百亿级单卡运行及 `EvalScope` / `lm-evaluation-harness` / `RULER` / `VLMEvalKit` / `ShareGPT` + `MLPerf` 规范验收标准。
