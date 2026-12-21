@@ -591,7 +591,8 @@ def cmd_t2(args):
                 json_valid += 1
             if s_ok:
                 schema_valid += 1
-            items.append({"idx": idx, "id": row.get("id", ""), "json_ok": j_ok, "schema_ok": s_ok, "tool_call": tc_parsed, "http": code, "lat_s": round(lat, 2)})
+            raw_content = resp["choices"][0]["message"].get("content", "") if (code == 200 and isinstance(resp, dict)) else ""
+            items.append({"idx": idx, "id": row.get("id", ""), "json_ok": j_ok, "schema_ok": s_ok, "tool_call": tc_parsed, "http": code, "lat_s": round(lat, 2), "raw_preview": (raw_content or "")[:200] if not j_ok else ""})
             if (idx + 1) % 10 == 0 or idx + 1 == len(sample):
                 print(f"[T2.3 BFCL] {idx+1}/{len(sample)} json={json_valid}/{idx+1} schema={schema_valid}/{idx+1}", flush=True)
         report["t2_3_bfcl"] = {
@@ -787,7 +788,8 @@ def cmd_t3_long(args):
 
     matrix = []
     hits = 0
-    for ctx_toks in [4096, 16384, 32768, 65536]:
+    ctx_list = [int(x.strip()) for x in args.niah_ctxs.split(",") if x.strip()]
+    for ctx_toks in ctx_list:
         # Leave 160-token safety margin below ctx_toks so 64K fits cleanly within max_seq_len=65536
         target_filler_toks = max(256, ctx_toks - base_toks - 160)
         repeats = max(10, int(target_filler_toks / toks_per_repeat))
@@ -1216,6 +1218,7 @@ def main():
     t3l.add_argument("--data-dir", default="/work/eval_data")
     t3l.add_argument("--results-dir", default="/work/results")
     t3l.add_argument("--longbench-limit", type=int, default=20)
+    t3l.add_argument("--niah-ctxs", default="4096,16384,32768,65536")
 
     t4 = sub.add_parser("t4")
     t4.add_argument("--url", default="http://127.0.0.1:8080")

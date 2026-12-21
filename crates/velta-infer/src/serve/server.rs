@@ -9,13 +9,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use crate::archs::LoadedModel;
+use crate::archs::{LoadedModel, ModelArch};
 use crate::core::backend::OpBackend;
 use crate::error::{InferError, InferResult};
 use crate::serve::metrics::ServeMetrics;
 use crate::serve::sampler::{Sampler, SamplingParams};
 use crate::serve::tokenizer::{
-    format_chatml_with_tools, BpeTokenizer, ChatMessage, StreamDecoder,
+    format_chatml_qwen4, format_chatml_with_tools, BpeTokenizer, ChatMessage, StreamDecoder,
 };
 use crate::state::{ModelState, PrefixCache, DEFAULT_KV_BLOCK_SIZE};
 
@@ -90,6 +90,16 @@ impl ReasoningEffort {
             ReasoningEffort::Low => 256,
             ReasoningEffort::Medium => 1024,
             ReasoningEffort::High => 4096,
+        }
+    }
+
+    /// Official Qwen4 `chat_template.jinja` effort label (`off` / `low` / `high` / `xhigh`).
+    pub fn qwen4_label(self) -> &'static str {
+        match self {
+            ReasoningEffort::None => "off",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "high",
+            ReasoningEffort::High => "xhigh",
         }
     }
 }
@@ -797,9 +807,28 @@ fn admit_job<'a>(
         }
     }
 
-    apply_reasoning_effort_to_messages(&mut job.chat_messages, job.reasoning_effort);
-    let prompt_text =
-        format_chatml_with_tools(&job.chat_messages, job.req.tools.as_deref(), true);
+    let is_qwen4 = engine.model.config().arch() == ModelArch::Qwen4Moe;
+    if !is_qwen4 {
+        apply_reasoning_effort_to_messages(&mut job.chat_messages, job.reasoning_effort);
+    }
+    let format_prompt = |msgs: &[ChatMessage], add_gen: bool| -> String {
+        if is_qwen4 {
+            let effort_label = job
+                .reasoning_effort
+                .map_or("high", ReasoningEffort::qwen4_label);
+            let prefill_empty_think = job.reasoning_effort == Some(ReasoningEffort::None);
+            format_chatml_qwen4(
+                msgs,
+                job.req.tools.as_deref(),
+                effort_label,
+                prefill_empty_think,
+                add_gen,
+            )
+        } else {
+            format_chatml_with_tools(msgs, job.req.tools.as_deref(), add_gen)
+        }
+    };
+    let prompt_text = format_prompt(&job.chat_messages, true);
     let prompt_ids = if let Some(img_tok_id) = img_token_id_opt {
         match splice_multimodal_prompt_ids_with_bounds(
             &engine.tokenizer,
@@ -910,11 +939,7 @@ fn admit_job<'a>(
         // so subsequent turns with the same system/history immediately hit `PrefixCache` even on
         // recurrent hybrid models like Qwen3.5!
         let shared_prefix_len = if job.chat_messages.len() >= 2 {
-            let prefix_text = format_chatml_with_tools(
-                &job.chat_messages[..job.chat_messages.len() - 1],
-                job.req.tools.as_deref(),
-                false,
-            );
+            let prefix_text = format_prompt(&job.chat_messages[..job.chat_messages.len() - 1], false);
             engine
                 .tokenizer
                 .encode(&prefix_text)
@@ -1204,7 +1229,88 @@ pub struct ToolCall {
     pub function: ToolCallFunction,
 }
 
-/// Parse Qwen `<tool_call>{...}</tool_call>` blocks into OpenAI-compliant `tool_calls`.
+/// Parse Qwen4 native XML `<function=NAME><parameter=KEY>VAL</parameter></function>` blocks
+/// inside `<tool_call>...</tool_call>` into OpenAI-compliant [`ToolCall`] entries.
+fn parse_qwen4_xml_tool_calls(inner: &str, start_id: usize) -> Vec<ToolCall> {
+    const FN_OPEN: &str = "<function=";
+    const FN_CLOSE: &str = "</function>";
+    const PARAM_OPEN: &str = "<parameter=";
+    const PARAM_CLOSE: &str = "</parameter>";
+
+    let mut parsed = Vec::new();
+    let mut cur = 0usize;
+
+    while let Some(rel_fn) = inner[cur..].find(FN_OPEN) {
+        let name_start = cur + rel_fn + FN_OPEN.len();
+        let Some(rel_gt) = inner[name_start..].find('>') else {
+            break;
+        };
+        let fn_name = inner[name_start..name_start + rel_gt].trim();
+        let body_start = name_start + rel_gt + 1;
+        let (body_end, next_cur) = if let Some(rel_end) = inner[body_start..].find(FN_CLOSE) {
+            (body_start + rel_end, body_start + rel_end + FN_CLOSE.len())
+        } else {
+            (inner.len(), inner.len())
+        };
+        let body = &inner[body_start..body_end];
+
+        if !fn_name.is_empty() {
+            let mut args_map = serde_json::Map::new();
+            let mut pcur = 0usize;
+            while let Some(rel_p) = body[pcur..].find(PARAM_OPEN) {
+                let pname_start = pcur + rel_p + PARAM_OPEN.len();
+                let Some(rel_pgt) = body[pname_start..].find('>') else {
+                    break;
+                };
+                let pname = body[pname_start..pname_start + rel_pgt].trim();
+                let pval_start = pname_start + rel_pgt + 1;
+                let Some(rel_pend) = body[pval_start..].find(PARAM_CLOSE) else {
+                    break;
+                };
+                let mut raw_val = &body[pval_start..pval_start + rel_pend];
+                // Strip one optional leading & trailing newline matching official Qwen4 template.
+                raw_val = raw_val
+                    .strip_prefix("\r\n")
+                    .or_else(|| raw_val.strip_prefix('\n'))
+                    .unwrap_or(raw_val);
+                raw_val = raw_val
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw_val.strip_suffix('\n'))
+                    .unwrap_or(raw_val);
+
+                if !pname.is_empty() {
+                    let trimmed = raw_val.trim();
+                    let val = if trimmed.is_empty() {
+                        Value::String(String::new())
+                    } else {
+                        serde_json::from_str::<Value>(trimmed)
+                            .unwrap_or_else(|_| Value::String(raw_val.to_string()))
+                    };
+                    args_map.insert(pname.to_string(), val);
+                }
+                pcur = pval_start + rel_pend + PARAM_CLOSE.len();
+            }
+
+            let arguments =
+                serde_json::to_string(&Value::Object(args_map)).unwrap_or_else(|_| "{}".into());
+            parsed.push(ToolCall {
+                id: format!("call_velta_{}", start_id + parsed.len()),
+                kind: "function".to_string(),
+                function: ToolCallFunction {
+                    name: fn_name.to_string(),
+                    arguments,
+                },
+            });
+        }
+        cur = next_cur;
+    }
+
+    parsed
+}
+
+/// Parse Qwen `<tool_call>...</tool_call>` blocks (both JSON `{"name": ..., "arguments": ...}`
+/// and Qwen4 native XML `<function=NAME><parameter=KEY>VAL</parameter></function>`) into
+/// OpenAI-compliant `tool_calls`.
 pub fn parse_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
@@ -1241,6 +1347,14 @@ pub fn parse_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
                 cursor = inner_end + CLOSE.len();
                 continue;
             }
+        }
+
+        let xml_calls = parse_qwen4_xml_tool_calls(inner, calls.len());
+        if !xml_calls.is_empty() {
+            outside.push_str(&text[cursor..start]);
+            calls.extend(xml_calls);
+            cursor = inner_end + CLOSE.len();
+            continue;
         }
 
         outside.push_str(&text[cursor..inner_end + CLOSE.len()]);
@@ -2548,6 +2662,31 @@ mod tests {
         assert_eq!(c2.as_deref(), Some("Checking both cities."));
         assert_eq!(tc2.len(), 2);
         assert_eq!(tc2[1].id, "call_velta_1");
+
+        // Qwen4 native XML `<function=...><parameter=...>...</parameter></function>` format
+        let raw_xml = "<tool_call>\n<function=calculate_triangle_area>\n<parameter=base>\n10\n</parameter>\n<parameter=height>\n5.5\n</parameter>\n<parameter=unit>\ncm\n</parameter>\n<parameter=tags>\n[\"geo\", \"math\"]\n</parameter>\n</function>\n</tool_call>";
+        let (cx, tcx) = parse_tool_calls(raw_xml);
+        assert!(cx.is_none());
+        assert_eq!(tcx.len(), 1);
+        assert_eq!(tcx[0].function.name, "calculate_triangle_area");
+        let parsed_args: Value = serde_json::from_str(&tcx[0].function.arguments).unwrap();
+        assert_eq!(parsed_args["base"], serde_json::json!(10));
+        assert_eq!(parsed_args["height"], serde_json::json!(5.5));
+        assert_eq!(parsed_args["unit"], serde_json::json!("cm"));
+        assert_eq!(parsed_args["tags"], serde_json::json!(["geo", "math"]));
+
+        let mut sf = ToolStreamFilter::new();
+        let mut streamed_out = String::new();
+        for ch in raw_xml.as_bytes().chunks(7) {
+            for piece in sf.push(std::str::from_utf8(ch).unwrap()) {
+                streamed_out.push_str(&piece);
+            }
+        }
+        let (rem, scalls) = sf.finish();
+        assert!(streamed_out.is_empty());
+        assert!(rem.is_none());
+        assert_eq!(scalls.len(), 1);
+        assert_eq!(scalls[0].function.name, "calculate_triangle_area");
         assert_eq!(tc2[1].function.arguments, r#"{"city":"Tokyo"}"#);
 
         let (c3, tc3) = parse_tool_calls("It is sunny today.");

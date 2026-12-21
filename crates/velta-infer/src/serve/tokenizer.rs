@@ -425,6 +425,110 @@ impl<'a> StreamDecoder<'a> {
     }
 }
 
+/// Format OpenAI chat messages using official Qwen4 ChatML template (`tokenizer-compat/chat_template.jinja`):
+/// - Emits `<|im_start|>system\nReasoning effort is set to {effort_label}.` (plus native XML
+///   `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` tool spec when `tools` is non-empty).
+/// - Renders subsequent messages (`system`/`user`/`assistant`/`tool`) in Qwen4 native format.
+/// - When `add_generation_prompt` is true and `prefill_empty_think` is true (`effort == "off"`),
+///   appends `<|im_start|>assistant\n<think></think>` so Qwen4 answers directly with zero `<think>` leak.
+pub fn format_chatml_qwen4(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    effort_label: &str,
+    prefill_empty_think: bool,
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort_label);
+    out.push('.');
+    if let Some(defs) = tools.filter(|t| !t.is_empty()) {
+        out.push_str(
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for t in defs {
+            if let Ok(line) = serde_json::to_string(t) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out.push_str(
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+             <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
+             {parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        );
+    }
+    out.push_str("<|im_end|>\n");
+
+    for m in messages {
+        if m.role == "tool" {
+            out.push_str("<|im_start|>tool\n");
+            out.push_str(&m.content);
+            out.push_str("\n<|im_end|>\n");
+            continue;
+        }
+        let role = if m.role == "developer" {
+            "system"
+        } else {
+            m.role.as_str()
+        };
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        if role == "assistant" {
+            if !m.content.is_empty() {
+                out.push_str(&m.content);
+            }
+            if let Some(ref calls) = m.tool_calls {
+                for tc in calls {
+                    let fn_obj = tc.get("function").unwrap_or(tc);
+                    let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let args_val = match fn_obj.get("arguments") {
+                        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                            .unwrap_or_else(|_| Value::String(s.clone())),
+                        Some(other) => other.clone(),
+                        None => serde_json::json!({}),
+                    };
+                    out.push_str("<tool_call>\n<function=");
+                    out.push_str(name);
+                    out.push_str(">\n");
+                    if let Value::Object(map) = args_val {
+                        for (k, v) in map {
+                            out.push_str("<parameter=");
+                            out.push_str(&k);
+                            out.push_str(">\n");
+                            match v {
+                                Value::String(s) => out.push_str(&s),
+                                other => {
+                                    if let Ok(s) = serde_json::to_string(&other) {
+                                        out.push_str(&s);
+                                    }
+                                }
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                    }
+                    out.push_str("</function>\n</tool_call>");
+                }
+            }
+        } else if !m.content.is_empty() {
+            out.push_str(&m.content);
+        }
+        out.push_str("<|im_end|>\n");
+    }
+
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+        if prefill_empty_think {
+            out.push_str("<think></think>");
+        }
+    }
+    out
+}
+
 /// Format OpenAI chat messages using Qwen ChatML template.
 pub fn format_chatml(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
     format_chatml_with_tools(messages, None, add_generation_prompt)
@@ -723,5 +827,40 @@ mod tests {
         }
         streamed.push_str(&dec.flush_lossy());
         assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn qwen4_chat_template_reasoning_effort_and_xml_tools() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "calc_area",
+                "parameters": {"type": "object", "properties": {"base": {"type": "number"}}}
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Be concise.".into(),
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Area?".into(),
+                tool_calls: None,
+            },
+        ];
+        let off_prompt = format_chatml_qwen4(&msgs, Some(&tools), "off", true, true);
+        assert!(off_prompt.starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools"));
+        assert!(off_prompt.contains("<function={function-name}>"));
+        assert!(off_prompt.contains("<|im_start|>system\nBe concise.<|im_end|>\n"));
+        assert!(off_prompt.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let prefix = format_chatml_qwen4(&msgs[..1], Some(&tools), "off", true, false);
+        assert!(off_prompt.starts_with(&prefix));
+
+        let high_prompt = format_chatml_qwen4(&msgs, None, "xhigh", false, true);
+        assert!(high_prompt.starts_with("<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n"));
+        assert!(high_prompt.ends_with("<|im_start|>assistant\n"));
     }
 }
