@@ -374,8 +374,13 @@ class TelemetrySampler:
             peak_v = max(eval_vals)
             min_v = min(eval_vals)
             drift_pct = ((end_v - baseline_v) / max(baseline_v, 1e-6)) * 100.0
+            idle_drift_pct = ((end_v - vals[0]) / max(vals[0], 1e-6)) * 100.0
             span_pct = ((peak_v - min_v) / max(baseline_v, 1e-6)) * 100.0
-            stable = abs(drift_pct) <= max_drift_pct
+            # Stable if post-load memory neither grew beyond +max_drift_pct above warmup baseline
+            # nor drifted away from idle initial baseline when transient KV buffers are released.
+            stable = (drift_pct <= max_drift_pct) and (
+                abs(drift_pct) <= max_drift_pct or abs(idle_drift_pct) <= max_drift_pct
+            )
             return (
                 "stable" if stable else "drift",
                 {
@@ -387,6 +392,7 @@ class TelemetrySampler:
                     "peak_mib": round(peak_v, 2),
                     "end_mib": round(end_v, 2),
                     "drift_pct": round(drift_pct, 4),
+                    "idle_drift_pct": round(idle_drift_pct, 4),
                     "span_pct": round(span_pct, 4),
                     "stable": stable,
                 },
