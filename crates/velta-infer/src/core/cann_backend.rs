@@ -260,6 +260,16 @@ impl CannBackend {
         })
     }
 
+    fn should_pack_nz_shape(&self, shape: &[usize], dtype: DType) -> bool {
+        // CANN 9.2.1 `CheckWeightNzShapeValid` rejects `FRACTAL_NZ` when `n == 1` or `k == 1`
+        // (errno 161002, e.g. Qwen4 `shared_expert_gate [2048, 1]`), and 16x16 Cube NZ tiles
+        // provide no benefit for tiny dims `< 16` (e.g. `block_inject_weight [8192, 4]`).
+        if shape.len() != 2 || shape[0] < 16 || shape[1] < 16 {
+            return false;
+        }
+        self.should_pack_nz(dtype)
+    }
+
     fn should_pack_nz(&self, dtype: DType) -> bool {
         if !self.enable_nz || !self.has_trans_matmul_weight {
             return false;
@@ -618,7 +628,7 @@ impl OpBackend for CannBackend {
     }
 
     fn upload_matmul_weight(&self, host_kn: &HostTensor) -> InferResult<BackendTensor> {
-        if host_kn.shape.len() != 2 || !self.should_pack_nz(host_kn.dtype) {
+        if !self.should_pack_nz_shape(&host_kn.shape, host_kn.dtype) {
             return self.upload_weight(host_kn);
         }
         let nz_bytes = self.compute_nz_bytes(&host_kn.shape, host_kn.dtype);
@@ -687,7 +697,7 @@ impl OpBackend for CannBackend {
     }
 
     fn alloc_matmul_weight(&self, shape: &[usize], dtype: DType) -> InferResult<BackendTensor> {
-        if shape.len() != 2 || !self.should_pack_nz(dtype) {
+        if !self.should_pack_nz_shape(shape, dtype) {
             return self.alloc_weight(shape, dtype);
         }
         let nz_bytes = self.compute_nz_bytes(shape, dtype);
@@ -702,7 +712,7 @@ impl OpBackend for CannBackend {
     }
 
     fn finalize_matmul_weight(&self, weight: BackendTensor) -> InferResult<BackendTensor> {
-        if weight.shape().len() != 2 || !self.should_pack_nz(weight.dtype()) {
+        if !self.should_pack_nz_shape(weight.shape(), weight.dtype()) {
             return Ok(weight);
         }
         let nd_view = weight.as_cann()?.clone();
@@ -1227,8 +1237,30 @@ impl OpBackend for CannBackend {
         let x2d = x.as_cann()?.reshape(vec![m as i64, k as i64])?;
         let out2d = self.alloc_view(&[m, n], x.dtype())?;
         let wv = weight_kn.as_cann()?;
-        let sv = scale.as_cann()?;
-        let ov = offset.map(|o| o.as_cann()).transpose()?;
+        // CANN 9.2.1 `CheckAntiquantGroupSize` requires `antiquantGroupSize <= k - 1`;
+        // when a single group spans the full `k` dim (`group_size >= k`), use per-channel (`0`)
+        // with 1D `[n]` scale/offset descriptors.
+        let eff_group_size: i32 = if group_size == 0 || group_size >= k {
+            0
+        } else {
+            group_size as i32
+        };
+        let sv_owned;
+        let sv = if eff_group_size == 0 && scale.shape().len() == 2 && scale.shape()[0] == 1 {
+            sv_owned = scale.as_cann()?.reshape(vec![n as i64])?;
+            &sv_owned
+        } else {
+            scale.as_cann()?
+        };
+        let ov_owned;
+        let ov = match offset {
+            Some(o) if eff_group_size == 0 && o.shape().len() == 2 && o.shape()[0] == 1 => {
+                ov_owned = o.as_cann()?.reshape(vec![n as i64])?;
+                Some(&ov_owned)
+            }
+            Some(o) => Some(o.as_cann()?),
+            None => None,
+        };
         let bv = bias.map(|b| b.as_cann()).transpose()?;
         let outv = out2d.as_cann()?;
 
@@ -1242,7 +1274,7 @@ impl OpBackend for CannBackend {
                     sv,
                     ov,
                     bv,
-                    group_size as i32,
+                    eff_group_size,
                     outv,
                     ws,
                     stream,
@@ -1256,7 +1288,7 @@ impl OpBackend for CannBackend {
                     None,
                     None,
                     bv,
-                    group_size as i32,
+                    eff_group_size,
                     0,
                     outv,
                     ws,
@@ -1271,7 +1303,7 @@ impl OpBackend for CannBackend {
                     None,
                     None,
                     bv,
-                    group_size as i32,
+                    eff_group_size,
                     outv,
                     ws,
                     stream,
