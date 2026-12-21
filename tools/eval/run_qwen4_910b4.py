@@ -12,17 +12,21 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
+import http.client
 import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HF_MIRROR = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
@@ -72,6 +76,77 @@ def http_json(url: str, payload: dict | None = None, timeout: int = 300) -> tupl
             return e.code, json.loads(body)
         except Exception:
             return e.code, body
+    except (BrokenPipeError, ConnectionResetError) as e:
+        return 400, {"error": f"connection closed by server (likely oversized body guard): {e}"}
+
+
+def stream_chat_ttft(
+    base_url: str,
+    messages: list[dict],
+    max_tokens: int = 32,
+    extra: dict | None = None,
+    timeout: int = 600,
+) -> dict:
+    """Streaming SSE client measuring true TTFT (first token chunk) + total latency + full text."""
+    body: dict = {
+        "model": "qwen4-35b-a3b",
+        "messages": messages,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if extra:
+        body.update(extra)
+    raw_body = json.dumps(body).encode("utf-8")
+    parsed = urllib.parse.urlparse(f"{base_url.rstrip('/')}/v1/chat/completions")
+    conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=timeout)
+    t0 = time.monotonic()
+    ttft_s: float | None = None
+    chunks: list[str] = []
+    usage: dict = {}
+    status = 0
+    try:
+        conn.request("POST", parsed.path, body=raw_body, headers={"Content-Type": "application/json", "Accept": "text/event-stream", "Connection": "close"})
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if status != 200:
+            err = resp.read().decode("utf-8", errors="replace")[:300]
+            return {"http": status, "error": err, "ttft_s": None, "total_s": round(time.monotonic() - t0, 3), "text": ""}
+        while True:
+            raw_ln = resp.readline()
+            if not raw_ln:
+                break
+            ln = raw_ln.decode("utf-8", errors="replace").strip()
+            if not ln.startswith("data:"):
+                continue
+            payload = ln[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                obj = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content")
+                if isinstance(piece, str) and piece:
+                    if ttft_s is None:
+                        ttft_s = time.monotonic() - t0
+                    chunks.append(piece)
+        total_s = time.monotonic() - t0
+        return {
+            "http": status,
+            "ttft_s": round(ttft_s if ttft_s is not None else total_s, 3),
+            "total_s": round(total_s, 3),
+            "text": "".join(chunks),
+            "usage": usage,
+        }
+    finally:
+        conn.close()
 
 
 def chat_complete(base_url: str, messages: list[dict], max_tokens: int = 512, extra: dict | None = None, timeout: int = 600) -> tuple[int, dict | str, float]:
@@ -529,19 +604,26 @@ def cmd_t2(args):
         (res_dir / "t2_3_bfcl_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
         flush_t2()
 
-    # --- T2.4 SECOND (fast ~5 min): reasoning_effort 4 tiers (none / low / medium / high) x 5 prompts ---
+    # --- T2.4 SECOND (fast ~6 min): reasoning_effort 4 tiers (none / low / medium / high) x 5 prompts ---
     re_prompts = [
-        "Compute 17 * 23 + 45 - 12 and give the final integer.",
-        "If 3x + 7 = 28, what is x^2 + 1?",
-        "Write a Python one-liner to check if a string s is a palindrome ignoring case.",
-        "How many prime numbers are strictly between 10 and 30? List them and give the count.",
-        "In a binary tree of height 4 (root at height 0), what is the maximum number of nodes?",
+        "Find the number of positive integers n <= 500 that are divisible by 3 or 5, but NOT by 15, and also have an even sum of digits. Show your final integer clearly.",
+        "Solve the system: x + y + z = 12, x^2 + y^2 + z^2 = 54, xyz = 36 where x, y, z are real numbers. Find all possible values of xy + yz + zx and verify if integer roots exist.",
+        "Design a Python function `min_edit_distance(a: str, b: str) -> int` using O(min(m, n)) space, explain why rolling 1D DP preserves correctness, and trace it on ('kitten', 'sitting').",
+        "Four people (A, B, C, D) must cross a bridge at night with one torch in at most 17 minutes. Crossing times are 1, 2, 5, 10 minutes; at most two cross together at the slower pace. Prove the exact minimum schedule.",
+        "Compute the last two digits of 7^2026 + 3^2026 using Euler's totient theorem and modular arithmetic step by step.",
     ]
+    tier_max_tokens = {"none": 256, "low": 512, "medium": 1400, "high": 2400}
     re_summary = {}
     for effort in ["none", "low", "medium", "high"]:
         tier_rows = []
         for idx, p in enumerate(re_prompts):
-            code, resp, lat = chat_complete(url, [{"role": "user", "content": p}], max_tokens=768, extra={"reasoning_effort": effort})
+            code, resp, lat = chat_complete(
+                url,
+                [{"role": "user", "content": p}],
+                max_tokens=tier_max_tokens[effort],
+                extra={"reasoning_effort": effort},
+                timeout=900,
+            )
             content = ""
             comp_toks = 0
             if code == 200 and isinstance(resp, dict):
@@ -552,16 +634,24 @@ def cmd_t2(args):
             think_chars = 0
             m = re.search(r"<think>(.*?)</think>", content, flags=re.S)
             if m:
-                think_chars = len(m.group(1))
+                think_chars = len(m.group(1).strip())
+            answer_after = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
             tier_rows.append({
                 "idx": idx, "http": code, "completion_tokens": comp_toks,
                 "has_open_think": has_open, "has_close_think": has_close,
-                "think_chars": think_chars, "lat_s": round(lat, 2), "preview": content[:200],
+                "think_chars": think_chars, "answer_len": len(answer_after),
+                "lat_s": round(lat, 2), "preview": content[:200],
             })
         avg_tok = sum(r["completion_tokens"] for r in tier_rows) / len(tier_rows)
         avg_think = sum(r["think_chars"] for r in tier_rows) / len(tier_rows)
-        re_summary[effort] = {"avg_completion_tokens": round(avg_tok, 1), "avg_think_chars": round(avg_think, 1), "items": tier_rows}
-        print(f"[T2.4 reasoning_effort={effort}] avg_comp_toks={avg_tok:.1f} avg_think_chars={avg_think:.1f}", flush=True)
+        all_closed = all((not r["has_open_think"]) or r["has_close_think"] for r in tier_rows)
+        re_summary[effort] = {
+            "avg_completion_tokens": round(avg_tok, 1),
+            "avg_think_chars": round(avg_think, 1),
+            "all_think_closed": all_closed,
+            "items": tier_rows,
+        }
+        print(f"[T2.4 reasoning_effort={effort}] avg_comp_toks={avg_tok:.1f} avg_think_chars={avg_think:.1f} all_closed={all_closed}", flush=True)
     report["t2_4_reasoning_effort"] = re_summary
     flush_t2()
 
@@ -579,7 +669,7 @@ def cmd_t2(args):
                 {"role": "system", "content": "Solve concisely in a few short lines and end with `#### <final_number>`."},
                 {"role": "user", "content": q},
             ]
-            code, resp, lat = chat_complete(url, msgs, max_tokens=320, extra={"reasoning_effort": "none"})
+            code, resp, lat = chat_complete(url, msgs, max_tokens=384, extra={"reasoning_effort": "none"})
             text = ""
             if code == 200 and isinstance(resp, dict):
                 text = resp["choices"][0]["message"].get("content", "")
@@ -613,7 +703,7 @@ def cmd_t2(args):
                 {"role": "system", "content": "Answer briefly and end with `Answer: <LETTER>` (one uppercase letter A-J)."},
                 {"role": "user", "content": f"{q}\n\n{opt_txt}"},
             ]
-            code, resp, lat = chat_complete(url, msgs, max_tokens=128, extra={"reasoning_effort": "none"})
+            code, resp, lat = chat_complete(url, msgs, max_tokens=256, extra={"reasoning_effort": "none"})
             text = ""
             if code == 200 and isinstance(resp, dict):
                 text = resp["choices"][0]["message"].get("content", "")
@@ -646,10 +736,28 @@ def cmd_t3_bench(args):
             "--prompt-len", str(plen), "--gen-len", "32",
         ]
         print(f"[T3.1 bench] prompt_len={plen}", flush=True)
-        rc, stdout, stderr, dur = run_cmd(cmd, timeout=1800)
-        results[str(plen)] = {"rc": rc, "stdout": stdout, "stderr": stderr, "wall_s": round(dur, 2)}
-        print(f"  rc={rc} wall={dur:.1f}s\n{stdout.strip()}", flush=True)
-    (res_dir / "t3_1_bench.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+        stop_ev = threading.Event()
+        peak_hbm = {"mb": 0}
+        def poll_hbm():
+            while not stop_ev.is_set():
+                u, _, _ = npu_hbm_mb()
+                if u is not None and u > peak_hbm["mb"]:
+                    peak_hbm["mb"] = u
+                stop_ev.wait(1.0)
+        th = threading.Thread(target=poll_hbm, daemon=True)
+        th.start()
+        try:
+            rc, stdout, stderr, dur = run_cmd(cmd, timeout=1800)
+        finally:
+            stop_ev.set()
+            th.join(timeout=3)
+        qsa_sparse_activated = "QSA sparse selection activated" in stderr
+        results[str(plen)] = {
+            "rc": rc, "stdout": stdout, "stderr": stderr, "wall_s": round(dur, 2),
+            "peak_npu_smi_hbm_mb": peak_hbm["mb"], "qsa_sparse_activated": qsa_sparse_activated,
+        }
+        print(f"  rc={rc} wall={dur:.1f}s peak_hbm={peak_hbm['mb']}MB qsa_sparse={qsa_sparse_activated}\n{stdout.strip()}", flush=True)
+        (res_dir / "t3_1_bench.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def cmd_t3_long(args):
@@ -659,28 +767,41 @@ def cmd_t3_long(args):
     ddir = Path(args.data_dir)
     report: dict = {}
 
-    # T3.2: 4K / 16K / 32K / 64K x 10% / 50% / 90% (12 needles!)
+    def flush_t3():
+        (res_dir / "t3_long_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # T3.2: 4K / 16K / 32K / 64K x 10% / 50% / 90% (12 needles!) with exact token calibration
     filler = (
         "The regional archive records seasonal rainfall, bridge maintenance schedules, "
         "municipal library catalog updates, and transit timetable adjustments across the valley. "
     )
-    # Approximate ~24 tokens per filler sentence -> ~4 chars/token
+    # Calibrate exact BPE tokens per filler repeat directly against the live tokenizer!
+    cal_sys = "Read the document carefully and answer with ONLY the exact verification passkey."
+    cal_needle = "\nIMPORTANT ARCHIVE FACT: The secret verification passkey for this document is VELTA-0000-50-7913.\n"
+    _, r0, _ = chat_complete(url, [{"role": "system", "content": cal_sys}, {"role": "user", "content": f"Document ID: CAL-0\n{cal_needle}\n\nQuestion: What is the exact secret verification passkey stated in the document?"}], max_tokens=1, extra={"reasoning_effort": "none"})
+    _, r20, _ = chat_complete(url, [{"role": "system", "content": cal_sys}, {"role": "user", "content": f"Document ID: CAL-20\n{filler * 20}{cal_needle}\n\nQuestion: What is the exact secret verification passkey stated in the document?"}], max_tokens=1, extra={"reasoning_effort": "none"})
+    base_toks = r0.get("usage", {}).get("prompt_tokens", 70) if isinstance(r0, dict) else 70
+    ptoks_20 = r20.get("usage", {}).get("prompt_tokens", base_toks + 480) if isinstance(r20, dict) else base_toks + 480
+    toks_per_repeat = max(1.0, (ptoks_20 - base_toks) / 20.0)
+    print(f"[T3.2 calibrate] base_toks={base_toks} ptoks_20={ptoks_20} toks_per_repeat={toks_per_repeat:.2f}", flush=True)
+
     matrix = []
     hits = 0
     for ctx_toks in [4096, 16384, 32768, 65536]:
-        # Target ~3.5 chars/token minus overhead so total prompt fits cleanly inside ctx_toks
-        target_chars = int(ctx_toks * 3.3)
-        repeats = max(10, target_chars // len(filler))
+        # Leave 160-token safety margin below ctx_toks so 64K fits cleanly within max_seq_len=65536
+        target_filler_toks = max(256, ctx_toks - base_toks - 160)
+        repeats = max(10, int(target_filler_toks / toks_per_repeat))
         for depth in [0.10, 0.50, 0.90]:
             code_num = f"VELTA-{ctx_toks}-{int(depth*100)}-7913"
             needle = f"\nIMPORTANT ARCHIVE FACT: The secret verification passkey for this document is {code_num}.\n"
             ins = int(repeats * depth)
-            doc = filler * ins + needle + filler * (repeats - ins)
+            # Unique Document ID header prevents cross-needle PrefixCache short-circuiting
+            doc = f"Document ID: VELTA-NIAH-{ctx_toks}-{int(depth*100)}\n" + filler * ins + needle + filler * (repeats - ins)
             msgs = [
-                {"role": "system", "content": "Read the document carefully and answer with ONLY the exact verification passkey."},
+                {"role": "system", "content": cal_sys},
                 {"role": "user", "content": f"{doc}\n\nQuestion: What is the exact secret verification passkey stated in the document?"},
             ]
-            http_code, resp, lat = chat_complete(url, msgs, max_tokens=48, extra={"reasoning_effort": "none"}, timeout=900)
+            http_code, resp, lat = chat_complete(url, msgs, max_tokens=48, extra={"reasoning_effort": "none"}, timeout=1200)
             out = ""
             ptoks = 0
             if http_code == 200 and isinstance(resp, dict):
@@ -693,7 +814,8 @@ def cmd_t3_long(args):
             row = {"ctx_target": ctx_toks, "prompt_tokens": ptoks, "depth": depth, "needle": code_num, "hit": ok, "http": http_code, "lat_s": round(lat, 2), "hbm_mb": hbm_u, "output": out[:120]}
             matrix.append(row)
             print(f"[T3.2 NIAH] ctx={ctx_toks} (ptoks={ptoks}) depth={int(depth*100)}% hit={ok} lat={lat:.1f}s hbm={hbm_u}MB", flush=True)
-    report["t3_2_niah"] = {"hits": hits, "total": len(matrix), "recall_pct": round(100 * hits / max(len(matrix), 1), 2), "matrix": matrix}
+            report["t3_2_niah"] = {"hits": hits, "total": len(matrix), "recall_pct": round(100 * hits / max(len(matrix), 1), 2), "matrix": matrix}
+            flush_t3()
 
     # T3.3: LongBench real multi-hop QA (>= 20 items)
     lb_path = ddir / "longbench_hotpotqa.jsonl"
@@ -734,6 +856,14 @@ def cmd_t3_long(args):
             lb_items.append({"idx": idx, "gold": golds, "pred": pred[:120], "matched": matched, "f1": round(best_f1, 3), "lat_s": round(lat, 2)})
             if (idx + 1) % 5 == 0 or idx + 1 == len(lines):
                 print(f"[T3.3 LongBench] {idx+1}/{len(lines)} match={em_hits}/{idx+1} avg_f1={f1_sum/(idx+1):.3f}", flush=True)
+                report["t3_3_longbench"] = {
+                    "total": len(lb_items),
+                    "substring_match": em_hits,
+                    "match_pct": round(100 * em_hits / max(len(lb_items), 1), 2),
+                    "avg_f1": round(f1_sum / max(len(lb_items), 1), 3),
+                    "items": lb_items,
+                }
+                flush_t3()
         report["t3_3_longbench"] = {
             "total": len(lines),
             "substring_match": em_hits,
@@ -742,7 +872,7 @@ def cmd_t3_long(args):
             "items": lb_items,
         }
 
-    (res_dir / "t3_long_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    flush_t3()
     print(f"[T3] saved -> {res_dir / 't3_long_report.json'}", flush=True)
 
 
@@ -872,24 +1002,103 @@ def cmd_t4(args):
 def cmd_t5_prefix_and_capi(args):
     res_dir = Path(args.results_dir)
     res_dir.mkdir(parents=True, exist_ok=True)
-    report: dict = {}
+    out_path = res_dir / "t5_extra_report.json"
+    report: dict = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
 
-    # T5.1: PrefixCache 4K shared system prompt Cold vs Warm TTFT A/B via live server
+    # T5.1: PrefixCache 3K-4K shared system prompt Cold vs Warm TRUE TTFT A/B via live streaming SSE
     if args.url:
-        sys_prompt = ("Velta engineering specification reference block: " + "Ascend 910B4 CANN 9.2.1 pure Rust inference. " * 260)
-        q1 = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "In one sentence, what chip is mentioned above?"}]
-        q2 = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "In one sentence, what programming language is mentioned above?"}]
-        c1, r1, lat_cold = chat_complete(args.url, q1, max_tokens=16, extra={"reasoning_effort": "none"})
-        c2, r2, lat_warm = chat_complete(args.url, q2, max_tokens=16, extra={"reasoning_effort": "none"})
-        m_code, m_body = http_json(f"{args.url.rstrip('/')}/metrics", None, timeout=30)
-        hits_line = [ln for ln in str(m_body).splitlines() if "prefix_cache" in ln and not ln.startswith("#")]
+        sys_prompt = (
+            "Velta engineering specification reference document (Ascend 910B4 CANN 9.2.1 pure Rust engine):\n"
+            + "".join(
+                f"Section {i:03d}: Huawei Ascend 910B4 running CANN 9.2.1 executes Velta pure Rust zero-Python inference with QSA sparse attention and 128-shard FP8 PLE.\n"
+                for i in range(1, 115)
+            )
+        )
+        q_same = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "In one short sentence, state the exact chip, CANN version, and programming language mentioned above."}]
+        q_diff = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "How many PLE shards are mentioned in the reference document above? Reply in one short sentence."}]
+        _, m_before = http_json(f"{args.url.rstrip('/')}/metrics", None, timeout=30)
+        r_cold = stream_chat_ttft(args.url, q_same, max_tokens=24, extra={"reasoning_effort": "none"})
+        r_warm_same = stream_chat_ttft(args.url, q_same, max_tokens=24, extra={"reasoning_effort": "none"})
+        r_warm_diff = stream_chat_ttft(args.url, q_diff, max_tokens=24, extra={"reasoning_effort": "none"})
+        _, m_after = http_json(f"{args.url.rstrip('/')}/metrics", None, timeout=30)
+        hits_before = [ln for ln in str(m_before).splitlines() if "prefix_cache" in ln and not ln.startswith("#")]
+        hits_after = [ln for ln in str(m_after).splitlines() if "prefix_cache" in ln and not ln.startswith("#")]
+        cold_ttft = r_cold.get("ttft_s") or 0.001
+        warm_same_ttft = r_warm_same.get("ttft_s") or 0.001
+        warm_diff_ttft = r_warm_diff.get("ttft_s") or 0.001
+        ttft_drop_same_pct = round(100.0 * (1.0 - warm_same_ttft / max(cold_ttft, 1e-4)), 2)
+        ttft_drop_diff_pct = round(100.0 * (1.0 - warm_diff_ttft / max(cold_ttft, 1e-4)), 2)
+        same_exact = (r_cold.get("http") == 200 and r_warm_same.get("http") == 200 and r_cold.get("text") == r_warm_same.get("text") and len(r_cold.get("text", "")) > 0)
         report["t5_1_prefix_cache"] = {
-            "cold_http": c1, "cold_lat_s": round(lat_cold, 3),
-            "warm_http": c2, "warm_lat_s": round(lat_warm, 3),
-            "speedup": round(lat_cold / max(lat_warm, 1e-3), 2),
-            "metrics_lines": hits_line,
+            "cold": r_cold,
+            "warm_same": r_warm_same,
+            "warm_diff_user": r_warm_diff,
+            "cold_vs_warm_same_exact": same_exact,
+            "ttft_drop_same_pct": ttft_drop_same_pct,
+            "ttft_drop_diff_pct": ttft_drop_diff_pct,
+            "ttft_speedup_same": round(cold_ttft / max(warm_same_ttft, 1e-4), 2),
+            "ttft_speedup_diff": round(cold_ttft / max(warm_diff_ttft, 1e-4), 2),
+            "metrics_before": hits_before,
+            "metrics_after": hits_after,
         }
-        print(f"[T5.1 PrefixCache] cold={lat_cold:.2f}s warm={lat_warm:.2f}s speedup={lat_cold/max(lat_warm,1e-3):.2f}x metrics={hits_line}", flush=True)
+        print(
+            f"[T5.1 PrefixCache] cold_ttft={cold_ttft:.3f}s warm_same_ttft={warm_same_ttft:.3f}s (-{ttft_drop_same_pct}%) "
+            f"warm_diff_ttft={warm_diff_ttft:.3f}s (-{ttft_drop_diff_pct}%) exact={same_exact}\n"
+            f"  metrics_after={hits_after}",
+            flush=True,
+        )
+
+    # T5.4a: ChaCha20-Poly1305 AEAD encrypt + wrong-key rejection + encrypted load on real Qwen4-35B-A3B
+    if args.velta and args.enc_dir and args.model_dir:
+        enc_path = Path(args.enc_dir)
+        if enc_path.exists():
+            shutil.rmtree(enc_path, ignore_errors=True)
+        good_key = secrets.token_hex(32)
+        wrong_key = secrets.token_hex(32)
+        while wrong_key == good_key:
+            wrong_key = secrets.token_hex(32)
+        print(f"[T5.4a encrypt] encrypting {args.model_dir} -> {enc_path}", flush=True)
+        rc_enc, out_enc, err_enc, dur_enc = run_cmd(
+            [args.velta, "encrypt", "--model", args.model_dir, "--out", str(enc_path), "--key-env", "VELTA_T5_KEY"],
+            env={"VELTA_T5_KEY": good_key},
+            timeout=1800,
+        )
+        # Wrong key must fail immediately with AEAD auth error
+        rc_bad, out_bad, err_bad, dur_bad = run_cmd(
+            [
+                args.velta, "run", "--model", str(enc_path), "--backend", "cann",
+                "--key-env", "VELTA_T5_WRONG_KEY", "--ple-mode", "pinned",
+                "--paged-kv", "--nz", "--temperature", "0.0", "--max-tokens", "16",
+                "--chat", "--prompt", "What is 17 * 23? Reply with the number only. /no_think",
+            ],
+            env={"VELTA_T5_WRONG_KEY": wrong_key},
+            timeout=300,
+        )
+        # Correct key must decrypt in-RAM & produce exact answer
+        rc_ok, out_ok, err_ok, dur_ok = run_cmd(
+            [
+                args.velta, "run", "--model", str(enc_path), "--backend", "cann",
+                "--key-env", "VELTA_T5_KEY", "--ple-mode", "pinned",
+                "--paged-kv", "--nz", "--temperature", "0.0", "--max-tokens", "32",
+                "--chat", "--prompt", "What is 17 * 23? Reply with the number only. /no_think",
+            ],
+            env={"VELTA_T5_KEY": good_key},
+            timeout=1200,
+        )
+        shutil.rmtree(enc_path, ignore_errors=True)
+        report["t5_4a_aead_encrypt"] = {
+            "encrypt_rc": rc_enc, "encrypt_s": round(dur_enc, 2), "encrypt_stdout": out_enc[-400:],
+            "wrong_key_rc": rc_bad, "wrong_key_s": round(dur_bad, 2),
+            "wrong_key_rejected": rc_bad != 0 and ("AEAD" in err_bad or "Poly1305" in err_bad or "authentication" in err_bad),
+            "wrong_key_stderr": err_bad[-400:],
+            "good_key_rc": rc_ok, "good_key_s": round(dur_ok, 2),
+            "good_key_stdout": out_ok, "good_key_answer_ok": rc_ok == 0 and "391" in out_ok,
+        }
+        print(
+            f"[T5.4a AEAD] enc_rc={rc_enc} ({dur_enc:.1f}s) | wrong_key_rejected={report['t5_4a_aead_encrypt']['wrong_key_rejected']} ({dur_bad:.1f}s) | "
+            f"good_key_rc={rc_ok} ({dur_ok:.1f}s) out={out_ok.strip()!r}",
+            flush=True,
+        )
 
     # T5.4b: ARM64 libvelta_capi.so ctypes live test on real Qwen4-35B-A3B
     if args.lib_capi and args.model_dir:
@@ -1016,6 +1225,8 @@ def main():
 
     t5 = sub.add_parser("t5-extra")
     t5.add_argument("--url", default="")
+    t5.add_argument("--velta", default="")
+    t5.add_argument("--enc-dir", default="")
     t5.add_argument("--lib-capi", default="")
     t5.add_argument("--model-dir", default="/work/qwen4_35b")
     t5.add_argument("--results-dir", default="/work/results")

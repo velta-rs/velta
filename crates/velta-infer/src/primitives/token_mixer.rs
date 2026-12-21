@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::core::backend::{BackendTensor, LinearWeight, OpBackend};
 use crate::core::tensor::{DType, HostTensor};
 use crate::error::{InferError, InferResult};
@@ -1054,6 +1056,15 @@ impl QsaSparseAttention {
         }
 
         // Sparse path: upload `q_raw` in 1 transfer -> `q_layernorm` + partial RoPE.
+        static QSA_SPARSE_LOGGED: AtomicBool = AtomicBool::new(false);
+        if !QSA_SPARSE_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[velta] QSA sparse selection activated (kv_len={total_kv_len}, budget={}, compressed_groups={}/{})",
+                idx.budget,
+                group_budget,
+                state.qwen4_compressed_k.len()
+            );
+        }
         let mut q_raw_flat = Vec::with_capacity(seq_len * q_idx_dim);
         for t in 0..seq_len {
             let base = t * qk_row_dim;
