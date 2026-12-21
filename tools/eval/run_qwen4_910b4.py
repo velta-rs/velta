@@ -1151,8 +1151,8 @@ def cmd_t5_prefix_and_capi(args):
         lib.velta_generate.restype = ctypes.c_int
         lib.velta_generate_stream.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(VeltaGenConfig), StreamCb, ctypes.c_void_p]
         lib.velta_generate_stream.restype = ctypes.c_int
-        lib.velta_string_free.argtypes = [ctypes.c_char_p]
-        lib.velta_string_free.restype = None
+        lib.velta_free_string.argtypes = [ctypes.c_char_p]
+        lib.velta_free_string.restype = None
         lib.velta_last_error.argtypes = []
         lib.velta_last_error.restype = ctypes.c_char_p
 
@@ -1173,7 +1173,7 @@ def cmd_t5_prefix_and_capi(args):
             st_gen = lib.velta_generate(handle, b"What is 6 * 7? Answer with the number.", ctypes.byref(gcfg), ctypes.byref(out_ptr))
             gen_txt = out_ptr.value.decode("utf-8", errors="replace") if out_ptr.value else ""
             if out_ptr.value:
-                lib.velta_string_free(out_ptr)
+                lib.velta_free_string(out_ptr)
             capi_res["gen_status"] = st_gen
             capi_res["gen_text"] = gen_txt
 

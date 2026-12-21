@@ -1,8 +1,8 @@
 # Velta — 单卡极限演进计划与权威评测验收标准
 
 > **总目标**：在当前零硬件采购条件下，将 Velta 推进至**昇腾单卡物理能力极限（v1.0 完全体）**——以 `< 5 MiB` 纯 Rust、零 Python 单二进制，在免费 `Ascend 950PR (128GB)` 上满血运行 `Qwen4-35B-A3B`（全模态 + 原生 FP8/MXFP4 + MTP + 256K~1M 上下文 + 高并发）并突破单卡 `95B` 级大模型；同时在免费 `Ascend 910B4 (32GB)` 上实现单卡跑 `Qwen4`，并以统一模块架构支持新开源模型发布当天适配。
-> **当前基线（Stage A/B/C/E/F 910B4 基础能力已验证；Stage D 真实 `Qwen4-35B-A3B` 待对齐官方结构并按 [ACCEPTANCE_QWEN4.md](ACCEPTANCE_QWEN4.md) 执行完整实机验收；950PR 待卡）**：
-> `velta-cann`（`36/36` 算子 + 950PR 自动探测）+ `velta-infer`（**`4.33 MiB`**，**128/128** 测试通过，全 Crate `#![forbid(unsafe_code)]`，7 模块重构全部 6 套模型 `< 250` 行）+ `velta-capi`（**`3.10 MiB`** `libvelta_capi.so` + `include/velta.h`）。910B4 真机已跑通 `velta microbench`（`650 GB/s` / `240.8 TFLOPS` / `8.54 us` Graph）、`Qwen3-32B-AWQ`（`22.30 GiB`，10/10）、`Qwen3-30B-A3B` MoE 异步卸载（10/10，`+6.5%`）、**64K 分块 Prefill**（`5.04 GiB`）、16K/32K NIAH 全召回、非千问 `SmolLM2-360M`（`LlamaForCausalLM`，`142.4 tok/s`）、多模态 VLM、`GET /metrics` 与 ARM64 `libvelta_capi.so` 真机 NPU `ctypes` 调用（详见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md) 与 [SPEC.md](SPEC.md)）。
+> **当前基线（Stage A–F 在 910B4 上已全面完成真机验证，含 `Qwen4-35B-A3B` 全量 T1–T5 完整验收；950PR 待卡）**：
+> `velta-cann`（`36/36` 算子 + 950PR 自动探测）+ `velta-infer`（**`4.6 MiB`**，**142/142** 测试通过，全 Crate `#![forbid(unsafe_code)]`）+ `velta-capi`（**`3.2 MiB`** `libvelta_capi.so` + `include/velta.h`）。910B4 真机已完成 **`Qwen4-35B-A3B-W4A16-FP8PLE`**（45.72 GB，10,240 专家全常驻 + 128 分片 `DiskMapped` FP8 PLE 仅 `1.44 GiB` RSS）全量 T1–T5 验收（GSM8K **`96.0%`**、MMLU-Pro **`67.0%`**、BFCL **`100.0%`**、4K–64K NIAH **`12/12`**、OCRBench **`86.7%`**、PrefixCache TTFT **`-98.9%`**、3 轮 600s 混沌压测 `0` 错误且稳态 HBM `-0.25%` / RSS `+0.08%`、全量 AEAD 加密与 ARM64 C-ABI 实测通过，详见 [BENCHMARK_QWEN4_910B4.md](BENCHMARK_QWEN4_910B4.md) 与 [ACCEPTANCE_QWEN4.md](ACCEPTANCE_QWEN4.md)），以及前期多模型基座验证（见 [BENCHMARK_910B4.md](BENCHMARK_910B4.md)）。
 
 ---
 
@@ -102,7 +102,7 @@ flowchart LR
 ### Stage C：7 模块未来底座重构（GitCode 910B4 为主 + 950PR 10 卡时）— **代码、审查与 910B4 验证全部完成**
 
 - **已完成建设与验证**：
-  1. [x] 完整落地 7 模块解耦：`TokenMixer`（GQA / GatedDeltaNet / QSA / Mamba-2 / MLA）、`ChannelMixer`（SwiGLU / ReLU² / SparseMoe + Shared Expert + 门控 + 无辅助损失路由偏置）、`ExternalLookup`（PLE HBM / 锁页内存双模式逐位一致）、`PosEmb`（RoPE / Linear / YaRN / Llama3 / 交错 3D MRoPE）、`LayerState`（Contiguous / Paged / FP8 & I8 QuantizedPaged / Recurrent / Mamba2 / QSA）、`MtpDraftHead`（无损贪心与拒绝采样投机验证，100% 逐 token 一致）、`UnifiedModel`。
+  1. [x] 完整落地 7 模块解耦：`TokenMixer`（GQA / GatedDeltaNet / QSA / Mamba-2 / MLA）、`ChannelMixer`（SwiGLU / ReLU² / SparseMoe + Shared Expert + 共享专家缩放门 + 无辅助损失路由偏置）、`ExternalLookup`（PLE HBM / 锁页内存双模式逐位一致）、`PosEmb`（RoPE / Linear / YaRN / Llama3 / 交错 3D MRoPE）、`LayerState`（Contiguous / Paged / FP8 & I8 QuantizedPaged / Recurrent / Mamba2 / QSA）、`MtpDraftHead`（无损贪心与拒绝采样投机验证，100% 逐 token 一致）、`UnifiedModel`。
   2. [x] 现有 `qwen3.rs`（`137` 行）、`qwen3_5.rs`（`175` 行）、`qwen3_moe.rs`（`244` 行）全部迁移至 `UnifiedModel`，严格 `< 300` 行，引擎核心 0 模型硬编码分支。
   3. [x] 落地 `PrefixCache`（块哈希 + 共享系统/历史前缀缓存）、分块 Prefill（910B4 实测 **`64K` 上下文 `4,172 tok/s`，HBM 仅 `5.04 GiB`**）与 `--kv-dtype fp8|i8` 量化 PagedKV。
 - **待 950PR 到卡执行**：
@@ -110,14 +110,15 @@ flowchart LR
 
 ---
 
-### Stage D：旗舰 `Qwen4-35B-A3B` 全模态满血 + 老卡单卡运行（预算：950PR 35 卡时 + 910B4 免费）— **视觉底座已就绪；真实 `Qwen4-35B-A3B` 架构对齐与 910B4/950PR 实机验收待执行（详见 [ACCEPTANCE_QWEN4.md](ACCEPTANCE_QWEN4.md)）**
+### Stage D：旗舰 `Qwen4-35B-A3B` 全模态满血 + 老卡单卡运行（预算：950PR 35 卡时 + 910B4 免费）— **910B4 全量 T1–T5 实机验收已完成（20/21 PASS，T1.3 PARTIAL，详见 [BENCHMARK_QWEN4_910B4.md](BENCHMARK_QWEN4_910B4.md)）；950PR 待卡**
 
-- **已完成前置基础**：
-  1. [x] 纯 Rust 零 Python 多模态视觉管线 `vision/mod.rs`（PNG/JPEG/Base64 防炸弹解码、`LayerNorm` + 二维双线性 `pos_embed` 插值 + `PatchMerger` + 3D `MRoPE` + `ModelState::rope_delta`）。
-  2. [x] 服务端支持 OpenAI `reasoning_effort`（`none` / `low` / `medium` / `high`）与多模态 `content` 数组。
-- **待完成（以 [ACCEPTANCE_QWEN4.md](ACCEPTANCE_QWEN4.md) 为唯一验收单）**：
-  - [ ] 按官方 `modeling_qwen4_moe.py` 与 `Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE` 真实权重补齐 4 路 Hyper-Connections、128 分片 FP8 PLE（含 `DiskMapped` / `PinnedHost` / `HbmResident`）、GDN `sigmoid` 输出门、QSA 压缩组索引器、2D 轴向视觉 RoPE 与 4 路 MoE MTP，并通过 PyTorch 逐层数值校准（`>= 0.9995`）。
-  - [ ] 在 GitCode 910B4（`16C / 64GB RAM / 100GB 盘`）上完成 `Qwen4-35B-A3B` 全量 T1–T5 实机验收；待 950PR 128GB 到卡后复测官方 FP8/BF16 与 `256K~1M` 上下文。
+- **已完成建设与 910B4 真机全量验收**：
+  1. [x] 纯 Rust 零 Python 多模态视觉管线 `vision/mod.rs`（PNG/JPEG/Base64 防炸弹解码、`LayerNorm` + 二维 `align_corners=True` 双线性 `pos_embed` 插值 + 2D 轴向 RoPE + 100% NPU 双向注意力 + `PatchMerger` + 3D `MRoPE` + `ModelState::rope_delta`）。
+  2. [x] 服务端完整对齐官方 `Qwen4` `chat_template.jinja`（OpenAI `reasoning_effort` 四档与 `max_tokens` 留白保护、原生 XML/JSON `<tool_call>` 解析与 `tool_choice` 强制引导、多模态 `content` 数组）。
+  3. [x] 按官方 `modeling_qwen4_moe.py` 与 `Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE` 真实权重落地 4 路 Hyper-Connections、128 分片 FP8 PLE（`DiskMapped` / `PinnedHost` / `HbmResident`）、GDN `sigmoid` 输出门、QSA 压缩组索引器、K-major 批量 MoE 归约（Prefill 提速 `5.5×–7.3×`）与 4 路 MoE MTP，通过 CPU FP32（`1.000000`）与 910B4 BF16（`>= 0.999552`）逐层黄金校准及双审 `0 P0 / 0 P1`。
+  4. [x] 在 GitCode 910B4（`16C / 64GB RAM / 100GB 盘`）上完成 `Qwen4-35B-A3B` 全量 T1–T5 实机验收（GSM8K `96.0%`、MMLU-Pro `67.0%`、BFCL `100.0%`、4K–64K NIAH `12/12`、LongBench `65.0%`、OCRBench `86.7%`、PrefixCache `-98.9%`、600s 混沌压测 `passed: true`、全量 AEAD 加密与 ARM64 C-ABI 实测通过）。
+- **待 950PR 到卡执行**：
+  - [ ] 在 950PR 128GB 上复测官方 `Qwen/Qwen4-35B-A3B-FP8` / `BF16` 全常驻（含 `--ple-mode hbm`）与 `128K~512K` 上下文。
 
 ---
 
