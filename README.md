@@ -52,6 +52,7 @@ cargo zigbuild --release --workspace --target aarch64-unknown-linux-gnu.2.28
 
 - 架构基线与演进规格：[docs/SPEC.md](docs/SPEC.md)
 - 单卡极限演进计划与权威评测标准（Stage A–F）：[docs/ROADMAP.md](docs/ROADMAP.md)
+- `Qwen4-35B-A3B` 最终完整验收方案：[docs/ACCEPTANCE_QWEN4.md](docs/ACCEPTANCE_QWEN4.md)
 - CANN 9.2.1 实测 ABI 与 Crate 契约：[docs/CANN_921_ABI.md](docs/CANN_921_ABI.md)
 - 昇腾 910B4 真机验收与压测报告：[docs/BENCHMARK_910B4.md](docs/BENCHMARK_910B4.md)
 - 开源协议：[LICENSE](LICENSE)（Apache-2.0）
