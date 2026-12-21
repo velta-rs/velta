@@ -464,7 +464,7 @@ pub type AclnnGroupedMatmulV4WsFn = unsafe extern "C" fn(
 pub type AclnnSwiGluWsFn = unsafe extern "C" fn(
     *const c_void, // x
     i64,           // dim
-    *const c_void, // out
+    *mut c_void,   // out
     *mut u64,      // workspaceSize
     *mut *mut c_void,
 ) -> i32;

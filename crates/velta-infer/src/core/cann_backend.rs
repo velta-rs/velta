@@ -49,8 +49,12 @@ static PARTIAL_ROPE_STRIDED_DST: AtomicU8 = AtomicU8::new(0);
 static SWIGLU_MODE: AtomicU8 = AtomicU8::new(0);
 /// Cached CANN 9.2.1 `aclnnGroupedMatmulWeightNz` W4A16/W8A16 NZ mode: 0 = unprobed, 1 = native, 2 = fallback.
 static GROUPED_W4A16_NZ_MODE: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 `aclnnGroupedMatmulV4` W4A16/W8A16 ND mode: 0 = unprobed, 1 = native, 2 = fallback.
+static GROUPED_W4A16_ND_MODE: AtomicU8 = AtomicU8::new(0);
 /// Cached CANN 9.2.1 `aclnnGroupedMatmulWeightNz` dense NZ mode: 0 = unprobed, 1 = native, 2 = fallback.
 static GROUPED_DENSE_NZ_MODE: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 `aclnnGroupedMatmulV4` dense ND mode: 0 = unprobed, 1 = native, 2 = fallback.
+static GROUPED_DENSE_ND_MODE: AtomicU8 = AtomicU8::new(0);
 
 struct CapturePool {
     arena: WeightArena,
@@ -159,6 +163,7 @@ pub struct CannBackend {
     has_gdn: bool,
     has_moe_gating_top_k_softmax_v2: bool,
     has_swi_glu: bool,
+    has_grouped_matmul_v4: bool,
     has_grouped_matmul_weight_nz: bool,
     hardware_profile: HardwareProfile,
 }
@@ -208,6 +213,7 @@ impl CannBackend {
             && report.has_op("aclnnRecurrentGatedDeltaRule");
         let has_moe_gating_top_k_softmax_v2 = report.has_moe_gating_top_k_softmax_v2;
         let has_swi_glu = report.has_swi_glu;
+        let has_grouped_matmul_v4 = report.has_grouped_matmul_v4;
         let has_grouped_matmul_weight_nz = report.has_grouped_matmul_weight_nz;
 
         let transfer_stream = rt.create_stream()?;
@@ -276,6 +282,7 @@ impl CannBackend {
             has_gdn,
             has_moe_gating_top_k_softmax_v2,
             has_swi_glu,
+            has_grouped_matmul_v4,
             has_grouped_matmul_weight_nz,
             hardware_profile,
         })
@@ -1692,6 +1699,9 @@ impl OpBackend for CannBackend {
         let inter = last / 2;
         let mut out_shape = sh[..sh.len() - 1].to_vec();
         out_shape.push(inter);
+        if gate_up.num_elems() == 0 {
+            return self.alloc_view(&out_shape, gate_up.dtype());
+        }
 
         let mode = SWIGLU_MODE.load(Ordering::Relaxed);
         let capturing = self.capturing.load(Ordering::Acquire);
@@ -1747,16 +1757,27 @@ impl OpBackend for CannBackend {
                 outs.len()
             )));
         }
-        if !self.has_grouped_matmul_weight_nz
-            || xs.is_empty()
-            || self.capturing.load(Ordering::Acquire)
-        {
+        if xs.is_empty() || self.capturing.load(Ordering::Acquire) {
             return Ok(false);
         }
 
         match weights[0] {
             LinearWeight::QuantW4A16(first_q) => {
-                let mode = GROUPED_W4A16_NZ_MODE.load(Ordering::Relaxed);
+                let layout = first_q.weight_kn.layout();
+                let (use_nz, mode_atomic, op_label) = match layout {
+                    Layout::FractalNz if self.has_grouped_matmul_weight_nz => (
+                        true,
+                        &GROUPED_W4A16_NZ_MODE,
+                        "aclnnGroupedMatmulWeightNz (W4A16 NZ)",
+                    ),
+                    Layout::Dense if self.has_grouped_matmul_v4 => (
+                        false,
+                        &GROUPED_W4A16_ND_MODE,
+                        "aclnnGroupedMatmulV4 (W4A16 ND)",
+                    ),
+                    _ => return Ok(false),
+                };
+                let mode = mode_atomic.load(Ordering::Relaxed);
                 if mode == 2 {
                     return Ok(false);
                 }
@@ -1771,7 +1792,7 @@ impl OpBackend for CannBackend {
                     let LinearWeight::QuantW4A16(q) = w else {
                         return Ok(false);
                     };
-                    if q.weight_kn.layout() != Layout::FractalNz
+                    if q.weight_kn.layout() != layout
                         || q.group_size != group_size
                         || q.offset.is_some() != has_offset
                         || q.bias.is_some() != has_bias
@@ -1852,22 +1873,41 @@ impl OpBackend for CannBackend {
                     }
 
                     let call_res = self.with_ws(|ws| {
-                        self.rt.ops().grouped_matmul_weight_nz(
-                            &x_views,
-                            &w_views,
-                            bias_views.as_deref(),
-                            Some(&scale_views),
-                            offset_views.as_deref(),
-                            None,
-                            0,
-                            -1,
-                            0,
-                            0,
-                            eff_group_size,
-                            &out_views,
-                            ws,
-                            self.rt.default_stream(),
-                        )
+                        let stream = self.rt.default_stream();
+                        if use_nz {
+                            self.rt.ops().grouped_matmul_weight_nz(
+                                &x_views,
+                                &w_views,
+                                bias_views.as_deref(),
+                                Some(&scale_views),
+                                offset_views.as_deref(),
+                                None,
+                                0,
+                                -1,
+                                0,
+                                0,
+                                eff_group_size,
+                                &out_views,
+                                ws,
+                                stream,
+                            )
+                        } else {
+                            self.rt.ops().grouped_matmul_v4(
+                                &x_views,
+                                &w_views,
+                                bias_views.as_deref(),
+                                Some(&scale_views),
+                                offset_views.as_deref(),
+                                None,
+                                0,
+                                -1,
+                                0,
+                                0,
+                                &out_views,
+                                ws,
+                                stream,
+                            )
+                        }
                     });
                     let probe_res = if mode == 0 {
                         call_res.and_then(|()| self.sync())
@@ -1877,9 +1917,9 @@ impl OpBackend for CannBackend {
                     match probe_res {
                         Ok(()) => {}
                         Err(e) if mode == 0 => {
-                            GROUPED_W4A16_NZ_MODE.store(2, Ordering::Relaxed);
+                            mode_atomic.store(2, Ordering::Relaxed);
                             eprintln!(
-                                "[velta INFO] aclnnGroupedMatmulWeightNz unsupported ({e}); falling back to per-expert path"
+                                "[velta INFO] {op_label} unsupported ({e}); falling back to per-expert path"
                             );
                             return Ok(false);
                         }
@@ -1887,13 +1927,27 @@ impl OpBackend for CannBackend {
                     }
                 }
 
-                if mode == 0 && GROUPED_W4A16_NZ_MODE.swap(1, Ordering::Relaxed) == 0 {
-                    eprintln!("[velta] aclnnGroupedMatmulWeightNz active for MoE experts!");
+                if mode == 0 && mode_atomic.swap(1, Ordering::Relaxed) == 0 {
+                    eprintln!("[velta] {op_label} active for MoE experts!");
                 }
                 Ok(true)
             }
             LinearWeight::Dense(first_d) => {
-                let mode = GROUPED_DENSE_NZ_MODE.load(Ordering::Relaxed);
+                let layout = first_d.weight_kn.layout();
+                let (use_nz, mode_atomic, op_label) = match layout {
+                    Layout::FractalNz if self.has_grouped_matmul_weight_nz => (
+                        true,
+                        &GROUPED_DENSE_NZ_MODE,
+                        "aclnnGroupedMatmulWeightNz (Dense NZ)",
+                    ),
+                    Layout::Dense if self.has_grouped_matmul_v4 => (
+                        false,
+                        &GROUPED_DENSE_ND_MODE,
+                        "aclnnGroupedMatmulV4 (Dense ND)",
+                    ),
+                    _ => return Ok(false),
+                };
+                let mode = mode_atomic.load(Ordering::Relaxed);
                 if mode == 2 {
                     return Ok(false);
                 }
@@ -1903,7 +1957,7 @@ impl OpBackend for CannBackend {
                     let LinearWeight::Dense(d) = w else {
                         return Ok(false);
                     };
-                    if d.weight_kn.layout() != Layout::FractalNz
+                    if d.weight_kn.layout() != layout
                         || d.bias.is_some() != has_bias
                         || d.weight_kn.dtype() != self.compute_dtype
                     {
@@ -1949,22 +2003,41 @@ impl OpBackend for CannBackend {
                     }
 
                     let call_res = self.with_ws(|ws| {
-                        self.rt.ops().grouped_matmul_weight_nz(
-                            &x_views,
-                            &w_views,
-                            bias_views.as_deref(),
-                            None,
-                            None,
-                            None,
-                            0,
-                            -1,
-                            0,
-                            0,
-                            0,
-                            &out_views,
-                            ws,
-                            self.rt.default_stream(),
-                        )
+                        let stream = self.rt.default_stream();
+                        if use_nz {
+                            self.rt.ops().grouped_matmul_weight_nz(
+                                &x_views,
+                                &w_views,
+                                bias_views.as_deref(),
+                                None,
+                                None,
+                                None,
+                                0,
+                                -1,
+                                0,
+                                0,
+                                0,
+                                &out_views,
+                                ws,
+                                stream,
+                            )
+                        } else {
+                            self.rt.ops().grouped_matmul_v4(
+                                &x_views,
+                                &w_views,
+                                bias_views.as_deref(),
+                                None,
+                                None,
+                                None,
+                                0,
+                                -1,
+                                0,
+                                0,
+                                &out_views,
+                                ws,
+                                stream,
+                            )
+                        }
                     });
                     let probe_res = if mode == 0 {
                         call_res.and_then(|()| self.sync())
@@ -1974,9 +2047,9 @@ impl OpBackend for CannBackend {
                     match probe_res {
                         Ok(()) => {}
                         Err(e) if mode == 0 => {
-                            GROUPED_DENSE_NZ_MODE.store(2, Ordering::Relaxed);
+                            mode_atomic.store(2, Ordering::Relaxed);
                             eprintln!(
-                                "[velta INFO] aclnnGroupedMatmulWeightNz unsupported ({e}); falling back to per-expert path"
+                                "[velta INFO] {op_label} unsupported ({e}); falling back to per-expert path"
                             );
                             return Ok(false);
                         }
@@ -1984,8 +2057,8 @@ impl OpBackend for CannBackend {
                     }
                 }
 
-                if mode == 0 && GROUPED_DENSE_NZ_MODE.swap(1, Ordering::Relaxed) == 0 {
-                    eprintln!("[velta] aclnnGroupedMatmulWeightNz active for MoE experts!");
+                if mode == 0 && mode_atomic.swap(1, Ordering::Relaxed) == 0 {
+                    eprintln!("[velta] {op_label} active for MoE experts!");
                 }
                 Ok(true)
             }

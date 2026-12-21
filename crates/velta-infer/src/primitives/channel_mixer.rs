@@ -735,7 +735,7 @@ fn try_run_grouped_resident_experts(
     }
 
     let out_dst = out.expect("allocated");
-    if is_single_tok_uniform {
+    if is_single_tok_uniform && total_res_rows > 1 {
         let weights_1k: Vec<f32> = resident_active
             .iter()
             .map(|&e| expert_assignments[e][0].2)

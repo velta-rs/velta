@@ -1819,7 +1819,7 @@ pub(crate) fn swi_glu(
         "aclnnSwiGlu",
         op.exec,
         |ws_sz, exec| unsafe {
-            (op.get_ws)(tx.as_const_ptr(), dim, tout.as_const_ptr(), ws_sz, exec)
+            (op.get_ws)(tx.as_const_ptr(), dim, tout.as_mut_ptr(), ws_sz, exec)
         },
     )
 }
