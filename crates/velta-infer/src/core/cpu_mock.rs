@@ -639,6 +639,53 @@ impl OpBackend for CpuMockBackend {
         self.write_f32(out_shape, &out, x.dtype())
     }
 
+    fn linear_nt(&self, a: &BackendTensor, b_nk: &BackendTensor) -> InferResult<BackendTensor> {
+        let ash = a.shape();
+        let bsh = b_nk.shape();
+        if ash.len() != 2 || bsh.len() != 2 {
+            return Err(InferError::Shape(format!(
+                "linear_nt requires 2D tensors a=[M, K] and b_nk=[N, K], got a={ash:?}, b_nk={bsh:?}"
+            )));
+        }
+        let (m, k) = (ash[0], ash[1]);
+        let (n, bk) = (bsh[0], bsh[1]);
+        if k != bk {
+            return Err(InferError::Shape(format!(
+                "linear_nt K mismatch: a={ash:?}, b_nk={bsh:?}"
+            )));
+        }
+        if a.dtype() != b_nk.dtype() {
+            return Err(InferError::DType(format!(
+                "linear_nt dtype mismatch: a={:?} vs b_nk={:?}",
+                a.dtype(),
+                b_nk.dtype()
+            )));
+        }
+        if !matches!(a.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            return Err(InferError::DType(format!(
+                "linear_nt requires floating-point dtype (F32/F16/BF16), got {:?}",
+                a.dtype()
+            )));
+        }
+
+        let av = self.read_host(a)?.to_f32_vec()?;
+        let bv = self.read_host(b_nk)?.to_f32_vec()?;
+        let mut out = vec![0.0f32; m * n];
+        for row in 0..m {
+            let a_row = &av[row * k..(row + 1) * k];
+            let o_row = &mut out[row * n..(row + 1) * n];
+            for col in 0..n {
+                let b_row = &bv[col * k..(col + 1) * k];
+                let mut acc = 0.0f64;
+                for (&ae, &be) in a_row.iter().zip(b_row.iter()) {
+                    acc += (ae as f64) * (be as f64);
+                }
+                o_row[col] = acc as f32;
+            }
+        }
+        self.write_f32(vec![m, n], &out, a.dtype())
+    }
+
     fn linear_w4a16(
         &self,
         x: &BackendTensor,
@@ -1742,5 +1789,92 @@ mod tests {
         }
         assert!(cosine_similarity(&o_pre_v, &o_dec_v) > 0.999999);
         assert!(max_abs_err(&o_pre_v, &o_dec_v) < 1e-6);
+    }
+
+    #[test]
+    fn linear_nt_parity_and_validation() {
+        // 1. Non-square F32 `[M=5, K=13] @ [N=7, K=13]^T` matches `linear(a, b_nk.transpose_2d())`.
+        let b_f32 = CpuMockBackend::new(DType::F32);
+        let (m, k, n) = (5usize, 13usize, 7usize);
+        let a_vals: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.19 - 0.5).sin() * 0.7)
+            .collect();
+        let b_vals: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.31 + 0.2).cos() * 0.6)
+            .collect();
+        let a_host = HostTensor::from_f32(vec![m, k], &a_vals, DType::F32).unwrap();
+        let b_nk_host = HostTensor::from_f32(vec![n, k], &b_vals, DType::F32).unwrap();
+        let b_kn_host = b_nk_host.transpose_2d().unwrap();
+
+        let a_dev = b_f32.upload(&a_host).unwrap();
+        let b_nk_dev = b_f32.upload(&b_nk_host).unwrap();
+        let b_kn_dev = b_f32.upload(&b_kn_host).unwrap();
+
+        let y_nt = b_f32
+            .download(&b_f32.linear_nt(&a_dev, &b_nk_dev).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let y_ref = b_f32
+            .download(&b_f32.linear(&a_dev, &b_kn_dev, None).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(y_nt.len(), m * n);
+        assert!(max_abs_err(&y_nt, &y_ref) < 1e-6);
+
+        // 2. M=1 decode shape in BF16 matches `linear(a, b_nk.transpose_2d())` bit-for-bit.
+        let b_bf16 = CpuMockBackend::new(DType::BF16);
+        let (dm, dk, dn) = (1usize, 32usize, 19usize);
+        let da_vals: Vec<f32> = (0..dm * dk).map(|i| ((i as f32) * 0.23).sin() * 0.5).collect();
+        let db_vals: Vec<f32> = (0..dn * dk).map(|i| ((i as f32) * 0.17).cos() * 0.4).collect();
+        let da_host = HostTensor::from_f32(vec![dm, dk], &da_vals, DType::BF16).unwrap();
+        let db_nk_host = HostTensor::from_f32(vec![dn, dk], &db_vals, DType::BF16).unwrap();
+        let db_kn_host = db_nk_host.transpose_2d().unwrap();
+
+        let da_dev = b_bf16.upload(&da_host).unwrap();
+        let db_nk_dev = b_bf16.upload(&db_nk_host).unwrap();
+        let db_kn_dev = b_bf16.upload(&db_kn_host).unwrap();
+
+        let dy_nt = b_bf16
+            .download(&b_bf16.linear_nt(&da_dev, &db_nk_dev).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let dy_ref = b_bf16
+            .download(&b_bf16.linear(&da_dev, &db_kn_dev, None).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(dy_nt, dy_ref);
+
+        // 3. Shape & dtype validation errors.
+        let a_3d = b_f32.zeros(&[1, 2, k], DType::F32).unwrap();
+        assert!(matches!(
+            b_f32.linear_nt(&a_3d, &b_nk_dev),
+            Err(InferError::Shape(_))
+        ));
+        let b_bad_k = b_f32.zeros(&[n, k + 1], DType::F32).unwrap();
+        assert!(matches!(
+            b_f32.linear_nt(&a_dev, &b_bad_k),
+            Err(InferError::Shape(_))
+        ));
+        let b_bf16_t = b_f32.zeros(&[n, k], DType::BF16).unwrap();
+        assert!(matches!(
+            b_f32.linear_nt(&a_dev, &b_bf16_t),
+            Err(InferError::DType(_))
+        ));
+        let a_i32 = b_f32.zeros(&[2, 4], DType::I32).unwrap();
+        let b_i32 = b_f32.zeros(&[3, 4], DType::I32).unwrap();
+        assert!(matches!(
+            b_f32.linear_nt(&a_i32, &b_i32),
+            Err(InferError::DType(_))
+        ));
+        let a_i4 = b_f32.zeros(&[2, 4], DType::I4).unwrap();
+        let b_i4 = b_f32.zeros(&[3, 4], DType::I4).unwrap();
+        assert!(matches!(
+            b_f32.linear_nt(&a_i4, &b_i4),
+            Err(InferError::DType(_))
+        ));
     }
 }

@@ -4,7 +4,9 @@ use crate::core::backend::OpBackend;
 use crate::core::tensor::HostTensor;
 use crate::error::{InferError, InferResult};
 use crate::primitives::ple_qwen4::Qwen4PleState;
-use crate::state::{LayerKvCache, LayerState, ModelState, DEFAULT_KV_BLOCK_SIZE};
+use crate::state::{
+    LayerKvCache, LayerState, ModelState, QsaIndexerSnapshot, DEFAULT_KV_BLOCK_SIZE,
+};
 
 /// Default token block granularity for content-addressed KV prefix hashing.
 pub const DEFAULT_PREFIX_BLOCK_SIZE: usize = DEFAULT_KV_BLOCK_SIZE;
@@ -284,7 +286,16 @@ impl PrefixSnapshot {
             )));
         }
 
-        state.reset(backend)?;
+        // Synchronize stream before overwriting any retained QSA device cache in-place.
+        if state.layers.iter().any(|l| {
+            matches!(
+                l,
+                LayerState::Qsa(qsa) if qsa.qwen4_comp_k_dev.is_some()
+            )
+        }) {
+            backend.sync()?;
+        }
+
         for (snap, layer) in self.layers.iter().zip(state.layers.iter_mut()) {
             match (snap, layer) {
                 (
@@ -295,6 +306,7 @@ impl PrefixSnapshot {
                     },
                     LayerState::Kv(kv),
                 ) => {
+                    kv.reset();
                     restore_kv_hosts(backend, kv, k_bnsd, v_bnsd, *seq_len)?;
                 }
                 (
@@ -343,12 +355,15 @@ impl PrefixSnapshot {
                     },
                     LayerState::Qsa(qsa),
                 ) => {
+                    qsa.kv.reset();
                     restore_kv_hosts(backend, &mut qsa.kv, k_bnsd, v_bnsd, *seq_len)?;
-                    qsa.indexer_keys = indexer_keys.clone();
-                    qsa.qwen4_compressed_k = qwen4_compressed_k.clone();
-                    qsa.qwen4_tail_k = qwen4_tail_k.clone();
-                    qsa.qwen4_tail_cos0 = qwen4_tail_cos0.clone();
-                    qsa.qwen4_tail_sin0 = qwen4_tail_sin0.clone();
+                    qsa.restore_indexer(&QsaIndexerSnapshot {
+                        indexer_keys: indexer_keys.clone(),
+                        qwen4_compressed_k: qwen4_compressed_k.clone(),
+                        qwen4_tail_k: qwen4_tail_k.clone(),
+                        qwen4_tail_cos0: qwen4_tail_cos0.clone(),
+                        qwen4_tail_sin0: qwen4_tail_sin0.clone(),
+                    });
                 }
                 (LayerSnapshot::Empty, LayerState::Empty) => {}
                 _ => unreachable!("pre-validated all snapshot/layer variants"),
@@ -356,7 +371,12 @@ impl PrefixSnapshot {
         }
         if !self.ple_states.is_empty() {
             state.ple_states = self.ple_states.clone();
+        } else {
+            for ple in state.ple_states.iter_mut().flatten() {
+                ple.reset();
+            }
         }
+        state.set_token_history(Vec::new());
         state.set_seq_len(self.seq_len);
         state.set_rope_delta(self.rope_delta);
         Ok(())
@@ -1031,9 +1051,37 @@ mod tests {
             b.download(&src_m2.ssm_state).unwrap().data,
             b.download(&warm_m2.ssm_state).unwrap().data
         );
+        // Verify PrefixSnapshot::restore_into_state preserves any pre-allocated QSA
+        // `qwen4_comp_k_dev` slab while resetting `qwen4_comp_k_dev_len == 0` and re-uploading
+        // restored rows accurately.
+        {
+            let src_qsa = src_state.layer_mut(3).unwrap().as_qsa_mut().unwrap();
+            src_qsa.qwen4_compressed_k = vec![vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]];
+        }
+        let qsa_snap = PrefixSnapshot::capture_from_state(&b, &src_state).unwrap();
+        {
+            let warm_qsa = warm_state.layer_mut(3).unwrap().as_qsa_mut().unwrap();
+            warm_qsa.qwen4_compressed_k = vec![vec![9.0, 9.0, 9.0, 9.0]];
+            let _ = warm_qsa.sync_qwen4_comp_k_dev(&b, 4, DType::F32).unwrap();
+            assert!(warm_qsa.qwen4_comp_k_dev.is_some());
+            assert_eq!(warm_qsa.qwen4_comp_k_dev_len, 1);
+        }
+        qsa_snap.restore_into_state(&b, &mut warm_state).unwrap();
         let warm_qsa = warm_state.layer_mut(3).unwrap().as_qsa_mut().unwrap();
         assert_eq!(warm_qsa.indexer_keys.len(), 2);
         assert_eq!(warm_qsa.indexer_keys[1], vec![0.5, 0.6, 0.7, 0.8]);
+        assert!(warm_qsa.qwen4_comp_k_dev.is_some());
+        assert_eq!(warm_qsa.qwen4_comp_k_dev.as_ref().unwrap().shape(), &[256, 4]);
+        assert_eq!(warm_qsa.qwen4_comp_k_dev_len, 0);
+        let synced = warm_qsa
+            .sync_qwen4_comp_k_dev(&b, 4, DType::F32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(warm_qsa.qwen4_comp_k_dev_len, 2);
+        assert_eq!(
+            b.download(&synced).unwrap().to_f32_vec().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        );
     }
 
     #[test]

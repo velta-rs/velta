@@ -5,29 +5,99 @@ use crate::core::offload::{OffloadTelemetry, PinnedExpertWeights, StagedExpertWe
 use crate::core::tensor::HostTensor;
 use crate::error::{InferError, InferResult};
 
+/// Gate and up projections of a SwiGLU FFN: either two separate `[K, I]` matrices or one
+/// horizontally fused `[K, 2*I]` matrix (halving kernel launches and input reads on NPU).
+#[derive(Clone)]
+pub enum SwiGluGateUp {
+    Split {
+        gate_proj: LinearWeight,
+        up_proj: LinearWeight,
+    },
+    Fused {
+        gate_up_proj: LinearWeight,
+        inter_size: usize,
+    },
+}
+
 /// Dense SwiGLU feed-forward channel mixer: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
 #[derive(Clone)]
 pub struct SwiGluMlp {
-    pub gate_proj: LinearWeight,
-    pub up_proj: LinearWeight,
+    pub gate_up: SwiGluGateUp,
     pub down_proj: LinearWeight,
 }
 
 impl SwiGluMlp {
-    pub fn from_staged(staged: StagedExpertWeights) -> Self {
+    pub fn new(gate_proj: LinearWeight, up_proj: LinearWeight, down_proj: LinearWeight) -> Self {
         Self {
-            gate_proj: staged.gate_proj,
-            up_proj: staged.up_proj,
-            down_proj: staged.down_proj,
+            gate_up: SwiGluGateUp::Split { gate_proj, up_proj },
+            down_proj,
         }
     }
 
+    pub fn new_fused(gate_up_proj: LinearWeight, down_proj: LinearWeight) -> InferResult<Self> {
+        let inter_size = down_proj.in_features();
+        if inter_size == 0 || gate_up_proj.out_features() != 2 * inter_size {
+            return Err(InferError::Shape(format!(
+                "SwiGluMlp::new_fused shape mismatch: gate_up_proj.out_features()={} != 2 * down_proj.in_features() ({inter_size})",
+                gate_up_proj.out_features()
+            )));
+        }
+        Ok(Self {
+            gate_up: SwiGluGateUp::Fused {
+                gate_up_proj,
+                inter_size,
+            },
+            down_proj,
+        })
+    }
+
+    pub fn from_staged(staged: StagedExpertWeights) -> Self {
+        Self::new(staged.gate_proj, staged.up_proj, staged.down_proj)
+    }
+
+    pub fn is_fused(&self) -> bool {
+        matches!(self.gate_up, SwiGluGateUp::Fused { .. })
+    }
+
     pub fn forward(&self, backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendTensor> {
-        let gate = self.gate_proj.forward(backend, x)?;
-        let up = self.up_proj.forward(backend, x)?;
-        let act = backend.silu(&gate)?;
-        let prod = backend.mul(&act, &up)?;
-        self.down_proj.forward(backend, &prod)
+        match &self.gate_up {
+            SwiGluGateUp::Split { gate_proj, up_proj } => {
+                let gate = gate_proj.forward(backend, x)?;
+                let up = up_proj.forward(backend, x)?;
+                let act = backend.silu(&gate)?;
+                let prod = backend.mul(&act, &up)?;
+                self.down_proj.forward(backend, &prod)
+            }
+            SwiGluGateUp::Fused {
+                gate_up_proj,
+                inter_size,
+            } => {
+                let gu = gate_up_proj.forward(backend, x)?;
+                let gu_shape = gu.shape().to_vec();
+                let two_inter = 2 * *inter_size;
+                if *inter_size == 0
+                    || gu_shape.is_empty()
+                    || *gu_shape.last().unwrap() != two_inter
+                    || !gu.num_elems().is_multiple_of(two_inter)
+                {
+                    return Err(InferError::Shape(format!(
+                        "SwiGluMlp fused gate_up output shape {gu_shape:?} incompatible with 2*inter_size={two_inter}"
+                    )));
+                }
+                let rows = gu.num_elems() / two_inter;
+                let (gate, up) = backend.split_interleaved_halves(&gu, rows, *inter_size)?;
+                let act = backend.silu(&gate)?;
+                let prod = backend.mul(&act, &up)?;
+                if gu_shape.len() > 2 {
+                    let mut prod_shape = gu_shape;
+                    *prod_shape.last_mut().unwrap() = *inter_size;
+                    let prod_nd = backend.reshape(&prod, &prod_shape)?;
+                    self.down_proj.forward(backend, &prod_nd)
+                } else {
+                    self.down_proj.forward(backend, &prod)
+                }
+            }
+        }
     }
 }
 
@@ -207,11 +277,63 @@ pub fn route_with_score_bias(
 }
 
 impl SparseMoe {
+    /// Run ONLY the optional always-active shared expert (SwiGLU or 2-matrix ReLU²) plus its
+    /// optional scalar sigmoid `shared_expert_gate`. Returns `Ok(None)` if no shared expert exists.
+    pub fn forward_shared_only(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+    ) -> InferResult<Option<BackendTensor>> {
+        let shared_y_opt = if let Some(ref shared) = self.shared_expert {
+            Some(shared.forward(backend, x)?)
+        } else if let Some(ref shared_r2) = self.shared_expert_relu2 {
+            Some(shared_r2.forward(backend, x)?)
+        } else {
+            None
+        };
+        match shared_y_opt {
+            Some(mut shared_y) => {
+                if let Some(ref gate_lin) = self.shared_expert_gate {
+                    let gate_logits = gate_lin.forward(backend, x)?;
+                    let gate_sig = backend.sigmoid(&gate_logits)?;
+                    shared_y = backend.mul(&shared_y, &gate_sig)?;
+                }
+                Ok(Some(shared_y))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub fn forward(&self, backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendTensor> {
         let sh = x.shape();
         if sh.len() != 2 {
             return Err(InferError::Shape(format!(
                 "SparseMoe::forward expects 2D [S, H], got {sh:?}"
+            )));
+        }
+        if self.experts.is_empty() {
+            return Err(InferError::Runtime("SparseMoe has zero experts".into()));
+        }
+        let router_logits = self.router.forward(backend, x)?;
+        self.forward_from_pre(backend, x, &router_logits, None)
+    }
+
+    /// Execute sparse MoE routing and routed experts from precomputed `router_logits` (`[S, E]`)
+    /// and optional precomputed shared-expert output `precomputed_shared_y` (`[S, H]`).
+    ///
+    /// On the non-batched path (`S < 8`), seeds `out` directly with `precomputed_shared_y` so
+    /// routed experts accumulate onto it in-place (saving both `zeros` and a final `inplace_add`).
+    pub fn forward_from_pre(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        router_logits: &BackendTensor,
+        precomputed_shared_y: Option<&BackendTensor>,
+    ) -> InferResult<BackendTensor> {
+        let sh = x.shape();
+        if sh.len() != 2 {
+            return Err(InferError::Shape(format!(
+                "SparseMoe::forward_from_pre expects 2D [S, H], got {sh:?}"
             )));
         }
         let seq_len = sh[0];
@@ -220,11 +342,26 @@ impl SparseMoe {
         if num_experts == 0 {
             return Err(InferError::Runtime("SparseMoe has zero experts".into()));
         }
+        if router_logits.shape() != [seq_len, num_experts] {
+            return Err(InferError::Shape(format!(
+                "SparseMoe::forward_from_pre router_logits shape {:?} != [{seq_len}, {num_experts}]",
+                router_logits.shape()
+            )));
+        }
+        if let Some(shared_y) = precomputed_shared_y {
+            if shared_y.shape() != [seq_len, hidden] || shared_y.dtype() != x.dtype() {
+                return Err(InferError::Shape(format!(
+                    "SparseMoe::forward_from_pre precomputed_shared_y shape/dtype ({:?}, {:?}) != ([{seq_len}, {hidden}], {:?})",
+                    shared_y.shape(),
+                    shared_y.dtype(),
+                    x.dtype()
+                )));
+            }
+        }
 
-        let router_logits = self.router.forward(backend, x)?;
         let eff_top_k = self.top_k.min(num_experts);
         let routing = if let Some(ref bias) = self.router_bias {
-            let logits_f32 = backend.download(&router_logits)?.to_f32_vec()?;
+            let logits_f32 = backend.download(router_logits)?.to_f32_vec()?;
             route_with_score_bias(
                 &logits_f32,
                 seq_len,
@@ -234,7 +371,7 @@ impl SparseMoe {
                 bias,
             )?
         } else {
-            backend.moe_topk_gating(&router_logits, eff_top_k, self.norm_topk_prob)?
+            backend.moe_topk_gating(router_logits, eff_top_k, self.norm_topk_prob)?
         };
 
         // Group token assignments per expert as `(tok_idx, slot_k, weight)` so each active expert
@@ -297,6 +434,10 @@ impl SparseMoe {
                 None,
                 Some((flat_y, expert_offsets, gather_ids, weights_k_major)),
             )
+        } else if let Some(shared_y) = precomputed_shared_y {
+            let seeded = backend.alloc(&[seq_len, hidden], x.dtype())?;
+            backend.copy_slice(&seeded, 0, shared_y, 0, seq_len * hidden)?;
+            (Some(seeded), None)
         } else {
             (Some(backend.zeros(&[seq_len, hidden], x.dtype())?), None)
         };
@@ -445,19 +586,11 @@ impl SparseMoe {
         };
 
         // 3. Optional always-active shared expert (SwiGLU or 2-matrix ReLU², with optional sigmoid gate).
-        let shared_y_opt = if let Some(ref shared) = self.shared_expert {
-            Some(shared.forward(backend, x)?)
-        } else if let Some(ref shared_r2) = self.shared_expert_relu2 {
-            Some(shared_r2.forward(backend, x)?)
-        } else {
-            None
-        };
-        if let Some(mut shared_y) = shared_y_opt {
-            if let Some(ref gate_lin) = self.shared_expert_gate {
-                let gate_logits = gate_lin.forward(backend, x)?;
-                let gate_sig = backend.sigmoid(&gate_logits)?;
-                shared_y = backend.mul(&shared_y, &gate_sig)?;
+        if let Some(shared_y) = precomputed_shared_y {
+            if use_batched_scatter {
+                backend.inplace_add(&out, shared_y)?;
             }
+        } else if let Some(shared_y) = self.forward_shared_only(backend, x)? {
             backend.inplace_add(&out, &shared_y)?;
         }
 
@@ -611,11 +744,11 @@ mod tests {
             let u = det_host(vec![hidden, inter], base + 2, 0.25);
             let d = det_host(vec![inter, hidden], base + 3, 0.25);
 
-            let res_mlp = SwiGluMlp {
-                gate_proj: LinearWeight::dense(b.upload_weight(&g).unwrap(), hidden, inter, None),
-                up_proj: LinearWeight::dense(b.upload_weight(&u).unwrap(), hidden, inter, None),
-                down_proj: LinearWeight::dense(b.upload_weight(&d).unwrap(), inter, hidden, None),
-            };
+            let res_mlp = SwiGluMlp::new(
+                LinearWeight::dense(b.upload_weight(&g).unwrap(), hidden, inter, None),
+                LinearWeight::dense(b.upload_weight(&u).unwrap(), hidden, inter, None),
+                LinearWeight::dense(b.upload_weight(&d).unwrap(), inter, hidden, None),
+            );
             res_experts.push(ExpertPlacement::Resident(res_mlp.clone()));
 
             if e < num_experts / 2 {
@@ -726,56 +859,56 @@ mod tests {
         let mut placements = Vec::new();
         for e in 0..num_experts {
             let seed = 200 + (e as u64) * 17;
-            let mlp = SwiGluMlp {
-                gate_proj: LinearWeight::dense(
+            let mlp = SwiGluMlp::new(
+                LinearWeight::dense(
                     b.upload_weight(&det_host(vec![hidden, inter], seed + 1, 0.3))
                         .unwrap(),
                     hidden,
                     inter,
                     None,
                 ),
-                up_proj: LinearWeight::dense(
+                LinearWeight::dense(
                     b.upload_weight(&det_host(vec![hidden, inter], seed + 2, 0.3))
                         .unwrap(),
                     hidden,
                     inter,
                     None,
                 ),
-                down_proj: LinearWeight::dense(
+                LinearWeight::dense(
                     b.upload_weight(&det_host(vec![inter, hidden], seed + 3, 0.3))
                         .unwrap(),
                     inter,
                     hidden,
                     None,
                 ),
-            };
+            );
             placements.push(ExpertPlacement::Resident(mlp.clone()));
             expert_mlps.push(mlp);
         }
 
-        let shared_mlp = SwiGluMlp {
-            gate_proj: LinearWeight::dense(
+        let shared_mlp = SwiGluMlp::new(
+            LinearWeight::dense(
                 b.upload_weight(&det_host(vec![hidden, shared_inter], 501, 0.3))
                     .unwrap(),
                 hidden,
                 shared_inter,
                 None,
             ),
-            up_proj: LinearWeight::dense(
+            LinearWeight::dense(
                 b.upload_weight(&det_host(vec![hidden, shared_inter], 502, 0.3))
                     .unwrap(),
                 hidden,
                 shared_inter,
                 None,
             ),
-            down_proj: LinearWeight::dense(
+            LinearWeight::dense(
                 b.upload_weight(&det_host(vec![shared_inter, hidden], 503, 0.3))
                     .unwrap(),
                 shared_inter,
                 hidden,
                 None,
             ),
-        };
+        );
         let shared_gate_w = det_host(vec![hidden, 1], 504, 0.6);
         let shared_gate =
             LinearWeight::dense(b.upload_weight(&shared_gate_w).unwrap(), hidden, 1, None);
@@ -904,11 +1037,11 @@ mod tests {
             let u = det_host(vec![hidden, inter], base + 2, 0.25);
             let d = det_host(vec![inter, hidden], base + 3, 0.25);
             if e < 5 {
-                experts.push(ExpertPlacement::Resident(SwiGluMlp {
-                    gate_proj: LinearWeight::dense(b.upload_weight(&g).unwrap(), hidden, inter, None),
-                    up_proj: LinearWeight::dense(b.upload_weight(&u).unwrap(), hidden, inter, None),
-                    down_proj: LinearWeight::dense(b.upload_weight(&d).unwrap(), inter, hidden, None),
-                }));
+                experts.push(ExpertPlacement::Resident(SwiGluMlp::new(
+                    LinearWeight::dense(b.upload_weight(&g).unwrap(), hidden, inter, None),
+                    LinearWeight::dense(b.upload_weight(&u).unwrap(), hidden, inter, None),
+                    LinearWeight::dense(b.upload_weight(&d).unwrap(), inter, hidden, None),
+                )));
             } else {
                 let pinned = pack_expert_to_pinned(
                     &b,
@@ -971,5 +1104,238 @@ mod tests {
         let err = max_abs_err(&y_batched, &y_single);
         assert!(err < 1e-5, "batched scatter-reduce max_abs_err={err}");
         assert!(cosine_similarity(&y_batched, &y_single) > 0.999999);
+    }
+
+    #[test]
+    fn swiglu_mlp_fused_vs_split_bit_exact_dense_and_w4a16() {
+        use crate::weights::{quantize_linear_kn, QuantScheme};
+
+        let hidden = 64usize;
+        let inter = 32usize;
+        let g_f32 = det_host(vec![hidden, inter], 1001, 0.3);
+        let u_f32 = det_host(vec![hidden, inter], 1002, 0.3);
+        let d_f32 = det_host(vec![inter, hidden], 1003, 0.3);
+
+        // 1. Dense F32 & BF16
+        for dt in [DType::F32, DType::BF16] {
+            let b = CpuMockBackend::new(dt);
+            let gate_h = HostLinearWeight::Dense {
+                weight_kn: g_f32.cast_to(dt).unwrap(),
+                bias: None,
+                in_features: hidden,
+                out_features: inter,
+            };
+            let up_h = HostLinearWeight::Dense {
+                weight_kn: u_f32.cast_to(dt).unwrap(),
+                bias: None,
+                in_features: hidden,
+                out_features: inter,
+            };
+            let down_h = HostLinearWeight::Dense {
+                weight_kn: d_f32.cast_to(dt).unwrap(),
+                bias: None,
+                in_features: inter,
+                out_features: hidden,
+            };
+            let fused_h = gate_h.try_fuse_pair_kn(&up_h).unwrap().unwrap();
+            let split_mlp = SwiGluMlp::new(
+                gate_h.upload_to_hbm(&b).unwrap(),
+                up_h.upload_to_hbm(&b).unwrap(),
+                down_h.clone().upload_to_hbm(&b).unwrap(),
+            );
+            let fused_mlp = SwiGluMlp::new_fused(
+                fused_h.upload_to_hbm(&b).unwrap(),
+                down_h.upload_to_hbm(&b).unwrap(),
+            )
+            .unwrap();
+            assert!(!split_mlp.is_fused());
+            assert!(fused_mlp.is_fused());
+
+            for &s in &[1usize, 5usize] {
+                let x = b
+                    .upload(&det_host(vec![s, hidden], 2000 + s as u64, 0.5).cast_to(dt).unwrap())
+                    .unwrap();
+                let y_split = b
+                    .download(&split_mlp.forward(&b, &x).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+                let y_fused = b
+                    .download(&fused_mlp.forward(&b, &x).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+                assert_eq!(y_split, y_fused, "Dense {dt:?} S={s} fused vs split mismatch");
+            }
+        }
+
+        // 2. W4A16 Symmetric & Asymmetric (I4)
+        let b_bf16 = CpuMockBackend::new(DType::BF16);
+        for scheme in [QuantScheme::W4A16Symmetric, QuantScheme::W4A16Asymmetric] {
+            let gate_h = HostLinearWeight::QuantW4A16 {
+                quant: quantize_linear_kn(&g_f32, scheme, 32, DType::BF16).unwrap(),
+                bias: None,
+            };
+            let up_h = HostLinearWeight::QuantW4A16 {
+                quant: quantize_linear_kn(&u_f32, scheme, 32, DType::BF16).unwrap(),
+                bias: None,
+            };
+            let down_h = HostLinearWeight::QuantW4A16 {
+                quant: quantize_linear_kn(&d_f32, scheme, 32, DType::BF16).unwrap(),
+                bias: None,
+            };
+            let fused_h = gate_h.try_fuse_pair_kn(&up_h).unwrap().unwrap();
+            let split_mlp = SwiGluMlp::new(
+                gate_h.upload_to_hbm(&b_bf16).unwrap(),
+                up_h.upload_to_hbm(&b_bf16).unwrap(),
+                down_h.clone().upload_to_hbm(&b_bf16).unwrap(),
+            );
+            let fused_mlp = SwiGluMlp::new_fused(
+                fused_h.upload_to_hbm(&b_bf16).unwrap(),
+                down_h.upload_to_hbm(&b_bf16).unwrap(),
+            )
+            .unwrap();
+
+            for &s in &[1usize, 5usize] {
+                let x = b_bf16
+                    .upload(
+                        &det_host(vec![s, hidden], 3000 + s as u64, 0.5)
+                            .cast_to(DType::BF16)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let y_split = b_bf16
+                    .download(&split_mlp.forward(&b_bf16, &x).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+                let y_fused = b_bf16
+                    .download(&fused_mlp.forward(&b_bf16, &x).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+                assert_eq!(y_split, y_fused, "{scheme:?} S={s} fused vs split mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_moe_forward_vs_forward_from_pre_exact_parity() {
+        let b = CpuMockBackend::new(DType::F32);
+        let hidden = 16usize;
+        let inter = 24usize;
+        let shared_inter = 16usize;
+        let num_experts = 6usize;
+
+        let router = LinearWeight::dense(
+            b.upload_weight(&det_host(vec![hidden, num_experts], 401, 0.5))
+                .unwrap(),
+            hidden,
+            num_experts,
+            None,
+        );
+        let mut experts = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let base = 500 + (e as u64) * 19;
+            let gh = HostLinearWeight::Dense {
+                weight_kn: det_host(vec![hidden, inter], base + 1, 0.25),
+                bias: None,
+                in_features: hidden,
+                out_features: inter,
+            };
+            let uh = HostLinearWeight::Dense {
+                weight_kn: det_host(vec![hidden, inter], base + 2, 0.25),
+                bias: None,
+                in_features: hidden,
+                out_features: inter,
+            };
+            let dh = HostLinearWeight::Dense {
+                weight_kn: det_host(vec![inter, hidden], base + 3, 0.25),
+                bias: None,
+                in_features: inter,
+                out_features: hidden,
+            };
+            let gu = gh.try_fuse_pair_kn(&uh).unwrap().unwrap();
+            let mlp = SwiGluMlp::new_fused(
+                gu.upload_to_hbm(&b).unwrap(),
+                dh.upload_to_hbm(&b).unwrap(),
+            )
+            .unwrap();
+            experts.push(ExpertPlacement::Resident(mlp));
+        }
+
+        let shared_mlp = SwiGluMlp::new(
+            LinearWeight::dense(
+                b.upload_weight(&det_host(vec![hidden, shared_inter], 701, 0.3))
+                    .unwrap(),
+                hidden,
+                shared_inter,
+                None,
+            ),
+            LinearWeight::dense(
+                b.upload_weight(&det_host(vec![hidden, shared_inter], 702, 0.3))
+                    .unwrap(),
+                hidden,
+                shared_inter,
+                None,
+            ),
+            LinearWeight::dense(
+                b.upload_weight(&det_host(vec![shared_inter, hidden], 703, 0.3))
+                    .unwrap(),
+                shared_inter,
+                hidden,
+                None,
+            ),
+        );
+        let shared_gate = LinearWeight::dense(
+            b.upload_weight(&det_host(vec![hidden, 1], 704, 0.6))
+                .unwrap(),
+            hidden,
+            1,
+            None,
+        );
+
+        for with_gate in [false, true] {
+            let moe = SparseMoe {
+                router: router.clone(),
+                experts: experts.clone(),
+                shared_expert: Some(Box::new(shared_mlp.clone())),
+                shared_expert_relu2: None,
+                shared_expert_gate: with_gate.then(|| shared_gate.clone()),
+                router_bias: None,
+                top_k: 3,
+                norm_topk_prob: true,
+                sync_offload: false,
+                telemetry: Arc::new(OffloadTelemetry::new()),
+            };
+
+            for &s in &[1usize, 10usize] {
+                let x = b
+                    .upload(&det_host(vec![s, hidden], 800 + s as u64, 0.5))
+                    .unwrap();
+                let y_direct = b
+                    .download(&moe.forward(&b, &x).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+
+                let router_logits = moe.router.forward(&b, &x).unwrap();
+                let shared_y = moe.forward_shared_only(&b, &x).unwrap();
+                let y_from_pre = b
+                    .download(
+                        &moe.forward_from_pre(&b, &x, &router_logits, shared_y.as_ref())
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+
+                let err = max_abs_err(&y_direct, &y_from_pre);
+                assert!(
+                    err < 1e-6,
+                    "forward_from_pre mismatch (with_gate={with_gate}, S={s}): max_abs_err={err}"
+                );
+            }
+        }
     }
 }

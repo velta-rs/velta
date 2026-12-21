@@ -528,32 +528,99 @@ fn run_continuous_batch_worker(
             }
         }
 
-        // Round-robin tick: step every active request by 1 decode token.
-        let mut idx = 0usize;
-        while idx < active.len() {
-            let keep = step_active_request(engine, &mut active[idx], metrics);
-            if keep {
-                idx += 1;
+        // Prune any disconnected clients before executing a batched decode tick.
+        let mut prune_idx = 0usize;
+        while prune_idx < active.len() {
+            if active[prune_idx].event_tx.is_closed() {
+                let removed = active.remove(prune_idx);
+                release_state_and_refresh_hbm(engine, removed.state, hbm_cache);
             } else {
-                let removed = active.remove(idx);
+                prune_idx += 1;
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+
+        // Batched decode tick: single-slot uses `decode_step` (full `AclGraph` fast path),
+        // multi-slot (`B >= 2`) runs ONE batched `decode_batch` + single D2H logits transfer!
+        if active.len() == 1 {
+            let keep = step_active_request(engine, &mut active[0], metrics);
+            if !keep {
+                let removed = active.remove(0);
                 release_state_and_refresh_hbm(engine, removed.state, hbm_cache);
             }
+        } else {
+            let tokens: Vec<u32> = active.iter().map(|s| s.next_tok_input).collect();
+            let mut state_refs: Vec<&mut ModelState> =
+                active.iter_mut().map(|s| &mut s.state).collect();
+            let batch_res = engine
+                .model
+                .decode_batch(engine.backend.as_ref(), &tokens, &mut state_refs)
+                .and_then(|logits_dev| engine.backend.download(&logits_dev))
+                .and_then(|host| host.to_f32_vec());
+            drop(state_refs);
 
-            // Opportunistically admit a newly arrived request right after each token step if a slot is free,
-            // keeping TTFT low even under heavy 64-way concurrency!
-            if !channel_closed && active.len() < max_concurrency {
-                match job_rx.try_recv() {
-                    Ok(job) => {
-                        if let Some(slot) =
-                            admit_job(engine, job, prefix_cache.as_mut(), metrics, hbm_cache)
-                        {
-                            active.push(slot);
+            match batch_res {
+                Ok(logits_flat) => {
+                    let vocab = engine.model.config().vocab_size;
+                    if logits_flat.len() != active.len() * vocab {
+                        let msg = format!(
+                            "decode_batch logits len {} != batch({}) * vocab({vocab})",
+                            logits_flat.len(),
+                            active.len()
+                        );
+                        for slot in active.drain(..) {
+                            let _ = slot.event_tx.send(GenEvent::Error {
+                                status: "500 Internal Server Error",
+                                message: msg.clone(),
+                            });
+                            release_state_and_refresh_hbm(engine, slot.state, hbm_cache);
+                        }
+                    } else {
+                        let mut keep_flags = Vec::with_capacity(active.len());
+                        for (b, slot) in active.iter_mut().enumerate() {
+                            let row = &logits_flat[b * vocab..(b + 1) * vocab];
+                            keep_flags.push(finish_decode_step(engine, slot, row, metrics));
+                        }
+                        let mut i = 0usize;
+                        for keep in keep_flags {
+                            if keep {
+                                i += 1;
+                            } else {
+                                let removed = active.remove(i);
+                                release_state_and_refresh_hbm(engine, removed.state, hbm_cache);
+                            }
                         }
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        channel_closed = true;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for slot in active.drain(..) {
+                        let _ = slot.event_tx.send(GenEvent::Error {
+                            status: "500 Internal Server Error",
+                            message: msg.clone(),
+                        });
+                        release_state_and_refresh_hbm(engine, slot.state, hbm_cache);
                     }
+                }
+            }
+        }
+
+        // Opportunistically admit newly arrived requests right after each batch tick while capacity remains.
+        while !channel_closed && active.len() < max_concurrency {
+            match job_rx.try_recv() {
+                Ok(job) => {
+                    if let Some(slot) =
+                        admit_job(engine, job, prefix_cache.as_mut(), metrics, hbm_cache)
+                    {
+                        active.push(slot);
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    channel_closed = true;
+                    break;
                 }
             }
         }
@@ -1160,49 +1227,20 @@ fn observe_slot_tpot(slot: &ActiveRequest<'_>, metrics: &ServeMetrics) {
     }
 }
 
-/// Execute ONE decode token step for `slot`. Returns `true` if `slot` remains active,
-/// or `false` if finished / errored / client disconnected (caller must sync & remove).
-fn step_active_request(
+/// Shared post-logits processing for both single-slot `decode_step` and batched `decode_batch`:
+/// samples next token, handles EOS, streams UTF-8 piece, enforces `ThinkingBudgetTracker` &
+/// `max_tokens` / `max_seq_len`. Returns `true` if `slot` remains active.
+fn finish_decode_step(
     engine: &ServeEngine,
     slot: &mut ActiveRequest<'_>,
+    logits_row: &[f32],
     metrics: &ServeMetrics,
 ) -> bool {
     if slot.event_tx.is_closed() {
         return false;
     }
 
-    let logits_dev = match engine.model.decode_step(
-        engine.backend.as_ref(),
-        slot.next_tok_input,
-        &mut slot.state,
-    ) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = slot.event_tx.send(GenEvent::Error {
-                status: "500 Internal Server Error",
-                message: e.to_string(),
-            });
-            return false;
-        }
-    };
-
-    // Immediately download & sample before any other active slot runs (safe for `StaticDecodeHeadGraph`).
-    let logits_f32 = match engine
-        .backend
-        .download(&logits_dev)
-        .and_then(|h| h.to_f32_vec())
-    {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = slot.event_tx.send(GenEvent::Error {
-                status: "500 Internal Server Error",
-                message: e.to_string(),
-            });
-            return false;
-        }
-    };
-
-    let next_tok = slot.sampler.sample(&logits_f32, &slot.history);
+    let next_tok = slot.sampler.sample(logits_row, &slot.history);
     let eos_ids = &engine.model.config().eos_token_ids;
     if eos_ids.contains(&next_tok) {
         let tail = slot.decoder.flush_lossy();
@@ -1261,6 +1299,51 @@ fn step_active_request(
     }
 
     true
+}
+
+/// Execute ONE decode token step for `slot`. Returns `true` if `slot` remains active,
+/// or `false` if finished / errored / client disconnected (caller must sync & remove).
+fn step_active_request(
+    engine: &ServeEngine,
+    slot: &mut ActiveRequest<'_>,
+    metrics: &ServeMetrics,
+) -> bool {
+    if slot.event_tx.is_closed() {
+        return false;
+    }
+
+    let logits_dev = match engine.model.decode_step(
+        engine.backend.as_ref(),
+        slot.next_tok_input,
+        &mut slot.state,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = slot.event_tx.send(GenEvent::Error {
+                status: "500 Internal Server Error",
+                message: e.to_string(),
+            });
+            return false;
+        }
+    };
+
+    // Immediately download & sample before any other active slot runs (safe for `StaticDecodeHeadGraph`).
+    let logits_f32 = match engine
+        .backend
+        .download(&logits_dev)
+        .and_then(|h| h.to_f32_vec())
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = slot.event_tx.send(GenEvent::Error {
+                status: "500 Internal Server Error",
+                message: e.to_string(),
+            });
+            return false;
+        }
+    };
+
+    finish_decode_step(engine, slot, &logits_f32, metrics)
 }
 
 // ---- OpenAI Request / Response, Multimodal Content & Tool Calling Schemas ----
@@ -2667,11 +2750,11 @@ mod tests {
             qwen4_ple: None,
             post_attention_layernorm: Some(mk_norm()),
             mlp_hc: None,
-            channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp {
-                gate_proj: mk_lin(hidden, intermediate, 7),
-                up_proj: mk_lin(hidden, intermediate, 8),
-                down_proj: mk_lin(intermediate, hidden, 9),
-            })),
+            channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp::new(
+                mk_lin(hidden, intermediate, 7),
+                mk_lin(hidden, intermediate, 8),
+                mk_lin(intermediate, hidden, 9),
+            ))),
             decode_pre_graph: None,
             decode_mlp_graph: None,
         };
@@ -3428,5 +3511,135 @@ mod tests {
         // 6. Trigger graceful shutdown and verify server drains & exits Ok(()) cleanly!
         let _ = shutdown_tx.send(());
         srv_task.await.unwrap().unwrap();
+    }
+
+    fn extract_sse_content(raw_http: &str) -> String {
+        let body = raw_http.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let mut out = String::new();
+        for line in body.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                break;
+            }
+            let val: serde_json::Value = serde_json::from_str(payload).unwrap();
+            if let Some(piece) = val["choices"][0]["delta"]["content"].as_str() {
+                out.push_str(piece);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn concurrent_batched_sse_four_requests_match_sequential() {
+        let requests = [
+            ("Hi", 6usize),
+            ("Hello Velta", 9usize),
+            ("Explain continuous batching briefly", 5usize),
+            ("Rust inference on Ascend NPU", 8usize),
+        ];
+
+        // 1. Sequential reference (`max_concurrency = 1`)
+        let seq_engine = tiny_serve_engine(256);
+        let seq_handle = ServeHandle::spawn_with_config(
+            seq_engine,
+            ServeConfig {
+                max_concurrency: 1,
+                enable_prefix_cache: false,
+                ..ServeConfig::default()
+            },
+        )
+        .unwrap();
+        let seq_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seq_addr = seq_listener.local_addr().unwrap();
+        let (seq_tx, seq_rx) = tokio::sync::oneshot::channel::<()>();
+        let seq_srv = tokio::spawn(async move {
+            serve_listener_with_shutdown(seq_listener, seq_handle, async {
+                let _ = seq_rx.await;
+            })
+            .await
+        });
+
+        let mut expected = Vec::with_capacity(requests.len());
+        for &(prompt, max_tokens) in &requests {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": true
+            })
+            .to_string();
+            let raw = send_raw_http(
+                seq_addr,
+                &format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(raw.ends_with("data: [DONE]\n\n"));
+            expected.push(extract_sse_content(&raw));
+        }
+        let _ = seq_tx.send(());
+        seq_srv.await.unwrap().unwrap();
+
+        // 2. Concurrent 4-way batched SSE (`max_concurrency = 4`, exercises `decode_batch` B > 1!)
+        let bat_engine = tiny_serve_engine(256);
+        let bat_handle = ServeHandle::spawn_with_config(
+            bat_engine,
+            ServeConfig {
+                max_concurrency: 4,
+                enable_prefix_cache: false,
+                ..ServeConfig::default()
+            },
+        )
+        .unwrap();
+        let bat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bat_addr = bat_listener.local_addr().unwrap();
+        let (bat_tx, bat_rx) = tokio::sync::oneshot::channel::<()>();
+        let bat_srv = tokio::spawn(async move {
+            serve_listener_with_shutdown(bat_listener, bat_handle, async {
+                let _ = bat_rx.await;
+            })
+            .await
+        });
+
+        let mut tasks = Vec::with_capacity(requests.len());
+        for &(prompt, max_tokens) in &requests {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": true
+            })
+            .to_string();
+            tasks.push(tokio::spawn(async move {
+                let raw = send_raw_http(
+                    bat_addr,
+                    &format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(raw.contains("Content-Type: text/event-stream\r\n"));
+                assert!(raw.ends_with("data: [DONE]\n\n"));
+                extract_sse_content(&raw)
+            }));
+        }
+
+        for (idx, t) in tasks.into_iter().enumerate() {
+            let actual = t.await.unwrap();
+            assert_eq!(
+                actual, expected[idx],
+                "4-way concurrent batched SSE output diverged from sequential for request {idx}"
+            );
+        }
+
+        let _ = bat_tx.send(());
+        bat_srv.await.unwrap().unwrap();
     }
 }

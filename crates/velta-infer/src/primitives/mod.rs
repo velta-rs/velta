@@ -9,7 +9,8 @@ pub mod pos_emb;
 pub mod token_mixer;
 
 pub use channel_mixer::{
-    route_with_score_bias, ChannelMixer, ExpertPlacement, Relu2Mlp, SparseMoe, SwiGluMlp,
+    route_with_score_bias, ChannelMixer, ExpertPlacement, Relu2Mlp, SparseMoe, SwiGluGateUp,
+    SwiGluMlp,
 };
 pub use depth::DepthSchedule;
 pub use draft_head::{

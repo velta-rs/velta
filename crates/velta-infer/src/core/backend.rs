@@ -490,6 +490,9 @@ pub trait OpBackend: Send + Sync {
         bias: Option<&BackendTensor>,
     ) -> InferResult<BackendTensor>;
 
+    /// Compute 2D matrix multiply `a [M, K] @ b_nk^T [K, N] -> [M, N]` without transposing `b_nk` in memory.
+    fn linear_nt(&self, a: &BackendTensor, b_nk: &BackendTensor) -> InferResult<BackendTensor>;
+
     /// Per-group W4A16/W8A16 weight-quantized matmul:
     /// `x [..., K]`, `weight_kn [K, N]` (`I4` or `I8`), `scale [num_groups, N]`,
     /// optional `offset [num_groups, N]` (`w_hat = (w + offset) * scale`), optional `bias [N]`.

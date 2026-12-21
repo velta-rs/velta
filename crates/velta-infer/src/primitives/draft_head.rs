@@ -563,8 +563,8 @@ mod tests {
                 scale: 1.0 / (head_dim as f64).sqrt(),
             },
             layer_norm2: ones_norm(backend, hidden),
-            mlp: SwiGluMlp {
-                gate_proj: LinearWeight::dense(
+            mlp: SwiGluMlp::new(
+                LinearWeight::dense(
                     backend
                         .upload_weight(&det_host(vec![hidden, inter], 16, 0.25))
                         .unwrap(),
@@ -572,7 +572,7 @@ mod tests {
                     inter,
                     None,
                 ),
-                up_proj: LinearWeight::dense(
+                LinearWeight::dense(
                     backend
                         .upload_weight(&det_host(vec![hidden, inter], 17, 0.25))
                         .unwrap(),
@@ -580,7 +580,7 @@ mod tests {
                     inter,
                     None,
                 ),
-                down_proj: LinearWeight::dense(
+                LinearWeight::dense(
                     backend
                         .upload_weight(&det_host(vec![inter, hidden], 18, 0.25))
                         .unwrap(),
@@ -588,7 +588,7 @@ mod tests {
                     hidden,
                     None,
                 ),
-            },
+            ),
             final_norm: ones_norm(backend, hidden),
         }
     }
@@ -856,11 +856,11 @@ mod tests {
                 local_window_blocks: 1,
             },
             mlp_hc: make_hc(40, true),
-            mlp: ChannelMixer::Dense(Box::new(SwiGluMlp {
-                gate_proj: dense_lin(&b, hidden, inter, 50),
-                up_proj: dense_lin(&b, hidden, inter, 51),
-                down_proj: dense_lin(&b, inter, hidden, 52),
-            })),
+            mlp: ChannelMixer::Dense(Box::new(SwiGluMlp::new(
+                dense_lin(&b, hidden, inter, 50),
+                dense_lin(&b, hidden, inter, 51),
+                dense_lin(&b, inter, hidden, 52),
+            ))),
             hyper_connection_mixer: make_hc(60, false),
             hc_count,
             hidden_size: hidden,

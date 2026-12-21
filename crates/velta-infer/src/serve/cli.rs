@@ -1162,7 +1162,8 @@ fn cmd_run(
     }
 
     let mut state = model.new_state(backend.as_ref(), max_seq_len)?;
-    let is_greedy = sampling.temperature <= 0.0;
+    let is_greedy =
+        sampling.temperature <= 0.0 && (sampling.repetition_penalty - 1.0).abs() < 1e-6;
     let mut sampler = Sampler::new(sampling);
     let eos_ids = model.config().eos_token_ids.clone();
     let mut history = prompt_ids.clone();

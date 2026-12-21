@@ -510,6 +510,15 @@ impl LoadedModel {
         self.as_unified().decode_step(backend, token_id, state)
     }
 
+    pub fn decode_batch(
+        &self,
+        backend: &dyn OpBackend,
+        token_ids: &[u32],
+        states: &mut [&mut ModelState],
+    ) -> InferResult<BackendTensor> {
+        self.as_unified().decode_batch(backend, token_ids, states)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn decode_step_mtp(
         &self,
@@ -1730,11 +1739,11 @@ mod tests {
             external_lookup: ext,
             post_attention_layernorm: Some(norm1(hidden)),
             mlp_hc: None,
-            channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp {
-                gate_proj: dense_lin(hidden, inter, seed + 5),
-                up_proj: dense_lin(hidden, inter, seed + 6),
-                down_proj: dense_lin(inter, hidden, seed + 7),
-            })),
+            channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp::new(
+                dense_lin(hidden, inter, seed + 5),
+                dense_lin(hidden, inter, seed + 6),
+                dense_lin(inter, hidden, seed + 7),
+            ))),
             decode_pre_graph: None,
             decode_mlp_graph: None,
         };
@@ -1758,11 +1767,11 @@ mod tests {
                 scale: 1.0 / (head_dim as f64).sqrt(),
             },
             layer_norm2: norm1(hidden),
-            mlp: SwiGluMlp {
-                gate_proj: dense_lin(hidden, inter, 85),
-                up_proj: dense_lin(hidden, inter, 86),
-                down_proj: dense_lin(inter, hidden, 87),
-            },
+            mlp: SwiGluMlp::new(
+                dense_lin(hidden, inter, 85),
+                dense_lin(hidden, inter, 86),
+                dense_lin(inter, hidden, 87),
+            ),
             final_norm: norm1(hidden),
         };
 
@@ -3133,9 +3142,11 @@ mod tests {
             let (l_mtp_b0, mut last_hc_b) = m_disk.prefill_with_hidden(&backend, prompt, &mut st_mtp_b).unwrap();
             let mut mtp_b_toks = vec![backend.argmax_last_token(&l_mtp_b0).unwrap()];
 
-            // Advance `q4_mtp_b` to exact `mtp_pos_before = 3` (one token short of `compress_ratio = 4`).
+            // Advance `q4_mtp_b` to exact `mtp_pos_before = 2` so `k = 3, accepted = 0` advances
+            // `2 -> 3 (confirmed step-0) -> 4 (compress boundary!) -> 5` and rolls back across the
+            // `compress_ratio = 4` boundary to `2 + keep_mtp(1) = 3`!
             let mut tmp_hc = last_hc_b.clone();
-            for (step, &ptok) in prompt.iter().enumerate().take(3usize) {
+            for (step, &ptok) in prompt.iter().enumerate().take(2usize) {
                 let id_dev = backend
                     .upload(&HostTensor::from_i64(vec![1], &[ptok as i64]).unwrap())
                     .unwrap();
@@ -3145,14 +3156,14 @@ mod tests {
                     .unwrap();
                 tmp_hc = nhc;
             }
-            assert_eq!(q4_mtp_b.kv.seq_len(), 3);
+            assert_eq!(q4_mtp_b.kv.seq_len(), 2);
             assert_eq!(q4_mtp_b.qwen4_compressed_k.len(), 0);
-            assert_eq!(q4_mtp_b.qwen4_tail_k.len(), 3);
+            assert_eq!(q4_mtp_b.qwen4_tail_k.len(), 2);
             assert!(q4_mtp_b.qwen4_tail_cos0.is_some());
 
             // Deterministically select a draft input hidden state that causes draft[0] != std_b_toks[1] (`accepted = 0`).
             let prev_b = mtp_b_toks[0];
-            let snap3 = q4_mtp_b.snapshot_indexer();
+            let snap2 = q4_mtp_b.snapshot_indexer();
             let mut forced_hc = last_hc_b.clone();
             let candidates = [
                 last_hc_b.clone(),
@@ -3179,15 +3190,17 @@ mod tests {
                     )
                     .unwrap();
                 let d0 = backend.argmax_last_token(&dl).unwrap();
-                q4_mtp_b.kv.truncate(3);
-                q4_mtp_b.restore_indexer(&snap3);
+                q4_mtp_b.kv.truncate(2);
+                q4_mtp_b.restore_indexer(&snap2);
                 if d0 != std_b_toks[1] {
                     forced_hc = cand;
                     break;
                 }
             }
 
-            // Force `mtp_pos_before = 3, k = 3, accepted = 0` across `compress_ratio = 4` boundary (`3 -> 6 -> 3`)!
+            // Force `mtp_pos_before = 2, k = 3, accepted = 0` across `compress_ratio = 4` boundary (`2 -> 5 -> 3`)!
+            // Confirmed draft step 0 (`prev_b`) is preserved (`keep_mtp = 1` -> `kv.seq_len() == 3`),
+            // rolling back across group-0 compression cleanly with `cos0/sin0` intact.
             let (out_b, next_hc_b) = m_disk
                 .decode_step_qwen4_mtp(&backend, prev_b, &forced_hc, 3, &mut st_mtp_b, &mut q4_mtp_b)
                 .unwrap();

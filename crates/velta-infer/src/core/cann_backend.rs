@@ -22,6 +22,7 @@ const MAX_INFLIGHT_TEMP_BYTES: usize = 512 * 1024 * 1024; // 512 MiB auto-drain 
 const CAPTURE_SLAB_BYTES: usize = 16 * 1024 * 1024; // 16 MiB pre-allocated graph activation pool
 const CAPTURE_SLAB_MIN_FREE: usize = 2 * 1024 * 1024; // Ensure >= 2 MiB free before entering capture
 const GRAPH_WORKSPACE_MIN_BYTES: usize = 32 * 1024 * 1024; // 32 MiB frozen graph workspace (covers 248K lm_head + NZ)
+const GRAPH_WORKSPACE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB ceiling so prefill/NZ peaks don't bloat graph HBM
 const GRAPH_RSTD_BYTES: usize = 1024 * 1024; // 1 MiB permanent frozen rstd buffer for AclGraph
 const CAUSAL_MASK_DIM: usize = 2048;
 
@@ -38,6 +39,9 @@ static WARNED_MXFP4_FALLBACK: AtomicBool = AtomicBool::new(false);
 static PAGED_ATTN_MODE: AtomicU8 = AtomicU8::new(0);
 /// Cached CANN 9.2.1 bidirectional ViT attention mode: 0 = unprobed, 1 = PFAv3, 2 = Cube mm+softmax+mm.
 static BIDIR_ATTN_MODE: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 partial-RoPE strided destination write-back mode:
+/// 0 = unprobed, 1 = single-kernel strided `aclnnInplaceCopy`, 2 = `copy_slice` loop fallback.
+static PARTIAL_ROPE_STRIDED_DST: AtomicU8 = AtomicU8::new(0);
 
 struct CapturePool {
     arena: WeightArena,
@@ -759,6 +763,11 @@ impl OpBackend for CannBackend {
         dst_offset_elems: usize,
         src: &HostTensor,
     ) -> InferResult<()> {
+        if self.capturing.load(Ordering::Acquire) {
+            return Err(InferError::Runtime(
+                "upload_into_slice is forbidden inside active AclGraph capture".into(),
+            ));
+        }
         if dst.dtype() != src.dtype {
             return Err(InferError::DType(format!(
                 "upload_into_slice dtype mismatch: {:?} vs {:?}",
@@ -963,10 +972,41 @@ impl OpBackend for CannBackend {
         let elem_bytes = dtype.elem_size_bytes().ok_or_else(|| {
             InferError::DType("split_interleaved_halves unsupported for packed I4".into())
         })?;
+        let needed_elems = rows
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(half_dim))
+            .ok_or_else(|| InferError::Shape("split_interleaved_halves size overflow".into()))?;
+        if src.num_elems() < needed_elems {
+            return Err(InferError::Shape(format!(
+                "split_interleaved_halves src has {} elems, need at least {needed_elems} (rows={rows}, half_dim={half_dim})",
+                src.num_elems()
+            )));
+        }
+
+        let src_view = src.as_cann()?;
+        let src_buf = &src_view.buf;
+        if rows == 1 && src_view.is_contiguous() {
+            // Decode hot path (`rows == 1`): both halves are already contiguous in HBM —
+            // return zero-copy `DeviceBuffer::subslice` views with ZERO `alloc_view` / `inplace_copy`!
+            let half_bytes = half_dim * elem_bytes;
+            let left_buf = src_buf.subslice(0, half_bytes)?;
+            let right_buf = src_buf.subslice(half_bytes, half_bytes)?;
+            let cann_dt = dtype.to_cann();
+            let shape_i64 = vec![1i64, half_dim as i64];
+            let left_view = TensorView::contiguous(left_buf, shape_i64.clone(), cann_dt)?;
+            let right_view = TensorView::contiguous(right_buf, shape_i64, cann_dt)?;
+            return Ok((
+                BackendTensor::from_cann(left_view, vec![1, half_dim], dtype, Layout::Dense),
+                BackendTensor::from_cann(right_view, vec![1, half_dim], dtype, Layout::Dense),
+            ));
+        }
+
         let left = self.alloc_view(&[rows, half_dim], dtype)?;
         let right = self.alloc_view(&[rows, half_dim], dtype)?;
+        if rows == 0 || half_dim == 0 {
+            return Ok((left, right));
+        }
         let stride = (2 * half_dim) as i64;
-        let src_buf = &src.as_cann()?.buf;
 
         let left_src = TensorView::with_strides(
             src_buf.clone(),
@@ -1004,11 +1044,47 @@ impl OpBackend for CannBackend {
         let elem_bytes = dtype.elem_size_bytes().ok_or_else(|| {
             InferError::DType("split_qkv_columns unsupported for packed I4".into())
         })?;
-        let total = 2 * key_dim + value_dim;
+        let total = 2usize
+            .checked_mul(key_dim)
+            .and_then(|v| v.checked_add(value_dim))
+            .ok_or_else(|| InferError::Shape("split_qkv_columns dim overflow".into()))?;
+        let needed_elems = seq_len
+            .checked_mul(total)
+            .ok_or_else(|| InferError::Shape("split_qkv_columns size overflow".into()))?;
+        if src.num_elems() < needed_elems {
+            return Err(InferError::Shape(format!(
+                "split_qkv_columns src has {} elems, need at least {needed_elems} (seq_len={seq_len}, key_dim={key_dim}, value_dim={value_dim})",
+                src.num_elems()
+            )));
+        }
+
+        let src_view = src.as_cann()?;
+        let src_buf = &src_view.buf;
+        if seq_len == 1 && src_view.is_contiguous() {
+            // Decode hot path (`seq_len == 1`): Q, K, V are contiguous slices of the single row —
+            // return zero-copy `DeviceBuffer::subslice` views with ZERO `alloc_view` / `inplace_copy`!
+            let key_bytes = key_dim * elem_bytes;
+            let val_bytes = value_dim * elem_bytes;
+            let q_buf = src_buf.subslice(0, key_bytes)?;
+            let k_buf = src_buf.subslice(key_bytes, key_bytes)?;
+            let v_buf = src_buf.subslice(2 * key_bytes, val_bytes)?;
+            let cann_dt = dtype.to_cann();
+            let q_view = TensorView::contiguous(q_buf, vec![1, key_dim as i64], cann_dt)?;
+            let k_view = TensorView::contiguous(k_buf, vec![1, key_dim as i64], cann_dt)?;
+            let v_view = TensorView::contiguous(v_buf, vec![1, value_dim as i64], cann_dt)?;
+            return Ok((
+                BackendTensor::from_cann(q_view, vec![1, key_dim], dtype, Layout::Dense),
+                BackendTensor::from_cann(k_view, vec![1, key_dim], dtype, Layout::Dense),
+                BackendTensor::from_cann(v_view, vec![1, value_dim], dtype, Layout::Dense),
+            ));
+        }
+
         let q = self.alloc_view(&[seq_len, key_dim], dtype)?;
         let k = self.alloc_view(&[seq_len, key_dim], dtype)?;
         let v = self.alloc_view(&[seq_len, value_dim], dtype)?;
-        let src_buf = &src.as_cann()?.buf;
+        if seq_len == 0 {
+            return Ok((q, k, v));
+        }
 
         let q_view = TensorView::with_strides(
             src_buf.clone(),
@@ -1177,6 +1253,53 @@ impl OpBackend for CannBackend {
                 .rotary_pos_emb(xrv, cv, sv, 0, yrv, ws, stream)
         })?;
 
+        let mode = PARTIAL_ROPE_STRIDED_DST.load(Ordering::Relaxed);
+        let capturing = self.capturing.load(Ordering::Acquire);
+        // Never probe an unverified strided destination (`mode == 0`) inside active AclGraph capture;
+        // only use strided inplace_copy inside capture after eager verification cached `mode == 1`.
+        if mode == 1 || (mode == 0 && !capturing) {
+            let strided_out = TensorView::with_strides(
+                out.as_cann()?.buf.clone(),
+                Self::shape_to_i64(&rot_shape),
+                vec![(s * n * d) as i64, (n * d) as i64, d as i64, 1],
+                x_bsnd.dtype().to_cann(),
+            )?;
+            let copy_res = self.with_ws(|ws| {
+                self.rt
+                    .ops()
+                    .inplace_copy(&strided_out, yrv, ws, self.rt.default_stream())
+            });
+            // On the one-time unprobed eager call (`mode == 0 && !capturing`), sync once to catch
+            // asynchronous AI Core errors on strided destinations before caching `mode = 1`.
+            // Subsequent calls (`mode == 1`) stay 100% async with zero stream sync.
+            let probe_res = if mode == 0 && !capturing {
+                copy_res.and_then(|()| self.sync())
+            } else {
+                copy_res
+            };
+            match probe_res {
+                Ok(()) => {
+                    if mode == 0 && !capturing {
+                        PARTIAL_ROPE_STRIDED_DST.store(1, Ordering::Relaxed);
+                    }
+                    return Ok(out);
+                }
+                Err(e) if mode == 0 && !capturing => {
+                    PARTIAL_ROPE_STRIDED_DST.store(2, Ordering::Relaxed);
+                    eprintln!(
+                        "[velta INFO] partial RoPE strided aclnnInplaceCopy dst unsupported ({e}); falling back to d2d_async loop"
+                    );
+                    // Refresh `out` from `x_bsnd` in case the failed strided probe partially touched it.
+                    self.rt.d2d_async(
+                        &out.as_cann()?.buf,
+                        &x_bsnd.as_cann()?.buf,
+                        self.rt.default_stream(),
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         let total_heads = b * s * n;
         for h_idx in 0..total_heads {
             self.copy_slice(&out, h_idx * d, &y_rot, h_idx * rotary_dim, rotary_dim)?;
@@ -1219,6 +1342,73 @@ impl OpBackend for CannBackend {
         let mut out_shape = xsh[..xsh.len() - 1].to_vec();
         out_shape.push(n);
         self.reshape(&out2d, &out_shape)
+    }
+
+    fn linear_nt(&self, a: &BackendTensor, b_nk: &BackendTensor) -> InferResult<BackendTensor> {
+        let ash = a.shape();
+        let bsh = b_nk.shape();
+        if ash.len() != 2 || bsh.len() != 2 {
+            return Err(InferError::Shape(format!(
+                "linear_nt requires 2D tensors a=[M, K] and b_nk=[N, K], got a={ash:?}, b_nk={bsh:?}"
+            )));
+        }
+        let (m, k) = (ash[0], ash[1]);
+        let (n, bk) = (bsh[0], bsh[1]);
+        if k != bk {
+            return Err(InferError::Shape(format!(
+                "linear_nt K mismatch: a={ash:?}, b_nk={bsh:?}"
+            )));
+        }
+        if a.dtype() != b_nk.dtype() {
+            return Err(InferError::DType(format!(
+                "linear_nt dtype mismatch: a={:?} vs b_nk={:?}",
+                a.dtype(),
+                b_nk.dtype()
+            )));
+        }
+        if !matches!(a.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            return Err(InferError::DType(format!(
+                "linear_nt requires floating-point dtype (F32/F16/BF16), got {:?}",
+                a.dtype()
+            )));
+        }
+        if a.layout() != Layout::Dense {
+            return Err(InferError::Shape(format!(
+                "linear_nt requires ND Layout::Dense a, got {:?}",
+                a.layout()
+            )));
+        }
+        if b_nk.layout() != Layout::Dense {
+            return Err(InferError::Shape(format!(
+                "linear_nt requires ND Layout::Dense b_nk, got {:?}",
+                b_nk.layout()
+            )));
+        }
+
+        let av = a.as_cann()?;
+        let bv = b_nk.as_cann()?;
+        if !av.is_contiguous() {
+            return Err(InferError::Shape(format!(
+                "linear_nt requires contiguous a, got shape={:?}, strides={:?}",
+                av.shape, av.strides
+            )));
+        }
+        if !bv.is_contiguous() {
+            return Err(InferError::Shape(format!(
+                "linear_nt requires contiguous b_nk, got shape={:?}, strides={:?}",
+                bv.shape, bv.strides
+            )));
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return self.zeros(&[m, n], a.dtype());
+        }
+
+        // Zero-copy 2D transpose view: `[N, K]` strides `[K, 1]` -> `[K, N]` strides `[1, K]`.
+        let bt = bv.transpose_2d()?;
+        let out = self.alloc_view(&[m, n], a.dtype())?;
+        let ov = out.as_cann()?;
+        self.with_ws(|ws| self.rt.ops().mm(av, &bt, ov, 0, ws, self.rt.default_stream()))?;
+        Ok(out)
     }
 
     fn linear_w4a16(
@@ -2472,7 +2662,8 @@ impl OpBackend for CannBackend {
         self.sync()?;
 
         // 2. Ensure permanently-frozen `graph_workspace` (isolated from eager `workspace` growth)
-        //    is pre-allocated to cover the warmed-up peak requirement.
+        //    is pre-allocated within `[32 MiB, 64 MiB]` so large `trans_matmul_weight` or long
+        //    prefill workspace peaks never bloat permanent HBM on tight 32 GB cards.
         {
             let eager_peak = self
                 .workspace
@@ -2484,10 +2675,28 @@ impl OpBackend for CannBackend {
                 .lock()
                 .expect("graph_workspace mutex poisoned");
             if gws_guard.is_none() {
-                let cap = eager_peak.max(GRAPH_WORKSPACE_MIN_BYTES);
-                let mut gws = WorkspaceArena::new(&self.rt, cap)?;
-                gws.set_frozen(true);
-                *gws_guard = Some(gws);
+                let cap = eager_peak.clamp(GRAPH_WORKSPACE_MIN_BYTES, GRAPH_WORKSPACE_MAX_BYTES);
+                let gws_res = WorkspaceArena::new(&self.rt, cap).or_else(|e| {
+                    if cap > GRAPH_WORKSPACE_MIN_BYTES {
+                        WorkspaceArena::new(&self.rt, GRAPH_WORKSPACE_MIN_BYTES)
+                    } else {
+                        Err(e)
+                    }
+                });
+                match gws_res {
+                    Ok(mut gws) => {
+                        gws.set_frozen(true);
+                        *gws_guard = Some(gws);
+                    }
+                    Err(e) => {
+                        if !WARNED_GRAPH_FALLBACK.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "[velta WARN] AclGraph graph_workspace allocation failed (falling back to Eager): {e}"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                }
             }
         }
 
@@ -2495,7 +2704,17 @@ impl OpBackend for CannBackend {
         let rstd_pin = {
             let mut gr_guard = self.graph_rstd.lock().expect("graph_rstd mutex poisoned");
             if gr_guard.is_none() {
-                *gr_guard = Some(self.rt.alloc_device(GRAPH_RSTD_BYTES)?);
+                match self.rt.alloc_device(GRAPH_RSTD_BYTES) {
+                    Ok(buf) => *gr_guard = Some(buf),
+                    Err(e) => {
+                        if !WARNED_GRAPH_FALLBACK.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "[velta WARN] AclGraph graph_rstd allocation failed (falling back to Eager): {e}"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                }
             }
             gr_guard.as_ref().expect("allocated above").clone()
         };
@@ -2517,9 +2736,20 @@ impl OpBackend for CannBackend {
                 None => true,
             };
             if need_new {
-                let slab = self.rt.alloc_device(CAPTURE_SLAB_BYTES)?;
-                let arena = WeightArena::from_buffer(slab.clone());
-                *cp_guard = Some(CapturePool { arena, slab });
+                match self.rt.alloc_device(CAPTURE_SLAB_BYTES) {
+                    Ok(slab) => {
+                        let arena = WeightArena::from_buffer(slab.clone());
+                        *cp_guard = Some(CapturePool { arena, slab });
+                    }
+                    Err(e) => {
+                        if !WARNED_GRAPH_FALLBACK.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "[velta WARN] AclGraph capture_pool slab allocation failed (falling back to Eager): {e}"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                }
             }
             cp_guard.as_ref().expect("allocated above").slab.clone()
         };
@@ -2803,6 +3033,35 @@ mod tests {
         assert!(!out.is_unique());
 
         drop(out);
+        tracker.drain_after_sync();
+        assert!(tracker.bufs.is_empty());
+    }
+
+    #[test]
+    fn zero_copy_subslice_splits_keep_parent_slab_pinned_in_inflight_tracker() {
+        let mut tracker = InflightTracker::default();
+        // Simulate `seq_len == 1` `split_qkv_columns` / `rows == 1` `split_interleaved_halves`
+        // returning `DeviceBuffer::subslice` views sharing the parent `Arc<RawDeviceSlab>`.
+        let parent = DeviceBuffer::mock_for_test(4096);
+        tracker.push(parent.clone());
+
+        let q = parent.subslice(0, 1024).unwrap();
+        let k = parent.subslice(1024, 1024).unwrap();
+        let v = parent.subslice(2048, 2048).unwrap();
+        drop(parent);
+
+        // Even after caller drops `parent`, subslices keep `is_unique() == false` across sync!
+        tracker.drain_after_sync();
+        assert_eq!(tracker.bufs.len(), 1);
+        assert!(!tracker.bufs[0].is_unique());
+
+        drop(q);
+        drop(k);
+        tracker.drain_after_sync();
+        assert_eq!(tracker.bufs.len(), 1);
+
+        // Only after the last subslice drops does the next sync release the parent slab.
+        drop(v);
         tracker.drain_after_sync();
         assert!(tracker.bufs.is_empty());
     }

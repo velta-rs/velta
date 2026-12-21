@@ -944,6 +944,147 @@ pub fn dequantize_mxfp4_kn(
 }
 
 impl HostLinearWeight {
+    /// Horizontally fuse two `[K, I]` weights (`self` = left/gate, `right` = right/up) into a
+    /// single `[K, 2*I]` `HostLinearWeight` with ZERO extra bytes.
+    ///
+    /// Returns `Ok(None)` cleanly when the two projections have incompatible variants, shapes,
+    /// dtypes, group sizes, bias/offset presence, odd `I` for packed `DType::I4`, or use
+    /// native `Fp8Block` / `Mxfp4` layouts.
+    pub fn try_fuse_pair_kn(&self, right: &HostLinearWeight) -> InferResult<Option<HostLinearWeight>> {
+        match (self, right) {
+            (
+                HostLinearWeight::Dense {
+                    weight_kn: lw,
+                    bias: lb,
+                    in_features: lk,
+                    out_features: ln,
+                },
+                HostLinearWeight::Dense {
+                    weight_kn: rw,
+                    bias: rb,
+                    in_features: rk,
+                    out_features: rn,
+                },
+            ) => {
+                if lk != rk
+                    || ln != rn
+                    || *lk == 0
+                    || *ln == 0
+                    || lw.dtype != rw.dtype
+                    || lw.shape != [*lk, *ln]
+                    || rw.shape != [*rk, *rn]
+                {
+                    return Ok(None);
+                }
+                let Some(elem_bytes) = lw.dtype.elem_size_bytes() else {
+                    return Ok(None);
+                };
+                let Some(fused_bias) = try_concat_optional_bias(lb, rb, *ln)? else {
+                    return Ok(None);
+                };
+                let row_bytes = ln.checked_mul(elem_bytes).ok_or_else(|| {
+                    InferError::Shape("try_fuse_pair_kn dense row_bytes overflow".into())
+                })?;
+                let fused_w = concat_2d_horiz_bytes(lw, rw, *lk, row_bytes, *ln * 2)?;
+                Ok(Some(HostLinearWeight::Dense {
+                    weight_kn: fused_w,
+                    bias: fused_bias,
+                    in_features: *lk,
+                    out_features: *ln * 2,
+                }))
+            }
+            (
+                HostLinearWeight::QuantW4A16 {
+                    quant: lq,
+                    bias: lb,
+                },
+                HostLinearWeight::QuantW4A16 {
+                    quant: rq,
+                    bias: rb,
+                },
+            ) => {
+                if lq.in_features != rq.in_features
+                    || lq.out_features != rq.out_features
+                    || lq.in_features == 0
+                    || lq.out_features == 0
+                    || lq.group_size != rq.group_size
+                    || lq.weight_kn.dtype != rq.weight_kn.dtype
+                    || lq.scale.dtype != rq.scale.dtype
+                    || lq.weight_kn.shape != [lq.in_features, lq.out_features]
+                    || rq.weight_kn.shape != [rq.in_features, rq.out_features]
+                    || lq.scale.shape.len() != 2
+                    || lq.scale.shape != rq.scale.shape
+                    || lq.scale.shape[1] != lq.out_features
+                {
+                    return Ok(None);
+                }
+                let k = lq.in_features;
+                let n = lq.out_features;
+                let num_groups = lq.scale.shape[0];
+                let w_row_bytes = match lq.weight_kn.dtype {
+                    DType::I4 => {
+                        if !n.is_multiple_of(2) {
+                            return Ok(None);
+                        }
+                        n / 2
+                    }
+                    DType::I8 => n,
+                    _ => return Ok(None),
+                };
+                let Some(scale_elem_bytes) = lq.scale.dtype.elem_size_bytes() else {
+                    return Ok(None);
+                };
+                let fused_offset = match (&lq.offset, &rq.offset) {
+                    (None, None) => None,
+                    (Some(lo), Some(ro)) => {
+                        if lo.dtype != ro.dtype
+                            || lo.shape != [num_groups, n]
+                            || ro.shape != [num_groups, n]
+                        {
+                            return Ok(None);
+                        }
+                        let Some(off_elem_bytes) = lo.dtype.elem_size_bytes() else {
+                            return Ok(None);
+                        };
+                        let off_row_bytes = n.checked_mul(off_elem_bytes).ok_or_else(|| {
+                            InferError::Shape("try_fuse_pair_kn offset row_bytes overflow".into())
+                        })?;
+                        Some(concat_2d_horiz_bytes(
+                            lo,
+                            ro,
+                            num_groups,
+                            off_row_bytes,
+                            n * 2,
+                        )?)
+                    }
+                    _ => return Ok(None),
+                };
+                let Some(fused_bias) = try_concat_optional_bias(lb, rb, n)? else {
+                    return Ok(None);
+                };
+                let scale_row_bytes = n.checked_mul(scale_elem_bytes).ok_or_else(|| {
+                    InferError::Shape("try_fuse_pair_kn scale row_bytes overflow".into())
+                })?;
+                let fused_w =
+                    concat_2d_horiz_bytes(&lq.weight_kn, &rq.weight_kn, k, w_row_bytes, n * 2)?;
+                let fused_scale =
+                    concat_2d_horiz_bytes(&lq.scale, &rq.scale, num_groups, scale_row_bytes, n * 2)?;
+                Ok(Some(HostLinearWeight::QuantW4A16 {
+                    quant: QuantizedLinearHost {
+                        weight_kn: fused_w,
+                        scale: fused_scale,
+                        offset: fused_offset,
+                        group_size: lq.group_size,
+                        in_features: k,
+                        out_features: n * 2,
+                    },
+                    bias: fused_bias,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Approximate 256-byte-aligned HBM / pinned byte footprint of this linear projection.
     pub fn aligned_byte_len(&self) -> usize {
         match self {
@@ -1141,6 +1282,60 @@ impl HostLinearWeight {
                 })))
             }
         }
+    }
+}
+
+fn concat_2d_horiz_bytes(
+    left: &HostTensor,
+    right: &HostTensor,
+    rows: usize,
+    row_bytes: usize,
+    out_cols: usize,
+) -> InferResult<HostTensor> {
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| InferError::Shape("try_fuse_pair_kn row byte size overflow".into()))?;
+    if left.data.len() != expected || right.data.len() != expected {
+        return Err(InferError::Shape(format!(
+            "try_fuse_pair_kn byte length mismatch: left={}, right={}, expected={expected}",
+            left.data.len(),
+            right.data.len()
+        )));
+    }
+    let out_bytes = expected
+        .checked_mul(2)
+        .ok_or_else(|| InferError::Shape("try_fuse_pair_kn fused byte size overflow".into()))?;
+    let mut out = Vec::with_capacity(out_bytes);
+    for r in 0..rows {
+        let base = r * row_bytes;
+        out.extend_from_slice(&left.data[base..base + row_bytes]);
+        out.extend_from_slice(&right.data[base..base + row_bytes]);
+    }
+    HostTensor::from_raw(vec![rows, out_cols], left.dtype, out)
+}
+
+fn try_concat_optional_bias(
+    left: &Option<HostTensor>,
+    right: &Option<HostTensor>,
+    out_features: usize,
+) -> InferResult<Option<Option<HostTensor>>> {
+    match (left, right) {
+        (None, None) => Ok(Some(None)),
+        (Some(lb), Some(rb)) => {
+            if lb.dtype != rb.dtype
+                || lb.dtype.elem_size_bytes().is_none()
+                || lb.shape != [out_features]
+                || rb.shape != [out_features]
+            {
+                return Ok(None);
+            }
+            let mut data = Vec::with_capacity(lb.data.len() + rb.data.len());
+            data.extend_from_slice(&lb.data);
+            data.extend_from_slice(&rb.data);
+            let fused = HostTensor::from_raw(vec![out_features * 2], lb.dtype, data)?;
+            Ok(Some(Some(fused)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1637,5 +1832,197 @@ mod tests {
         assert!(dequantize_mxfp4_kn(&ok_mx_w, &ok_mx_s, 24).is_err());
         let short_mx_s = HostTensor::from_raw(vec![1, 2], DType::F8E8M0, vec![127u8; 2]).unwrap();
         assert!(dequantize_mxfp4_kn(&ok_mx_w, &short_mx_s, 32).is_err());
+    }
+
+    #[test]
+    fn host_linear_weight_try_fuse_pair_kn_bit_exact_and_incompat_guards() {
+        let k = 64usize;
+        let inter = 16usize;
+        let seq = 3usize;
+
+        let mk_vals = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+            (0..n)
+                .map(|_| {
+                    s ^= s >> 12;
+                    s ^= s << 25;
+                    s ^= s >> 27;
+                    let u = ((s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64)
+                        / ((1u64 << 53) as f64);
+                    ((u as f32) * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+
+        let gate_f32 = HostTensor::from_f32(vec![k, inter], &mk_vals(k * inter, 11, 0.35), DType::F32)
+            .unwrap();
+        let up_f32 = HostTensor::from_f32(vec![k, inter], &mk_vals(k * inter, 22, 0.35), DType::F32)
+            .unwrap();
+        let bias_g_f32 = HostTensor::from_f32(vec![inter], &mk_vals(inter, 33, 0.2), DType::F32)
+            .unwrap();
+        let bias_u_f32 = HostTensor::from_f32(vec![inter], &mk_vals(inter, 44, 0.2), DType::F32)
+            .unwrap();
+        let x_f32 = HostTensor::from_f32(vec![seq, k], &mk_vals(seq * k, 55, 0.5), DType::F32)
+            .unwrap();
+
+        let verify_fused_exact = |backend: &CpuMockBackend,
+                                  gate_h: HostLinearWeight,
+                                  up_h: HostLinearWeight,
+                                  label: &str| {
+            let fused_h = gate_h
+                .try_fuse_pair_kn(&up_h)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: expected Some(fused)"));
+            let x_dev = backend
+                .upload(&x_f32.cast_to(backend.compute_dtype()).unwrap())
+                .unwrap();
+
+            let gate_dev = gate_h.upload_to_hbm(backend).unwrap();
+            let up_dev = up_h.upload_to_hbm(backend).unwrap();
+            let fused_dev = fused_h.upload_to_hbm(backend).unwrap();
+
+            let yg = backend
+                .download(&gate_dev.forward(backend, &x_dev).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let yu = backend
+                .download(&up_dev.forward(backend, &x_dev).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let ygu = backend
+                .download(&fused_dev.forward(backend, &x_dev).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+
+            let mut expected = Vec::with_capacity(seq * 2 * inter);
+            for r in 0..seq {
+                expected.extend_from_slice(&yg[r * inter..(r + 1) * inter]);
+                expected.extend_from_slice(&yu[r * inter..(r + 1) * inter]);
+            }
+            assert_eq!(ygu, expected, "{label}: fused matmul output not bit-exact!");
+        };
+
+        // 1. Dense F32 & BF16, without and with bias
+        for dt in [DType::F32, DType::BF16] {
+            let backend = CpuMockBackend::new(dt);
+            for with_bias in [false, true] {
+                let g = HostLinearWeight::Dense {
+                    weight_kn: gate_f32.cast_to(dt).unwrap(),
+                    bias: with_bias.then(|| bias_g_f32.cast_to(dt).unwrap()),
+                    in_features: k,
+                    out_features: inter,
+                };
+                let u = HostLinearWeight::Dense {
+                    weight_kn: up_f32.cast_to(dt).unwrap(),
+                    bias: with_bias.then(|| bias_u_f32.cast_to(dt).unwrap()),
+                    in_features: k,
+                    out_features: inter,
+                };
+                verify_fused_exact(&backend, g, u, &format!("Dense-{dt:?}-bias={with_bias}"));
+            }
+        }
+
+        // 2. QuantW4A16 symmetric (I4), asymmetric (I4), and W8A16 (I8), without and with bias
+        let b_bf16 = CpuMockBackend::new(DType::BF16);
+        for scheme in [
+            QuantScheme::W4A16Symmetric,
+            QuantScheme::W4A16Asymmetric,
+            QuantScheme::W8A16Symmetric,
+        ] {
+            let qg = quantize_linear_kn(&gate_f32, scheme, 32, DType::BF16).unwrap();
+            let qu = quantize_linear_kn(&up_f32, scheme, 32, DType::BF16).unwrap();
+            for with_bias in [false, true] {
+                let g = HostLinearWeight::QuantW4A16 {
+                    quant: qg.clone(),
+                    bias: with_bias.then(|| bias_g_f32.cast_to(DType::BF16).unwrap()),
+                };
+                let u = HostLinearWeight::QuantW4A16 {
+                    quant: qu.clone(),
+                    bias: with_bias.then(|| bias_u_f32.cast_to(DType::BF16).unwrap()),
+                };
+                verify_fused_exact(&b_bf16, g, u, &format!("{scheme:?}-bias={with_bias}"));
+            }
+        }
+
+        // 3. Incompatible pairs must return Ok(None) cleanly
+        let dense_g = HostLinearWeight::Dense {
+            weight_kn: gate_f32.clone(),
+            bias: None,
+            in_features: k,
+            out_features: inter,
+        };
+        let dense_u_bias = HostLinearWeight::Dense {
+            weight_kn: up_f32.clone(),
+            bias: Some(bias_u_f32.clone()),
+            in_features: k,
+            out_features: inter,
+        };
+        assert!(dense_g.try_fuse_pair_kn(&dense_u_bias).unwrap().is_none());
+
+        let dense_bf16 = HostLinearWeight::Dense {
+            weight_kn: up_f32.cast_to(DType::BF16).unwrap(),
+            bias: None,
+            in_features: k,
+            out_features: inter,
+        };
+        assert!(dense_g.try_fuse_pair_kn(&dense_bf16).unwrap().is_none());
+
+        let q_sym_32 = HostLinearWeight::QuantW4A16 {
+            quant: quantize_linear_kn(&gate_f32, QuantScheme::W4A16Symmetric, 32, DType::BF16)
+                .unwrap(),
+            bias: None,
+        };
+        let q_sym_64 = HostLinearWeight::QuantW4A16 {
+            quant: quantize_linear_kn(&up_f32, QuantScheme::W4A16Symmetric, 64, DType::BF16)
+                .unwrap(),
+            bias: None,
+        };
+        let q_asym_32 = HostLinearWeight::QuantW4A16 {
+            quant: quantize_linear_kn(&up_f32, QuantScheme::W4A16Asymmetric, 32, DType::BF16)
+                .unwrap(),
+            bias: None,
+        };
+        assert!(q_sym_32.try_fuse_pair_kn(&q_sym_64).unwrap().is_none());
+        assert!(q_sym_32.try_fuse_pair_kn(&q_asym_32).unwrap().is_none());
+        assert!(dense_g.try_fuse_pair_kn(&q_sym_32).unwrap().is_none());
+
+        // Odd out_features for I4 must return Ok(None)
+        let odd_i4 = HostLinearWeight::QuantW4A16 {
+            quant: QuantizedLinearHost {
+                weight_kn: HostTensor::from_raw(vec![32, 3], DType::I4, vec![0u8; 48]).unwrap(),
+                scale: HostTensor::from_f32(vec![1, 3], &[1.0; 3], DType::BF16).unwrap(),
+                offset: None,
+                group_size: 32,
+                in_features: 32,
+                out_features: 3,
+            },
+            bias: None,
+        };
+        assert!(odd_i4.try_fuse_pair_kn(&odd_i4).unwrap().is_none());
+
+        // Fp8Block and Mxfp4 return Ok(None)
+        let fp8 = HostLinearWeight::Fp8Block {
+            weight_kn: HostTensor::from_raw(vec![16, 16], DType::F8E4M3FN, vec![0u8; 256]).unwrap(),
+            scale_kn: HostTensor::from_f32(vec![1, 1], &[1.0], DType::F32).unwrap(),
+            block_k: 16,
+            block_n: 16,
+            in_features: 16,
+            out_features: 16,
+            bias: None,
+        };
+        assert!(fp8.try_fuse_pair_kn(&fp8).unwrap().is_none());
+
+        let mxfp4 = HostLinearWeight::Mxfp4 {
+            weight_kn: HostTensor::from_raw(vec![32, 4], DType::F4E2M1, vec![0u8; 64]).unwrap(),
+            scale_kn: HostTensor::from_raw(vec![1, 4], DType::F8E8M0, vec![127u8; 4]).unwrap(),
+            group_size: 32,
+            in_features: 32,
+            out_features: 4,
+            bias: None,
+        };
+        assert!(mxfp4.try_fuse_pair_kn(&mxfp4).unwrap().is_none());
     }
 }

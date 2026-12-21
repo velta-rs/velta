@@ -1172,6 +1172,15 @@ pub struct QsaState {
     pub qwen4_tail_sin0: Option<Vec<f32>>,
     /// Lazily populated host cache of `k_layernorm.weight` (`[idx_head_dim]`) avoiding per-token D2H.
     pub qwen4_k_norm_w: Option<Vec<f32>>,
+    /// Lazily allocated device cache `[cap_groups, idx_d]` mirroring `qwen4_compressed_k` in
+    /// compute dtype for zero-transpose on-NPU `linear_nt` scoring (grows geometrically 2x from 256).
+    pub qwen4_comp_k_dev: Option<BackendTensor>,
+    /// Number of valid leading rows already uploaded into `qwen4_comp_k_dev`.
+    pub qwen4_comp_k_dev_len: usize,
+    /// True after `restore_indexer` or `truncate` invalidated previously uploaded rows in
+    /// `qwen4_comp_k_dev`, requiring a stream `sync()` before host-synchronous `upload_into_slice`
+    /// overwrites them in-place.
+    qwen4_comp_k_dev_dirty: bool,
 }
 
 impl QsaState {
@@ -1190,6 +1199,9 @@ impl QsaState {
             qwen4_tail_cos0: None,
             qwen4_tail_sin0: None,
             qwen4_k_norm_w: None,
+            qwen4_comp_k_dev: None,
+            qwen4_comp_k_dev_len: 0,
+            qwen4_comp_k_dev_dirty: false,
         })
     }
 
@@ -1209,12 +1221,128 @@ impl QsaState {
     }
 
     /// Restore QSA indexer keys/tails verbatim from a prior [`QsaIndexerSnapshot`].
+    ///
+    /// Retains any already-allocated `qwen4_comp_k_dev` HBM slab (avoiding per-rollback
+    /// allocation churn during speculative MTP decode) and resets `qwen4_comp_k_dev_len = 0`
+    /// so the next [`QsaState::sync_qwen4_comp_k_dev`] cleanly overwrites valid rows in-place.
     pub fn restore_indexer(&mut self, snap: &QsaIndexerSnapshot) {
         self.indexer_keys = snap.indexer_keys.clone();
         self.qwen4_compressed_k = snap.qwen4_compressed_k.clone();
         self.qwen4_tail_k = snap.qwen4_tail_k.clone();
         self.qwen4_tail_cos0 = snap.qwen4_tail_cos0.clone();
         self.qwen4_tail_sin0 = snap.qwen4_tail_sin0.clone();
+        self.qwen4_comp_k_dev_len = 0;
+        if self.qwen4_comp_k_dev.is_some() {
+            self.qwen4_comp_k_dev_dirty = true;
+        }
+    }
+
+    /// Incrementally synchronize `self.qwen4_compressed_k` into `self.qwen4_comp_k_dev`
+    /// (`[cap_groups, idx_d]` in `dtype`) and return a zero-copy `[total, idx_d]` view.
+    ///
+    /// Lazily allocates capacity `total.max(256).next_power_of_two()`, grows geometrically `2x`
+    /// (calling `backend.sync()?` before retiring the previous device buffer), and uploads only
+    /// newly appended rows `[qwen4_comp_k_dev_len..total]` via `upload_into_slice`.
+    pub fn sync_qwen4_comp_k_dev(
+        &mut self,
+        backend: &dyn OpBackend,
+        idx_d: usize,
+        dtype: DType,
+    ) -> InferResult<Option<BackendTensor>> {
+        let total = self.qwen4_compressed_k.len();
+        if total == 0 {
+            return Ok(None);
+        }
+        if idx_d == 0 {
+            return Err(InferError::Shape(
+                "QsaState::sync_qwen4_comp_k_dev idx_d must be > 0".into(),
+            ));
+        }
+
+        let mismatch = match &self.qwen4_comp_k_dev {
+            Some(buf) => buf.dtype() != dtype || buf.shape().len() != 2 || buf.shape()[1] != idx_d,
+            None => false,
+        };
+        if mismatch {
+            backend.sync()?;
+            self.qwen4_comp_k_dev = None;
+            self.qwen4_comp_k_dev_len = 0;
+            self.qwen4_comp_k_dev_dirty = false;
+        }
+
+        if self.qwen4_comp_k_dev_len > total {
+            self.qwen4_comp_k_dev_len = 0;
+            if self.qwen4_comp_k_dev.is_some() {
+                self.qwen4_comp_k_dev_dirty = true;
+            }
+        }
+
+        let cur_cap = self
+            .qwen4_comp_k_dev
+            .as_ref()
+            .map(|b| b.shape()[0])
+            .unwrap_or(0);
+        if self.qwen4_comp_k_dev.is_none() || cur_cap < total {
+            let new_cap = total.max(256).checked_next_power_of_two().ok_or_else(|| {
+                InferError::Shape(format!(
+                    "QsaState::sync_qwen4_comp_k_dev capacity overflow for total={total}"
+                ))
+            })?;
+            let new_buf = backend.alloc(&[new_cap, idx_d], dtype)?;
+            let old_len = self.qwen4_comp_k_dev_len;
+            if let Some(ref old_buf) = self.qwen4_comp_k_dev {
+                if old_len > 0 {
+                    let copy_elems = old_len.checked_mul(idx_d).ok_or_else(|| {
+                        InferError::Shape(
+                            "QsaState::sync_qwen4_comp_k_dev copy_elems overflow".into(),
+                        )
+                    })?;
+                    backend.copy_slice(&new_buf, 0, old_buf, 0, copy_elems)?;
+                }
+                // Sync stream BEFORE dropping `old_buf` so no in-flight NPU kernel reads freed HBM.
+                backend.sync()?;
+            }
+            self.qwen4_comp_k_dev = Some(new_buf);
+            self.qwen4_comp_k_dev_dirty = false;
+        }
+
+        let uploaded = self.qwen4_comp_k_dev_len;
+        if uploaded < total && self.qwen4_comp_k_dev_dirty {
+            // Ensure any prior asynchronous device read of `qwen4_comp_k_dev` completes before
+            // host-synchronous `upload_into_slice` overwrites previously invalidated rows.
+            backend.sync()?;
+            self.qwen4_comp_k_dev_dirty = false;
+        }
+        let buf = self
+            .qwen4_comp_k_dev
+            .as_ref()
+            .expect("qwen4_comp_k_dev initialized above");
+        if uploaded < total {
+            let new_rows = total - uploaded;
+            let new_elems = new_rows.checked_mul(idx_d).ok_or_else(|| {
+                InferError::Shape("QsaState::sync_qwen4_comp_k_dev new_elems overflow".into())
+            })?;
+            let mut flat = Vec::with_capacity(new_elems);
+            for (row_idx, row) in self.qwen4_compressed_k[uploaded..total].iter().enumerate() {
+                if row.len() != idx_d {
+                    return Err(InferError::Shape(format!(
+                        "QsaState::sync_qwen4_comp_k_dev row {} len {} != idx_d ({idx_d})",
+                        uploaded + row_idx,
+                        row.len()
+                    )));
+                }
+                flat.extend_from_slice(row);
+            }
+            let new_host = HostTensor::from_f32(vec![new_rows, idx_d], &flat, dtype)?;
+            let dst_off = uploaded.checked_mul(idx_d).ok_or_else(|| {
+                InferError::Shape("QsaState::sync_qwen4_comp_k_dev dst_off overflow".into())
+            })?;
+            backend.upload_into_slice(buf, dst_off, &new_host)?;
+            self.qwen4_comp_k_dev_len = total;
+        }
+
+        let view = backend.slice_dim0(buf, 0, total)?;
+        Ok(Some(view))
     }
 
     /// Truncate backing KV cache and indexer state to `new_seq_len`.
@@ -1229,6 +1357,11 @@ impl QsaState {
         self.indexer_keys.truncate(keep_blocks);
         let keep_qwen4_groups = new_seq_len / self.micro_block_size;
         self.qwen4_compressed_k.truncate(keep_qwen4_groups);
+        let prev_dev_len = self.qwen4_comp_k_dev_len;
+        self.qwen4_comp_k_dev_len = self.qwen4_comp_k_dev_len.min(self.qwen4_compressed_k.len());
+        if self.qwen4_comp_k_dev.is_some() && self.qwen4_comp_k_dev_len < prev_dev_len {
+            self.qwen4_comp_k_dev_dirty = true;
+        }
         let keep_tail = new_seq_len % self.micro_block_size;
         if keep_tail == 0 || self.qwen4_tail_k.len() < keep_tail {
             self.qwen4_tail_k.clear();
@@ -1239,19 +1372,26 @@ impl QsaState {
         }
     }
 
-    pub fn reset(&mut self, _backend: &dyn OpBackend) -> InferResult<()> {
+    pub fn reset(&mut self, backend: &dyn OpBackend) -> InferResult<()> {
         self.kv.reset();
         self.indexer_keys.clear();
         self.qwen4_compressed_k.clear();
         self.qwen4_tail_k.clear();
         self.qwen4_tail_cos0 = None;
         self.qwen4_tail_sin0 = None;
+        if self.qwen4_comp_k_dev.is_some() {
+            backend.sync()?;
+            self.qwen4_comp_k_dev = None;
+        }
+        self.qwen4_comp_k_dev_len = 0;
+        self.qwen4_comp_k_dev_dirty = false;
         Ok(())
     }
 }
 
 /// Polymorphic per-layer inference state supporting hybrid full-attention, linear-attention,
 /// Mamba-2 SSM, QSA sparse attention, and token-mixer-free MLP/MoE layers.
+#[allow(clippy::large_enum_variant)]
 pub enum LayerState {
     Kv(LayerKvCache),
     Recurrent(RecurrentState),
@@ -2116,5 +2256,77 @@ mod tests {
         qsa.restore_indexer(&snap);
         assert_eq!(qsa.qwen4_tail_k.len(), 3);
         assert_eq!(qsa.qwen4_tail_cos0.as_deref(), Some(&[1.0f32, 1.0][..]));
+    }
+
+    #[test]
+    fn qsa_state_sync_qwen4_comp_k_dev_growth_truncate_and_reset() {
+        let b = CpuMockBackend::new(DType::F32);
+        let kv = LayerKvCache::new(&b, 2, 16, 4, DType::F32, KvCacheMode::Contiguous).unwrap();
+        let mut qsa = QsaState::new(kv, 4).unwrap();
+        let idx_d = 8usize;
+
+        // Empty returns Ok(None) without allocating device memory.
+        assert!(qsa.sync_qwen4_comp_k_dev(&b, idx_d, DType::F32).unwrap().is_none());
+        assert!(qsa.qwen4_comp_k_dev.is_none());
+
+        // Push 10 rows -> allocates initial capacity 256, uploads 10 rows.
+        for g in 0..10usize {
+            qsa.qwen4_compressed_k.push(det_vals(idx_d, 1000 + g as u64));
+        }
+        let v10 = qsa.sync_qwen4_comp_k_dev(&b, idx_d, DType::F32).unwrap().unwrap();
+        assert_eq!(v10.shape(), &[10, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev.as_ref().unwrap().shape(), &[256, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 10);
+
+        // Push 250 more rows (total 260 > 256) -> grows 256 -> 512 preserving leading rows bit-exact.
+        for g in 10..260usize {
+            qsa.qwen4_compressed_k.push(det_vals(idx_d, 1000 + g as u64));
+        }
+        let v260 = qsa.sync_qwen4_comp_k_dev(&b, idx_d, DType::F32).unwrap().unwrap();
+        assert_eq!(v260.shape(), &[260, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev.as_ref().unwrap().shape(), &[512, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 260);
+        let got = b.download(&v260).unwrap().to_f32_vec().unwrap();
+        let expected: Vec<f32> = qsa.qwen4_compressed_k.iter().flatten().copied().collect();
+        assert_eq!(got, expected);
+
+        // Truncate back to 100 groups (400 tokens) and overwrite groups 100..102 -> exact match.
+        qsa.truncate(400);
+        assert_eq!(qsa.qwen4_compressed_k.len(), 100);
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 100);
+        qsa.qwen4_compressed_k.push(det_vals(idx_d, 9001));
+        qsa.qwen4_compressed_k.push(det_vals(idx_d, 9002));
+        let v102 = qsa.sync_qwen4_comp_k_dev(&b, idx_d, DType::F32).unwrap().unwrap();
+        assert_eq!(v102.shape(), &[102, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 102);
+        let got2 = b.download(&v102).unwrap().to_f32_vec().unwrap();
+        let exp2: Vec<f32> = qsa.qwen4_compressed_k.iter().flatten().copied().collect();
+        assert_eq!(got2, exp2);
+
+        // Snapshot before speculative divergence, mutate rows, then `restore_indexer`:
+        // MUST retain `qwen4_comp_k_dev` allocated (zero HBM realloc churn) while resetting
+        // `qwen4_comp_k_dev_len == 0` so the next `sync_qwen4_comp_k_dev` cleanly overwrites rows!
+        let snap102 = qsa.snapshot_indexer();
+        qsa.qwen4_compressed_k[100] = det_vals(idx_d, 9999);
+        qsa.qwen4_compressed_k.push(det_vals(idx_d, 9998));
+        let _ = qsa.sync_qwen4_comp_k_dev(&b, idx_d, DType::F32).unwrap();
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 103);
+
+        qsa.restore_indexer(&snap102);
+        assert!(qsa.qwen4_comp_k_dev.is_some());
+        assert_eq!(qsa.qwen4_comp_k_dev.as_ref().unwrap().shape(), &[512, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 0);
+
+        let v_restored = qsa.sync_qwen4_comp_k_dev(&b, idx_d, DType::F32).unwrap().unwrap();
+        assert_eq!(v_restored.shape(), &[102, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev.as_ref().unwrap().shape(), &[512, idx_d]);
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 102);
+        let got_restored = b.download(&v_restored).unwrap().to_f32_vec().unwrap();
+        assert_eq!(got_restored, exp2);
+
+        // Reset releases device cache cleanly.
+        qsa.reset(&b).unwrap();
+        assert!(qsa.qwen4_comp_k_dev.is_none());
+        assert_eq!(qsa.qwen4_comp_k_dev_len, 0);
     }
 }
