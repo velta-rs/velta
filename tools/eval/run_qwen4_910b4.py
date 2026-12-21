@@ -541,9 +541,9 @@ def cmd_t2(args):
     def flush_t2():
         (res_dir / "t2_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # --- T2.3 FIRST (fast ~5 min): BFCL (>= 50 real function-calling prompts) ---
+    # --- T2.3 FIRST (fast ~4 min): BFCL (>= 50 real function-calling prompts) ---
     bfcl_path = ddir / "bfcl_simple.json"
-    if bfcl_path.exists():
+    if (not args.skip_bfcl) and args.bfcl_limit > 0 and bfcl_path.exists():
         raw_lines = [ln.strip() for ln in bfcl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         sample = [json.loads(ln) for ln in raw_lines[: args.bfcl_limit]]
         json_valid = 0
@@ -613,9 +613,10 @@ def cmd_t2(args):
         "Four people (A, B, C, D) must cross a bridge at night with one torch in at most 17 minutes. Crossing times are 1, 2, 5, 10 minutes; at most two cross together at the slower pace. Prove the exact minimum schedule.",
         "Compute the last two digits of 7^2026 + 3^2026 using Euler's totient theorem and modular arithmetic step by step.",
     ]
-    tier_max_tokens = {"none": 256, "low": 448, "medium": 1280, "high": 2048}
+    tier_max_tokens = {"none": 256, "low": 448, "medium": 1280, "high": 1800}
+    re_tiers = [t.strip() for t in args.re_tiers.split(",") if t.strip()]
     re_summary = {}
-    for effort in ["none", "low", "medium", "high"]:
+    for effort in re_tiers:
         tier_rows = []
         for idx, p in enumerate(re_prompts):
             code, resp, lat = chat_complete(
@@ -660,7 +661,7 @@ def cmd_t2(args):
 
     # --- T2.1: GSM8K (>= 100 real questions) ---
     gsm_pq = ddir / "gsm8k_test.parquet"
-    if gsm_pq.exists():
+    if args.gsm8k_limit > 0 and gsm_pq.exists():
         tbl = pqmod.read_table(gsm_pq)
         qs = tbl.column("question").to_pylist()[: args.gsm8k_limit]
         ans = tbl.column("answer").to_pylist()[: args.gsm8k_limit]
@@ -683,13 +684,16 @@ def cmd_t2(args):
             items.append({"idx": idx, "gold": gold, "pred": pred, "ok": ok, "http": code, "lat_s": round(lat, 2), "output": text[:400]})
             if (idx + 1) % 20 == 0 or idx + 1 == len(qs):
                 print(f"[T2.1 GSM8K] {idx+1}/{len(qs)} acc={correct}/{idx+1} ({100*correct/(idx+1):.1f}%)", flush=True)
+                report["t2_1_gsm8k"] = {"total": len(items), "correct": correct, "acc_pct": round(100 * correct / max(len(items), 1), 2)}
+                (res_dir / "t2_1_gsm8k_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+                flush_t2()
         report["t2_1_gsm8k"] = {"total": len(qs), "correct": correct, "acc_pct": round(100 * correct / max(len(qs), 1), 2)}
         (res_dir / "t2_1_gsm8k_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
         flush_t2()
 
     # --- T2.2: MMLU-Pro (>= 100 real questions) ---
     mmlu_pq = ddir / "mmlu_pro_test.parquet"
-    if mmlu_pq.exists():
+    if args.mmlu_limit > 0 and mmlu_pq.exists():
         tbl = pqmod.read_table(mmlu_pq)
         rows = tbl.to_pylist()
         step = max(1, len(rows) // args.mmlu_limit)
@@ -721,6 +725,9 @@ def cmd_t2(args):
             items.append({"idx": idx, "category": row.get("category", ""), "gold": gold, "pred": pred, "ok": ok, "http": code, "lat_s": round(lat, 2)})
             if (idx + 1) % 20 == 0 or idx + 1 == len(sample):
                 print(f"[T2.2 MMLU-Pro] {idx+1}/{len(sample)} acc={correct}/{idx+1} ({100*correct/(idx+1):.1f}%)", flush=True)
+                report["t2_2_mmlu_pro"] = {"total": len(items), "correct": correct, "acc_pct": round(100 * correct / max(len(items), 1), 2)}
+                (res_dir / "t2_2_mmlu_pro_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+                flush_t2()
         report["t2_2_mmlu_pro"] = {"total": len(sample), "correct": correct, "acc_pct": round(100 * correct / max(len(sample), 1), 2)}
         (res_dir / "t2_2_mmlu_pro_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
         flush_t2()
@@ -1213,6 +1220,8 @@ def main():
     t2.add_argument("--gsm8k-limit", type=int, default=100)
     t2.add_argument("--mmlu-limit", type=int, default=100)
     t2.add_argument("--bfcl-limit", type=int, default=50)
+    t2.add_argument("--skip-bfcl", action="store_true")
+    t2.add_argument("--re-tiers", default="none,low,medium,high")
 
     t3b = sub.add_parser("t3-bench")
     t3b.add_argument("--velta", default="/work/bin/velta")

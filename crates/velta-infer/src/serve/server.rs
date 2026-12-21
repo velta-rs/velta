@@ -130,6 +130,22 @@ impl ThinkingBudgetTracker {
         Self::with_budget(effort.thinking_token_budget())
     }
 
+    /// Construct a tracker for `effort` bounded by the request's `max_tokens` so non-`None`
+    /// tiers always reserve room to close `</think>\n` and emit a final answer before truncation.
+    pub fn from_effort_and_max_tokens(effort: ReasoningEffort, max_tokens: usize) -> Self {
+        let base = effort.thinking_token_budget();
+        if base == 0 {
+            return Self::with_budget(0);
+        }
+        let answer_reserve = (max_tokens / 5).clamp(64, 384);
+        let eff = if max_tokens > answer_reserve + 16 {
+            base.min(max_tokens - answer_reserve)
+        } else {
+            base
+        };
+        Self::with_budget(eff)
+    }
+
     pub fn with_budget(budget: usize) -> Self {
         Self {
             budget,
@@ -1055,7 +1071,9 @@ fn admit_job<'a>(
 
     let mut history = prompt_ids;
     let mut decoder = engine.tokenizer.stream_decoder(true);
-    let mut thinking_tracker = job.reasoning_effort.map(ThinkingBudgetTracker::from_effort);
+    let mut thinking_tracker = job
+        .reasoning_effort
+        .map(|eff| ThinkingBudgetTracker::from_effort_and_max_tokens(eff, max_tokens));
 
     if let Some(ref pfx) = forced_tool_prefix {
         if job.event_tx.send(GenEvent::Delta(pfx.clone())).is_err() {
