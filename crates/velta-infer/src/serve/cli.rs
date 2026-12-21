@@ -12,6 +12,7 @@ use crate::core::cpu_mock::CpuMockBackend;
 use crate::core::tensor::{cosine_similarity, max_abs_err, DType, HostTensor};
 use crate::error::{InferError, InferResult};
 use crate::golden::{verify_against_golden, GoldenFile};
+use crate::primitives::PlePlacementMode;
 use crate::serve::ppl::evaluate_perplexity;
 use crate::serve::sampler::{Sampler, SamplingParams};
 use crate::serve::server::{
@@ -63,6 +64,25 @@ impl KvDTypeArg {
             KvDTypeArg::Compute => KvCacheDType::Compute,
             KvDTypeArg::Fp8 => KvCacheDType::F8E4M3,
             KvDTypeArg::I8 => KvCacheDType::I8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PleModeArg {
+    Auto,
+    Hbm,
+    Pinned,
+    Disk,
+}
+
+impl PleModeArg {
+    pub fn to_ple_mode(self) -> PlePlacementMode {
+        match self {
+            PleModeArg::Auto => PlePlacementMode::Auto,
+            PleModeArg::Hbm => PlePlacementMode::Hbm,
+            PleModeArg::Pinned => PlePlacementMode::Pinned,
+            PleModeArg::Disk => PlePlacementMode::Disk,
         }
     }
 }
@@ -128,10 +148,14 @@ pub enum Command {
         kv_dtype: KvDTypeArg,
         #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE)]
         prefill_chunk_size: usize,
+        #[arg(long)]
+        max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
         acl_graph: bool,
         #[arg(long, default_value_t = false)]
         nz: bool,
+        #[arg(long, value_enum, default_value_t = PleModeArg::Auto)]
+        ple_mode: PleModeArg,
         #[arg(long)]
         key_env: Option<String>,
     },
@@ -188,6 +212,12 @@ pub enum Command {
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
         sync_offload: bool,
+        #[arg(long, value_enum, default_value_t = PleModeArg::Auto)]
+        ple_mode: PleModeArg,
+        #[arg(long, default_value_t = false)]
+        mtp: bool,
+        #[arg(long, default_value_t = 1)]
+        mtp_steps: usize,
         #[arg(long)]
         key_env: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -224,6 +254,12 @@ pub enum Command {
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
         sync_offload: bool,
+        #[arg(long, value_enum, default_value_t = PleModeArg::Auto)]
+        ple_mode: PleModeArg,
+        #[arg(long, default_value_t = false)]
+        mtp: bool,
+        #[arg(long, default_value_t = 1)]
+        mtp_steps: usize,
         #[arg(long)]
         key_env: Option<String>,
     },
@@ -252,6 +288,8 @@ pub enum Command {
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
         sync_offload: bool,
+        #[arg(long, value_enum, default_value_t = PleModeArg::Auto)]
+        ple_mode: PleModeArg,
         #[arg(long)]
         key_env: Option<String>,
     },
@@ -290,6 +328,8 @@ pub enum Command {
         max_hbm_gib: Option<f64>,
         #[arg(long, default_value_t = false)]
         sync_offload: bool,
+        #[arg(long, value_enum, default_value_t = PleModeArg::Auto)]
+        ple_mode: PleModeArg,
         #[arg(long, default_value_t = false)]
         no_prefix_cache: bool,
         #[arg(long)]
@@ -335,6 +375,8 @@ fn build_load_options(
     prefill_chunk_size: usize,
     max_hbm_gib: Option<f64>,
     sync_offload: bool,
+    ple_mode: PlePlacementMode,
+    enable_mtp: bool,
     key_env: Option<&str>,
 ) -> InferResult<LoadOptions> {
     let max_hbm_bytes = match max_hbm_gib {
@@ -363,6 +405,8 @@ fn build_load_options(
         kv_dtype,
         kv_block_size: DEFAULT_KV_BLOCK_SIZE,
         prefill_chunk_size,
+        ple_mode,
+        enable_mtp,
         decryptor,
     })
 }
@@ -413,8 +457,10 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             paged_kv,
             kv_dtype,
             prefill_chunk_size,
+            max_hbm_gib,
             acl_graph,
             nz,
+            ple_mode,
             key_env,
         } => {
             if acl_graph {
@@ -438,7 +484,9 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                     paged_kv,
                     kv_dtype.to_kv_dtype(),
                     prefill_chunk_size,
-                    None,
+                    max_hbm_gib,
+                    false,
+                    ple_mode.to_ple_mode(),
                     false,
                     key_env.as_deref(),
                 )?,
@@ -471,6 +519,9 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
+            ple_mode,
+            mtp,
+            mtp_steps,
             key_env,
             chat,
         } => cmd_run(
@@ -497,10 +548,13 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 prefill_chunk_size,
                 max_hbm_gib,
                 sync_offload,
+                ple_mode.to_ple_mode(),
+                mtp,
                 key_env.as_deref(),
             )?,
             nz,
             chat,
+            mtp_steps,
         ),
         Command::Bench {
             model,
@@ -517,6 +571,9 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
+            ple_mode,
+            mtp,
+            mtp_steps,
             key_env,
         } => cmd_bench(
             &model,
@@ -534,9 +591,12 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 prefill_chunk_size,
                 max_hbm_gib,
                 sync_offload,
+                ple_mode.to_ple_mode(),
+                mtp,
                 key_env.as_deref(),
             )?,
             nz,
+            mtp_steps,
         ),
         Command::Verify {
             model,
@@ -550,6 +610,7 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             paged_kv,
             max_hbm_gib,
             sync_offload,
+            ple_mode,
             key_env,
         } => cmd_verify(
             &model,
@@ -567,6 +628,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 DEFAULT_PREFILL_CHUNK_SIZE,
                 max_hbm_gib,
                 sync_offload,
+                ple_mode.to_ple_mode(),
+                false,
                 key_env.as_deref(),
             )?,
             nz,
@@ -588,6 +651,7 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             prefill_chunk_size,
             max_hbm_gib,
             sync_offload,
+            ple_mode,
             no_prefix_cache,
             key_env,
         } => cmd_serve(
@@ -609,6 +673,8 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
                 prefill_chunk_size,
                 max_hbm_gib,
                 sync_offload,
+                ple_mode.to_ple_mode(),
+                false,
                 key_env.as_deref(),
             )?,
             nz,
@@ -1054,6 +1120,7 @@ fn cmd_run(
     load_opts: LoadOptions,
     nz: bool,
     chat: bool,
+    mtp_steps: usize,
 ) -> InferResult<()> {
     let backend = create_backend(backend_arg, device, nz)?;
     let quant_cfg = build_quant_config(model_dir, quant, group_size, load_opts.decryptor.is_some());
@@ -1087,12 +1154,18 @@ fn cmd_run(
     }
 
     let mut state = model.new_state(backend.as_ref(), max_seq_len)?;
+    let is_greedy = sampling.temperature <= 0.0;
     let mut sampler = Sampler::new(sampling);
     let eos_ids = model.config().eos_token_ids.clone();
     let mut history = prompt_ids.clone();
+    let use_mtp = load_opts.enable_mtp
+        && is_greedy
+        && mtp_steps > 0
+        && model.has_draft_head();
 
     let t_prefill = Instant::now();
-    let mut logits_dev = model.prefill(backend.as_ref(), &prompt_ids, &mut state)?;
+    let (mut logits_dev, mut last_hidden) =
+        model.prefill_with_hidden(backend.as_ref(), &prompt_ids, &mut state)?;
     backend.sync()?;
     let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
@@ -1100,24 +1173,90 @@ fn cmd_run(
     let mut stdout = io::stdout().lock();
     let t_decode = Instant::now();
     let mut gen_count = 0usize;
+    let mut mtp_accepted_total = 0usize;
+    let mut mtp_proposed_total = 0usize;
 
-    for step in 0..max_tokens {
-        let logits_f32 = backend.download(&logits_dev)?.to_f32_vec()?;
-        let next_tok = sampler.sample(&logits_f32, &history);
-        if eos_ids.contains(&next_tok) {
-            break;
+    if use_mtp && max_tokens > 0 {
+        let mut q4_mtp_state = model.new_mtp_qsa_state(backend.as_ref(), max_seq_len)?;
+        let mut std_mtp_kv = model.new_mtp_kv_cache(backend.as_ref(), max_seq_len)?;
+        let first_tok = backend.argmax_last_token(&logits_dev)?;
+        if !eos_ids.contains(&first_tok) {
+            history.push(first_tok);
+            gen_count += 1;
+            let piece = decoder.push(first_tok);
+            if !piece.is_empty() {
+                write!(stdout, "{piece}")?;
+                stdout.flush()?;
+            }
+            let mut cur_tok = first_tok;
+            while gen_count < max_tokens && state.seq_len() < max_seq_len {
+                let k = mtp_steps.min(max_tokens - gen_count);
+                let (outcome, next_h) = if let Some(ref mut qs) = q4_mtp_state {
+                    model.decode_step_qwen4_mtp(
+                        backend.as_ref(),
+                        cur_tok,
+                        &last_hidden,
+                        k,
+                        &mut state,
+                        qs,
+                    )?
+                } else if let Some(ref mut kv) = std_mtp_kv {
+                    model.decode_step_mtp(
+                        backend.as_ref(),
+                        cur_tok,
+                        &last_hidden,
+                        k,
+                        &mut state,
+                        kv,
+                    )?
+                } else {
+                    break;
+                };
+                mtp_accepted_total += outcome.num_draft_accepted;
+                mtp_proposed_total += outcome.num_draft_proposed;
+                last_hidden = next_h;
+                let mut hit_eos = false;
+                for tok in outcome.accepted_tokens {
+                    if eos_ids.contains(&tok) {
+                        hit_eos = true;
+                        break;
+                    }
+                    history.push(tok);
+                    gen_count += 1;
+                    let piece = decoder.push(tok);
+                    if !piece.is_empty() {
+                        write!(stdout, "{piece}")?;
+                        stdout.flush()?;
+                    }
+                    cur_tok = tok;
+                    if gen_count >= max_tokens {
+                        break;
+                    }
+                }
+                if hit_eos {
+                    break;
+                }
+            }
         }
-        history.push(next_tok);
-        gen_count += 1;
-        let piece = decoder.push(next_tok);
-        if !piece.is_empty() {
-            write!(stdout, "{piece}")?;
-            stdout.flush()?;
+    } else {
+        for step in 0..max_tokens {
+            let logits_f32 = backend.download(&logits_dev)?.to_f32_vec()?;
+            let next_tok = sampler.sample(&logits_f32, &history);
+            if eos_ids.contains(&next_tok) {
+                break;
+            }
+            history.push(next_tok);
+            gen_count += 1;
+            let piece = decoder.push(next_tok);
+            if !piece.is_empty() {
+                write!(stdout, "{piece}")?;
+                stdout.flush()?;
+            }
+            if step + 1 >= max_tokens || state.seq_len() >= max_seq_len {
+                break;
+            }
+            logits_dev = model.decode_step(backend.as_ref(), next_tok, &mut state)?;
         }
-        if step + 1 >= max_tokens || state.seq_len() >= max_seq_len {
-            break;
-        }
-        logits_dev = model.decode_step(backend.as_ref(), next_tok, &mut state)?;
     }
     let _ = backend.sync();
     let tail = decoder.flush_lossy();
@@ -1141,6 +1280,12 @@ fn cmd_run(
         model.acl_graph_stats(),
         prompt_ids.len()
     );
+    if use_mtp && mtp_proposed_total > 0 {
+        let rate = 100.0 * (mtp_accepted_total as f64) / (mtp_proposed_total as f64);
+        eprintln!(
+            "[velta] mtp: accepted={mtp_accepted_total}/{mtp_proposed_total} ({rate:.1}%)"
+        );
+    }
     if let Some(offload) = model.offload_stats() {
         eprintln!("[velta] moe_offload: {offload}");
     }
@@ -1158,10 +1303,11 @@ fn cmd_bench(
     device: i32,
     load_opts: LoadOptions,
     nz: bool,
+    mtp_steps: usize,
 ) -> InferResult<()> {
     let backend = create_backend(backend_arg, device, nz)?;
     let quant_cfg = build_quant_config(model_dir, quant, group_size, load_opts.decryptor.is_some());
-    let max_seq_len = (prompt_len + gen_len + 16).max(256);
+    let max_seq_len = (prompt_len + gen_len + mtp_steps + 16).max(256);
 
     let t_load = Instant::now();
     let model = LoadedModel::load_with_options(
@@ -1179,17 +1325,59 @@ fn cmd_bench(
         .map(|i| ((i * 131 + 17) % vocab) as u32)
         .collect();
     let mut state = model.new_state(backend.as_ref(), max_seq_len)?;
+    let use_mtp = load_opts.enable_mtp && mtp_steps > 0 && model.has_draft_head();
 
     let t_pre = Instant::now();
-    let mut logits = model.prefill(backend.as_ref(), &prompt_ids, &mut state)?;
+    let (mut logits, mut last_hidden) =
+        model.prefill_with_hidden(backend.as_ref(), &prompt_ids, &mut state)?;
     let mut next_tok = backend.argmax_last_token(&logits)?;
     backend.sync()?;
     let prefill_s = t_pre.elapsed().as_secs_f64();
 
     let t_dec = Instant::now();
-    for _ in 0..gen_len {
-        logits = model.decode_step(backend.as_ref(), next_tok, &mut state)?;
-        next_tok = backend.argmax_last_token(&logits)?;
+    let mut generated = 0usize;
+    let mut mtp_acc = 0usize;
+    let mut mtp_prop = 0usize;
+    if use_mtp {
+        let mut q4_mtp_state = model.new_mtp_qsa_state(backend.as_ref(), max_seq_len)?;
+        let mut std_mtp_kv = model.new_mtp_kv_cache(backend.as_ref(), max_seq_len)?;
+        while generated < gen_len {
+            let k = mtp_steps.min(gen_len - generated);
+            let (outcome, next_h) = if let Some(ref mut qs) = q4_mtp_state {
+                model.decode_step_qwen4_mtp(
+                    backend.as_ref(),
+                    next_tok,
+                    &last_hidden,
+                    k,
+                    &mut state,
+                    qs,
+                )?
+            } else if let Some(ref mut kv) = std_mtp_kv {
+                model.decode_step_mtp(
+                    backend.as_ref(),
+                    next_tok,
+                    &last_hidden,
+                    k,
+                    &mut state,
+                    kv,
+                )?
+            } else {
+                break;
+            };
+            mtp_acc += outcome.num_draft_accepted;
+            mtp_prop += outcome.num_draft_proposed;
+            last_hidden = next_h;
+            generated += outcome.accepted_tokens.len();
+            if let Some(&last_t) = outcome.accepted_tokens.last() {
+                next_tok = last_t;
+            }
+        }
+    } else {
+        for _ in 0..gen_len {
+            logits = model.decode_step(backend.as_ref(), next_tok, &mut state)?;
+            next_tok = backend.argmax_last_token(&logits)?;
+            generated += 1;
+        }
     }
     backend.sync()?;
     let decode_s = t_dec.elapsed().as_secs_f64();
@@ -1229,11 +1417,17 @@ fn cmd_bench(
         (prompt_len as f64) / prefill_s.max(1e-9)
     );
     println!(
-        "Decode       : {gen_len} tok in {:.2} ms ({:.2} tok/s, {:.2} ms/tok)",
+        "Decode       : {generated} tok in {:.2} ms ({:.2} tok/s, {:.2} ms/tok)",
         decode_s * 1000.0,
-        (gen_len as f64) / decode_s.max(1e-9),
-        (decode_s * 1000.0) / (gen_len.max(1) as f64)
+        (generated as f64) / decode_s.max(1e-9),
+        (decode_s * 1000.0) / (generated.max(1) as f64)
     );
+    if use_mtp && mtp_prop > 0 {
+        println!(
+            "MTP Draft    : accepted={mtp_acc}/{mtp_prop} ({:.1}%)",
+            100.0 * (mtp_acc as f64) / (mtp_prop as f64)
+        );
+    }
     println!("HBM Used     : {used_gb:.2} GiB / {total_gb:.2} GiB");
     if let Some(offload) = model.offload_stats() {
         println!("MoE Offload  : {offload}");
@@ -1403,6 +1597,8 @@ mod tests {
             "--max-seq-len",
             "1024",
             "--paged-kv",
+            "--max-hbm-gib",
+            "24.5",
             "--acl-graph",
             "--nz",
         ])
@@ -1413,10 +1609,11 @@ mod tests {
                 stride: 256,
                 max_seq_len: 1024,
                 paged_kv: true,
+                max_hbm_gib: Some(gib),
                 acl_graph: true,
                 nz: true,
                 ..
-            }
+            } if (gib - 24.5).abs() < 1e-9
         ));
 
         let run_c = Cli::try_parse_from([

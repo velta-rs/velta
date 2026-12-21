@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::core::backend::OpBackend;
 use crate::core::tensor::HostTensor;
 use crate::error::{InferError, InferResult};
+use crate::primitives::ple_qwen4::Qwen4PleState;
 use crate::state::{LayerKvCache, LayerState, ModelState, DEFAULT_KV_BLOCK_SIZE};
 
 /// Default token block granularity for content-addressed KV prefix hashing.
@@ -60,6 +61,10 @@ pub enum LayerSnapshot {
         seq_len: usize,
         indexer_keys: Vec<Vec<f32>>,
         micro_block_size: usize,
+        qwen4_compressed_k: Vec<Vec<f32>>,
+        qwen4_tail_k: Vec<Vec<f32>>,
+        qwen4_tail_cos0: Option<Vec<f32>>,
+        qwen4_tail_sin0: Option<Vec<f32>>,
     },
     Empty,
 }
@@ -82,13 +87,25 @@ impl LayerSnapshot {
                 k_bnsd,
                 v_bnsd,
                 indexer_keys,
+                qwen4_compressed_k,
+                qwen4_tail_k,
+                qwen4_tail_cos0,
+                qwen4_tail_sin0,
                 ..
             } => {
                 let idx_bytes: usize = indexer_keys
                     .iter()
+                    .chain(qwen4_compressed_k.iter())
+                    .chain(qwen4_tail_k.iter())
                     .map(|k| std::mem::size_of_val(k.as_slice()))
                     .sum();
-                k_bnsd.byte_len() + v_bnsd.byte_len() + idx_bytes
+                let rope_bytes = qwen4_tail_cos0
+                    .as_ref()
+                    .map_or(0, |v| std::mem::size_of_val(v.as_slice()))
+                    + qwen4_tail_sin0
+                        .as_ref()
+                        .map_or(0, |v| std::mem::size_of_val(v.as_slice()));
+                k_bnsd.byte_len() + v_bnsd.byte_len() + idx_bytes + rope_bytes
             }
             LayerSnapshot::Empty => 0,
         }
@@ -97,13 +114,14 @@ impl LayerSnapshot {
 
 /// Complete host-side prefix snapshot across all layers of a `ModelState`.
 ///
-/// Stores downloadable host copies of KV valid prefixes and/or recurrent/Mamba-2/QSA states so
+/// Stores downloadable host copies of KV valid prefixes and/or recurrent/Mamba-2/QSA/PLE states so
 /// cached prefixes hold zero device HBM and restore cleanly into any fresh request's `ModelState`.
 #[derive(Debug, Clone)]
 pub struct PrefixSnapshot {
     pub seq_len: usize,
     pub rope_delta: isize,
     pub layers: Vec<LayerSnapshot>,
+    pub ple_states: Vec<Option<Qwen4PleState>>,
 }
 
 impl PrefixSnapshot {
@@ -144,6 +162,10 @@ impl PrefixSnapshot {
                         seq_len,
                         indexer_keys: qsa.indexer_keys.clone(),
                         micro_block_size: qsa.micro_block_size,
+                        qwen4_compressed_k: qsa.qwen4_compressed_k.clone(),
+                        qwen4_tail_k: qsa.qwen4_tail_k.clone(),
+                        qwen4_tail_cos0: qsa.qwen4_tail_cos0.clone(),
+                        qwen4_tail_sin0: qsa.qwen4_tail_sin0.clone(),
                     });
                 }
                 LayerState::Empty => layers.push(LayerSnapshot::Empty),
@@ -153,6 +175,7 @@ impl PrefixSnapshot {
             seq_len: state.seq_len(),
             rope_delta: state.rope_delta(),
             layers,
+            ple_states: state.ple_states.clone(),
         })
     }
 
@@ -253,6 +276,14 @@ impl PrefixSnapshot {
             }
         }
 
+        if !self.ple_states.is_empty() && self.ple_states.len() != state.ple_states.len() {
+            return Err(InferError::Shape(format!(
+                "PrefixSnapshot ple_states len mismatch: snapshot={}, state={}",
+                self.ple_states.len(),
+                state.ple_states.len()
+            )));
+        }
+
         state.reset(backend)?;
         for (snap, layer) in self.layers.iter().zip(state.layers.iter_mut()) {
             match (snap, layer) {
@@ -304,16 +335,27 @@ impl PrefixSnapshot {
                         v_bnsd,
                         seq_len,
                         indexer_keys,
+                        qwen4_compressed_k,
+                        qwen4_tail_k,
+                        qwen4_tail_cos0,
+                        qwen4_tail_sin0,
                         ..
                     },
                     LayerState::Qsa(qsa),
                 ) => {
                     restore_kv_hosts(backend, &mut qsa.kv, k_bnsd, v_bnsd, *seq_len)?;
                     qsa.indexer_keys = indexer_keys.clone();
+                    qsa.qwen4_compressed_k = qwen4_compressed_k.clone();
+                    qsa.qwen4_tail_k = qwen4_tail_k.clone();
+                    qsa.qwen4_tail_cos0 = qwen4_tail_cos0.clone();
+                    qsa.qwen4_tail_sin0 = qwen4_tail_sin0.clone();
                 }
                 (LayerSnapshot::Empty, LayerState::Empty) => {}
                 _ => unreachable!("pre-validated all snapshot/layer variants"),
             }
+        }
+        if !self.ple_states.is_empty() {
+            state.ple_states = self.ple_states.clone();
         }
         state.set_seq_len(self.seq_len);
         state.set_rope_delta(self.rope_delta);
@@ -321,7 +363,14 @@ impl PrefixSnapshot {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.layers.iter().map(LayerSnapshot::byte_len).sum()
+        let layer_bytes: usize = self.layers.iter().map(LayerSnapshot::byte_len).sum();
+        let ple_bytes: usize = self
+            .ple_states
+            .iter()
+            .flatten()
+            .map(Qwen4PleState::byte_len)
+            .sum();
+        layer_bytes + ple_bytes
     }
 }
 
@@ -659,6 +708,7 @@ mod tests {
                 v_bnsd: v,
                 seq_len,
             }],
+            ple_states: vec![None],
         }
     }
 
@@ -1041,8 +1091,13 @@ mod tests {
                     seq_len: 3,
                     indexer_keys: vec![vec![9.9]],
                     micro_block_size: 8,
+                    qwen4_compressed_k: Vec::new(),
+                    qwen4_tail_k: Vec::new(),
+                    qwen4_tail_cos0: None,
+                    qwen4_tail_sin0: None,
                 },
             ],
+            ple_states: vec![None, None],
         };
         assert!(bad_micro_snap.restore_into_state(&b, &mut target).is_err());
 
@@ -1062,8 +1117,13 @@ mod tests {
                     seq_len: 3,
                     indexer_keys: vec![],
                     micro_block_size: 4,
+                    qwen4_compressed_k: Vec::new(),
+                    qwen4_tail_k: Vec::new(),
+                    qwen4_tail_cos0: None,
+                    qwen4_tail_sin0: None,
                 },
             ],
+            ple_states: vec![None, None],
         };
         assert!(bad_shape_snap.restore_into_state(&b, &mut target).is_err());
 

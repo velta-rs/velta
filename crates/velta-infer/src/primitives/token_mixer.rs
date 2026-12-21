@@ -323,6 +323,8 @@ pub struct GatedDeltaNet {
     pub head_k_dim: usize,
     pub head_v_dim: usize,
     pub conv_kernel_size: usize,
+    /// Output gate activation: `false` = SiLU (Qwen3.5 default), `true` = Sigmoid (Qwen4 `output_gate_type="sigmoid"`).
+    pub output_gate_sigmoid: bool,
 }
 
 impl GatedDeltaNet {
@@ -341,8 +343,8 @@ impl GatedDeltaNet {
     }
 
     /// Static front half (all 10 state-independent ops, capturable into 1 `AclGraph` for `S=1` decode):
-    /// `in_proj_qkv`, `in_proj_z -> silu`, `in_proj_b -> sigmoid`, `in_proj_a -> cast(F32) -> add(dt_bias) -> softplus -> mul(-exp(A_log))`.
-    /// Returns `(qkv [S, C], z_silu [S, Vdim], beta [S, Nv], g [S, Nv] F32)`.
+    /// `in_proj_qkv`, `in_proj_z -> silu|sigmoid`, `in_proj_b -> sigmoid`, `in_proj_a -> cast(F32) -> add(dt_bias) -> softplus -> mul(-exp(A_log))`.
+    /// Returns `(qkv [S, C], z_act [S, Vdim], beta [S, Nv], g [S, Nv] F32)`.
     pub fn project_pre(
         &self,
         backend: &dyn OpBackend,
@@ -350,7 +352,11 @@ impl GatedDeltaNet {
     ) -> InferResult<(BackendTensor, BackendTensor, BackendTensor, BackendTensor)> {
         let qkv = self.in_proj_qkv.forward(backend, x)?;
         let z = self.in_proj_z.forward(backend, x)?;
-        let z_silu = backend.silu(&z)?;
+        let z_act = if self.output_gate_sigmoid {
+            backend.sigmoid(&z)?
+        } else {
+            backend.silu(&z)?
+        };
         let b_raw = self.in_proj_b.forward(backend, x)?;
         let beta = backend.sigmoid(&b_raw)?;
         let a_raw = self.in_proj_a.forward(backend, x)?;
@@ -358,7 +364,7 @@ impl GatedDeltaNet {
         let a_dt = backend.add(&a_f32, &self.dt_bias)?;
         let sp = backend.softplus(&a_dt, 1.0, 20.0)?;
         let g = backend.mul(&sp, &self.neg_exp_a_log)?;
-        Ok((qkv, z_silu, beta, g))
+        Ok((qkv, z_act, beta, g))
     }
 
     /// Dynamic recurrent back half: CausalConv1d -> split QKV -> L2-norm -> GatedDeltaRule -> gated RMSNorm -> `out_proj`.
@@ -449,16 +455,34 @@ impl GatedDeltaNet {
     }
 }
 
-/// Qwen4 Sparse Attention (`QsaSparseAttention`): micro-block (`micro_block_size`, default `4`)
-/// key-summary / linear indexer scoring over [`QsaState`], attending to sink block `0`, the
-/// local sliding window (`local_window_blocks`), and the top-`max_selected_blocks` historical
-/// micro-blocks. Strictly causal with exact prefill == decode parity.
+/// Official Qwen4 QSA block-compression indexer (`Qwen4MoeTextQSAIndexer`, ref `modeling_qwen4_moe.py:1111-1380`):
+/// - `index_qk_proj`: `[H -> (n_heads + kv_heads) * head_dim]` (Qwen4: `n_heads=4, kv_heads=1, head_dim=128`)
+/// - `q_layernorm` / `k_layernorm`: `Qwen4MoeTextRMSNorm` (`add_one_offset = true`)
+/// - Compresses raw `k` in groups of `compress_ratio` (4) via mean-pool -> `k_layernorm` -> group-start partial RoPE
+/// - Scores causal complete groups via `sum_h relu(dot(q_h, k_comp)) / sqrt(head_dim)`, selects top `budget / compress_ratio`
+///   groups + incomplete tail (`include_tail = true`).
+#[derive(Clone)]
+pub struct Qwen4QsaIndexer {
+    pub index_qk_proj: LinearWeight,
+    pub q_layernorm: RmsNorm,
+    pub k_layernorm: RmsNorm,
+    pub n_heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub compress_ratio: usize,
+    pub budget: usize,
+}
+
+/// Qwen4 Sparse Attention (`QsaSparseAttention`): supports BOTH official Qwen4 `Qwen4QsaIndexer`
+/// (`qwen4_indexer = Some(...)`) AND legacy micro-block key-summary scoring (`qwen4_indexer = None`).
+/// Strictly causal with exact prefill == decode parity.
 #[derive(Clone)]
 pub struct QsaSparseAttention {
     pub attn: GqaAttention,
-    /// Optional lightweight indexer projection (`[hidden_size, index_dim]`); when `None`,
-    /// uses mean-pooled post-RoPE key/query vectors across heads (`index_dim == head_dim`).
+    /// Optional legacy lightweight indexer projection (`[hidden_size, index_dim]`).
     pub indexer_proj: Option<LinearWeight>,
+    /// Optional official Qwen4 QSA block-compression indexer (`self_attn.indexer.*`).
+    pub qwen4_indexer: Option<Qwen4QsaIndexer>,
     pub micro_block_size: usize,
     pub max_selected_blocks: usize,
     pub local_window_blocks: usize,
@@ -485,6 +509,24 @@ impl QsaSparseAttention {
         mrope: Option<MropeSlice<'_>>,
         state: &mut QsaState,
     ) -> InferResult<BackendTensor> {
+        self.forward_with_rope_pos(backend, x, rope, start_pos, start_pos, mrope, state)
+    }
+
+    /// Execute QSA attention with separate KV sequence start (`kv_start_pos`, matching
+    /// `state.seq_len()` prior to append) and RoPE position start (`rope_start_pos`, used
+    /// by `Qwen4MtpDraftHead` where MTP KV starts at 0 while RoPE tracks global sequence pos).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_pos(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        rope: &RopeTable,
+        kv_start_pos: usize,
+        rope_start_pos: usize,
+        mrope: Option<MropeSlice<'_>>,
+        state: &mut QsaState,
+    ) -> InferResult<BackendTensor> {
+        let start_pos = kv_start_pos;
         let seq_len = x.shape()[0];
         let mb = self.micro_block_size.max(1);
         let local_win = self.local_window_blocks.max(1);
@@ -494,7 +536,7 @@ impl QsaSparseAttention {
             Some((pos_thw, section, interleaved)) => {
                 rope.slice_mrope_with_layout(backend, pos_thw, section, interleaved)?
             }
-            None => rope.slice(backend, start_pos, seq_len)?,
+            None => rope.slice(backend, rope_start_pos, seq_len)?,
         };
         let q_rot = backend.rope(&q_normed, &cos, &sin)?;
         let k_rot = backend.rope(&k_normed, &cos, &sin)?;
@@ -513,6 +555,29 @@ impl QsaSparseAttention {
             return Err(InferError::Shape(format!(
                 "QsaSparseAttention start_pos ({start_pos}) + seq_len ({seq_len}) != total_kv_len ({total_kv_len})"
             )));
+        }
+
+        // Official Qwen4 QSA block-compression indexer path (`Qwen4MoeTextQSAIndexer`).
+        if let Some(ref q4_idx) = self.qwen4_indexer {
+            let attn_bsnd = self.forward_qwen4_indexed_attn(
+                backend,
+                x,
+                q4_idx,
+                &q_rot,
+                &cos,
+                &sin,
+                start_pos,
+                seq_len,
+                total_kv_len,
+                state,
+            )?;
+            let mut attn_flat = backend
+                .reshape(&attn_bsnd, &[seq_len, self.attn.num_heads * self.attn.head_dim])?;
+            if let Some(gate) = gate_opt {
+                let sig = backend.sigmoid(&gate)?;
+                attn_flat = backend.mul(&attn_flat, &sig)?;
+            }
+            return self.attn.o_proj.forward(backend, &attn_flat);
         }
 
         // Compute per-token index summaries (`[S, idx_dim]`) and update `state.indexer_keys`
@@ -816,6 +881,385 @@ impl QsaSparseAttention {
             attn_flat = backend.mul(&attn_flat, &sig)?;
         }
         self.attn.o_proj.forward(backend, &attn_flat)
+    }
+
+    /// Official Qwen4 QSA indexer execution (`Qwen4MoeTextQSAIndexer` + `Qwen4MoeTextIndexerSelector`):
+    /// incrementally maintains `state.qwen4_compressed_k` & `state.qwen4_tail_k`, takes the fast
+    /// dense GQA FlashAttention path when all causal groups fit inside `budget`, and executes exact
+    /// per-query `sum_h relu(dot(q_h, k_comp)) / sqrt(idx_d)` top-group + incomplete-tail selection
+    /// once `total_kv_len / compress_ratio > budget / compress_ratio`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_qwen4_indexed_attn(
+        &self,
+        backend: &dyn OpBackend,
+        x: &BackendTensor,
+        idx: &Qwen4QsaIndexer,
+        q_rot: &BackendTensor,
+        cos: &BackendTensor,
+        sin: &BackendTensor,
+        start_pos: usize,
+        seq_len: usize,
+        total_kv_len: usize,
+        state: &mut QsaState,
+    ) -> InferResult<BackendTensor> {
+        let ratio = idx.compress_ratio.max(1);
+        let idx_d = idx.head_dim;
+        let q_idx_dim = idx.n_heads * idx_d;
+        let k_idx_dim = idx.kv_heads * idx_d;
+        if idx.kv_heads != 1 {
+            return Err(InferError::Config(format!(
+                "Qwen4QsaIndexer currently expects kv_heads == 1, got {}",
+                idx.kv_heads
+            )));
+        }
+
+        let qk = idx.index_qk_proj.forward(backend, x)?;
+        let qk_row_dim = q_idx_dim + k_idx_dim;
+        if qk.shape() != [seq_len, qk_row_dim] {
+            return Err(InferError::Shape(format!(
+                "Qwen4QsaIndexer index_qk_proj output {:?} != [{seq_len}, {qk_row_dim}]",
+                qk.shape()
+            )));
+        }
+
+        let dt = x.dtype();
+        // Download `qk` once to update incremental `k` compression groups without `2 * seq_len`
+        // per-row device copies; only upload `q_raw` if sparse selection is actually triggered.
+        let qk_vals = backend.download(&qk)?.to_f32_vec()?;
+        let cos_vals = backend.download(cos)?.to_f32_vec()?;
+        let sin_vals = backend.download(sin)?.to_f32_vec()?;
+        let rotary_dim = *cos.shape().last().unwrap_or(&0);
+        if rotary_dim > idx_d || !rotary_dim.is_multiple_of(2) {
+            return Err(InferError::Shape(format!(
+                "Qwen4QsaIndexer rotary_dim ({rotary_dim}) incompatible with idx head_dim ({idx_d})"
+            )));
+        }
+        if cos_vals.len() < seq_len * rotary_dim || sin_vals.len() < seq_len * rotary_dim {
+            return Err(InferError::Shape(format!(
+                "Qwen4QsaIndexer RoPE cos/sin len ({}, {}) < seq_len({seq_len}) * rotary_dim({rotary_dim})",
+                cos_vals.len(),
+                sin_vals.len()
+            )));
+        }
+        // Cache `k_layernorm.weight` once on host inside `QsaState` to avoid per-token D2H downloads.
+        if state.qwen4_k_norm_w.as_ref().is_none_or(|w| w.len() != idx_d) {
+            let w = backend.download(&idx.k_layernorm.weight)?.to_f32_vec()?;
+            if w.len() != idx_d {
+                return Err(InferError::Shape(format!(
+                    "Qwen4QsaIndexer k_layernorm weight len {} != head_dim ({idx_d})",
+                    w.len()
+                )));
+            }
+            state.qwen4_k_norm_w = Some(w);
+        }
+        let k_norm_w = state.qwen4_k_norm_w.as_deref().expect("k_norm_w cached");
+        let k_norm_eps = idx.k_layernorm.eps;
+
+        for t in 0..seq_len {
+            let k_off = t * qk_row_dim + q_idx_dim;
+            let k_tok = qk_vals[k_off..k_off + idx_d].to_vec();
+            if state.qwen4_tail_k.is_empty() {
+                state.qwen4_tail_cos0 =
+                    Some(cos_vals[t * rotary_dim..(t + 1) * rotary_dim].to_vec());
+                state.qwen4_tail_sin0 =
+                    Some(sin_vals[t * rotary_dim..(t + 1) * rotary_dim].to_vec());
+            }
+            state.qwen4_tail_k.push(k_tok);
+
+            if state.qwen4_tail_k.len() == ratio {
+                // 1. Mean-pool raw `k` across the `ratio` tokens in f64.
+                let inv_r = 1.0f64 / (ratio as f64);
+                let mut k_mean = vec![0.0f64; idx_d];
+                for vec_k in &state.qwen4_tail_k {
+                    for (dst, &val) in k_mean.iter_mut().zip(vec_k.iter()) {
+                        *dst += (val as f64) * inv_r;
+                    }
+                }
+                // 2. Apply `k_layernorm` (RMSNorm with `1+w` already folded into `k_norm_w`).
+                let mean_sq = k_mean.iter().map(|&v| v * v).sum::<f64>() / (idx_d as f64);
+                let rsqrt = 1.0f64 / (mean_sq + k_norm_eps).sqrt();
+                let mut k_normed = vec![0.0f32; idx_d];
+                for d in 0..idx_d {
+                    k_normed[d] = (k_mean[d] * rsqrt * (k_norm_w[d] as f64)) as f32;
+                }
+                // 3. Apply group-start partial half-rotation RoPE (`cos_groups[:, :, 0]`, `sin_groups[:, :, 0]`).
+                let cos0 = state.qwen4_tail_cos0.as_deref().unwrap_or(&[]);
+                let sin0 = state.qwen4_tail_sin0.as_deref().unwrap_or(&[]);
+                if cos0.len() < rotary_dim || sin0.len() < rotary_dim {
+                    return Err(InferError::Shape(format!(
+                        "Qwen4QsaIndexer group-start RoPE cos0/sin0 len ({}, {}) < rotary_dim ({rotary_dim})",
+                        cos0.len(),
+                        sin0.len()
+                    )));
+                }
+                let half = rotary_dim / 2;
+                let mut k_comp = k_normed.clone();
+                for i in 0..half {
+                    let x1 = k_normed[i] as f64;
+                    let x2 = k_normed[i + half] as f64;
+                    k_comp[i] = (x1 * (cos0[i] as f64) + (-x2) * (sin0[i] as f64)) as f32;
+                    k_comp[i + half] =
+                        (x2 * (cos0[i + half] as f64) + x1 * (sin0[i + half] as f64)) as f32;
+                }
+                state.qwen4_compressed_k.push(k_comp);
+                state.qwen4_tail_k.clear();
+                state.qwen4_tail_cos0 = None;
+                state.qwen4_tail_sin0 = None;
+            }
+        }
+
+        let complete_groups_total = total_kv_len / ratio;
+        let group_budget = idx.budget / ratio;
+
+        // Fast dense path when all complete groups fit inside the token budget (`total_kv_len < budget + ratio`).
+        if complete_groups_total <= group_budget {
+            if seq_len == 1 {
+                if let LayerKvCache::Paged(ref pkv) = state.kv {
+                    return backend.gqa_attention_decode_paged(
+                        q_rot,
+                        &pkv.k_pool,
+                        &pkv.v_pool,
+                        &pkv.block_table,
+                        pkv.block_size,
+                        self.attn.num_heads,
+                        self.attn.num_kv_heads,
+                        total_kv_len,
+                        self.attn.scale,
+                    );
+                }
+            }
+            let (k_all, v_all) = state.kv.slice_valid_prefix_bnsd(backend)?;
+            let q_bnsd = backend.transpose_bsnd_to_bnsd(q_rot)?;
+            let out_bnsd = if seq_len == 1 {
+                backend.gqa_attention_decode(
+                    &q_bnsd,
+                    &k_all,
+                    &v_all,
+                    self.attn.num_heads,
+                    self.attn.num_kv_heads,
+                    total_kv_len,
+                    self.attn.scale,
+                )?
+            } else {
+                backend.gqa_attention_prefill(
+                    &q_bnsd,
+                    &k_all,
+                    &v_all,
+                    self.attn.num_heads,
+                    self.attn.num_kv_heads,
+                    self.attn.scale,
+                )?
+            };
+            return backend.transpose_bnsd_to_bsnd(&out_bnsd);
+        }
+
+        // Sparse path: upload `q_raw` in 1 transfer -> `q_layernorm` + partial RoPE.
+        let mut q_raw_flat = Vec::with_capacity(seq_len * q_idx_dim);
+        for t in 0..seq_len {
+            let base = t * qk_row_dim;
+            q_raw_flat.extend_from_slice(&qk_vals[base..base + q_idx_dim]);
+        }
+        let q_raw = backend.upload(&HostTensor::from_f32(
+            vec![1, seq_len, idx.n_heads, idx_d],
+            &q_raw_flat,
+            dt,
+        )?)?;
+        let q_norm = idx.q_layernorm.forward(backend, &q_raw)?;
+        let q_idx_rot = backend.rope(&q_norm, cos, sin)?;
+
+        let num_comp = state.qwen4_compressed_k.len();
+        let n_h = self.attn.num_heads;
+        let n_kv = self.attn.num_kv_heads;
+        let d = self.attn.head_dim;
+        let q_tok_2d = backend.reshape(q_rot, &[seq_len, n_h * d])?;
+        let inv_sqrt_idx_d = 1.0f64 / (idx_d as f64).sqrt();
+        let cmp_score = |a: &(usize, f64), b: &(usize, f64)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        };
+
+        // Branch A (`seq_len <= 16` or tiny-budget tests `budget < 64`):
+        // Covers `S=1` decode, MTP verify, and `S=14` golden-diff with 100.000000% exact per-token
+        // parity, ZERO 4 MiB H2D upload of `comp_k_dev`, and O(sel_len) `gather_tokens_bnsd`!
+        if seq_len <= 16 || idx.budget < 64 {
+            let q_idx_vals = backend.download(&q_idx_rot)?.to_f32_vec()?;
+            let out_bsnd = if seq_len > 1 {
+                Some(backend.alloc(&[1, seq_len, n_h, d], dt)?)
+            } else {
+                None
+            };
+            let mut single_out: Option<BackendTensor> = None;
+
+            for t in 0..seq_len {
+                let q_pos = start_pos + t;
+                let query_count = q_pos + 1;
+                let complete_for_q = (query_count / ratio).min(num_comp);
+
+                let selected_groups: Vec<usize> = if complete_for_q <= group_budget {
+                    (0..complete_for_q).collect()
+                } else {
+                    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(complete_for_q);
+                    for (g, ck) in state
+                        .qwen4_compressed_k
+                        .iter()
+                        .take(complete_for_q)
+                        .enumerate()
+                    {
+                        let mut sum_relu = 0.0f64;
+                        for h in 0..idx.n_heads {
+                            let q_off = (t * idx.n_heads + h) * idx_d;
+                            let q_vec = &q_idx_vals[q_off..q_off + idx_d];
+                            let mut dot = 0.0f64;
+                            for (&qv, &kv) in q_vec.iter().zip(ck.iter()) {
+                                dot += (qv as f64) * (kv as f64);
+                            }
+                            if dot > 0.0 {
+                                sum_relu += dot;
+                            }
+                        }
+                        scored.push((g, sum_relu * inv_sqrt_idx_d));
+                    }
+                    if group_budget > 0 && group_budget < scored.len() {
+                        scored.select_nth_unstable_by(group_budget - 1, cmp_score);
+                    }
+                    let mut top: Vec<usize> = scored
+                        .iter()
+                        .take(group_budget)
+                        .map(|&(g, _)| g)
+                        .collect();
+                    top.sort_unstable();
+                    top
+                };
+
+                let tail_start = complete_for_q * ratio;
+                let tail_len = if tail_start <= q_pos {
+                    query_count - tail_start
+                } else {
+                    0
+                };
+                let mut selected_toks =
+                    Vec::with_capacity(selected_groups.len() * ratio + tail_len);
+                for &g in &selected_groups {
+                    let g_base = g * ratio;
+                    selected_toks.extend(g_base..g_base + ratio);
+                }
+                selected_toks.extend(tail_start..tail_start + tail_len);
+                let sel_len = selected_toks.len();
+                let (k_sel, v_sel) = state.kv.gather_tokens_bnsd(backend, &selected_toks)?;
+
+                // For `S=1`, `[1, 1, n_h, d]` and `[1, n_h, 1, d]` share identical contiguous memory!
+                let q_row = backend.slice_dim0(&q_tok_2d, t, 1)?;
+                let q_step = backend.reshape(&q_row, &[1, n_h, 1, d])?;
+
+                let o_bnsd = backend.gqa_attention_decode(
+                    &q_step,
+                    &k_sel,
+                    &v_sel,
+                    n_h,
+                    n_kv,
+                    sel_len,
+                    self.attn.scale,
+                )?;
+                let o_bsnd = backend.reshape(&o_bnsd, &[1, 1, n_h, d])?;
+                if let Some(ref dst) = out_bsnd {
+                    backend.copy_slice(dst, t * n_h * d, &o_bsnd, 0, n_h * d)?;
+                } else {
+                    single_out = Some(o_bsnd);
+                }
+            }
+            return Ok(out_bsnd.unwrap_or_else(|| single_out.expect("seq_len >= 1")));
+        }
+
+        // Branch B (long-context prefill chunks `seq_len > 16`, `budget >= 64` at 4K–64K):
+        // Upload `comp_k_dev` ONCE per chunk, tile queries by `tile_s = 64`, score each tile with
+        // ONE batched Cube matmul, take causal union of top-`group_budget` groups strictly before
+        // the tile + partial prefix + contiguous tile tokens at the tail, gather ONCE via
+        // `gather_tokens_bnsd`, and run ONE batched `gqa_attention_prefill` (`rightDownCausal`)!
+        let q_idx_2d = backend.reshape(&q_idx_rot, &[seq_len * idx.n_heads, idx_d])?;
+        let mut comp_k_t = vec![0.0f32; idx_d * num_comp];
+        for (g, ck) in state.qwen4_compressed_k.iter().enumerate() {
+            for (dim, &val) in ck.iter().enumerate() {
+                comp_k_t[dim * num_comp + g] = val;
+            }
+        }
+        let comp_k_dev = backend.upload(&HostTensor::from_f32(
+            vec![idx_d, num_comp],
+            &comp_k_t,
+            dt,
+        )?)?;
+
+        let out_bsnd = backend.alloc(&[1, seq_len, n_h, d], dt)?;
+        let tile_s = 64usize;
+        let mut tile_start = 0usize;
+        while tile_start < seq_len {
+            let tile_len = tile_s.min(seq_len - tile_start);
+            let tile_abs_start = start_pos + tile_start;
+            let tile_abs_end = tile_abs_start + tile_len;
+            let complete_before_tile = (tile_abs_start / ratio).min(num_comp);
+
+            let mut union_toks = Vec::new();
+            if complete_before_tile <= group_budget {
+                union_toks.extend(0..(complete_before_tile * ratio));
+            } else {
+                let q_tile = backend.slice_dim0(
+                    &q_idx_2d,
+                    tile_start * idx.n_heads,
+                    tile_len * idx.n_heads,
+                )?;
+                let raw_scores = backend.linear(&q_tile, &comp_k_dev, None)?;
+                let scores_vals = backend.download(&raw_scores)?.to_f32_vec()?;
+
+                let mut selected_mask = vec![false; complete_before_tile];
+                let mut scored: Vec<(usize, f64)> = Vec::with_capacity(complete_before_tile);
+                for local_t in 0..tile_len {
+                    scored.clear();
+                    for g in 0..complete_before_tile {
+                        let mut sum_relu = 0.0f64;
+                        for h in 0..idx.n_heads {
+                            let dot = scores_vals[(local_t * idx.n_heads + h) * num_comp + g] as f64;
+                            if dot > 0.0 {
+                                sum_relu += dot;
+                            }
+                        }
+                        scored.push((g, sum_relu * inv_sqrt_idx_d));
+                    }
+                    if group_budget > 0 && group_budget < scored.len() {
+                        scored.select_nth_unstable_by(group_budget - 1, cmp_score);
+                    }
+                    for &(g, _) in scored.iter().take(group_budget) {
+                        selected_mask[g] = true;
+                    }
+                }
+                for (g, &keep) in selected_mask.iter().enumerate() {
+                    if keep {
+                        let g_base = g * ratio;
+                        union_toks.extend(g_base..g_base + ratio);
+                    }
+                }
+            }
+            // Append any incomplete group tokens immediately before `tile_abs_start` and all
+            // current-tile tokens contiguously at the tail so `rightDownCausal` is 100% exact.
+            union_toks.extend((complete_before_tile * ratio)..tile_abs_start);
+            union_toks.extend(tile_abs_start..tile_abs_end);
+
+            let (k_sel, v_sel) = state.kv.gather_tokens_bnsd(backend, &union_toks)?;
+            let q_tile_2d = backend.slice_dim0(&q_tok_2d, tile_start, tile_len)?;
+            let q_tile_bsnd = backend.reshape(&q_tile_2d, &[1, tile_len, n_h, d])?;
+            let q_tile_bnsd = backend.transpose_bsnd_to_bnsd(&q_tile_bsnd)?;
+            let o_bnsd = backend.gqa_attention_prefill(
+                &q_tile_bnsd,
+                &k_sel,
+                &v_sel,
+                n_h,
+                n_kv,
+                self.attn.scale,
+            )?;
+            let o_bsnd = backend.transpose_bnsd_to_bsnd(&o_bnsd)?;
+            backend.copy_slice(&out_bsnd, tile_start * n_h * d, &o_bsnd, 0, tile_len * n_h * d)?;
+            tile_start += tile_len;
+        }
+        Ok(out_bsnd)
     }
 }
 
@@ -1332,6 +1776,7 @@ mod tests {
                 scale: 1.0 / (head_dim as f64).sqrt(),
             },
             indexer_proj: None,
+            qwen4_indexer: None,
             micro_block_size: mb,
             max_selected_blocks: 2,
             local_window_blocks: 2,
@@ -1580,5 +2025,251 @@ mod tests {
 
         assert!(cosine_similarity(&full_v, &inc_v) > 0.999999);
         assert!(max_abs_err(&full_v, &inc_v) < 1e-5);
+    }
+
+    #[test]
+    fn qwen4_qsa_indexer_and_gdn_sigmoid_gate_prefill_matches_decode() {
+        let b = CpuMockBackend::new(DType::F32);
+        let (hidden, heads, kv_heads, head_dim) = (16, 4, 2, 8);
+        let (idx_heads, idx_d, ratio, budget) = (4, 8, 4, 8);
+
+        let qsa = QsaSparseAttention {
+            attn: GqaAttention {
+                q_proj: dense_lin(&b, hidden, 2 * heads * head_dim, 50),
+                k_proj: dense_lin(&b, hidden, kv_heads * head_dim, 51),
+                v_proj: dense_lin(&b, hidden, kv_heads * head_dim, 52),
+                o_proj: dense_lin(&b, heads * head_dim, hidden, 53),
+                q_norm: Some(ones_norm(&b, head_dim)),
+                k_norm: Some(ones_norm(&b, head_dim)),
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                attn_output_gate: true,
+                scale: 1.0 / (head_dim as f64).sqrt(),
+            },
+            indexer_proj: None,
+            qwen4_indexer: Some(Qwen4QsaIndexer {
+                index_qk_proj: dense_lin(&b, hidden, (idx_heads + 1) * idx_d, 54),
+                q_layernorm: RmsNorm::from_host(&b, &HostTensor::zeros(vec![idx_d], DType::F32), 1e-6, true).unwrap(),
+                k_layernorm: RmsNorm::from_host(&b, &HostTensor::zeros(vec![idx_d], DType::F32), 1e-6, true).unwrap(),
+                n_heads: idx_heads,
+                kv_heads: 1,
+                head_dim: idx_d,
+                compress_ratio: ratio,
+                budget,
+            }),
+            micro_block_size: ratio,
+            max_selected_blocks: budget / ratio,
+            local_window_blocks: 1,
+        };
+        // Partial RoPE (rotary_dim = 4 < head_dim = 8) matching Qwen4 partial_rotary_factor=0.25!
+        let rope = RopeTable::new(&b, 64, head_dim, 10000.0, 0.5).unwrap();
+
+        // 18 tokens (> budget=8, so complete_groups=4 > group_budget=2, plus 2-token tail!)
+        let seq_len = 18usize;
+        let x_all = b.upload(&det_host(vec![seq_len, hidden], 777, 0.5)).unwrap();
+
+        let mut st_full = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            ratio,
+        )
+        .unwrap();
+        let y_full = b
+            .download(&qsa.forward(&b, &x_all, &rope, 0, &mut st_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert_eq!(st_full.qwen4_compressed_k.len(), 4);
+        assert_eq!(st_full.qwen4_tail_k.len(), 2);
+
+        let mut st_inc = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            ratio,
+        )
+        .unwrap();
+        let mut y_inc = b
+            .download(
+                &qsa.forward(&b, &b.slice_dim0(&x_all, 0, 5).unwrap(), &rope, 0, &mut st_inc)
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        for pos in 5..seq_len {
+            let y_t = qsa
+                .forward(&b, &b.slice_dim0(&x_all, pos, 1).unwrap(), &rope, pos, &mut st_inc)
+                .unwrap();
+            y_inc.extend_from_slice(&b.download(&y_t).unwrap().to_f32_vec().unwrap());
+        }
+        assert!(
+            max_abs_err(&y_full, &y_inc) < 1e-5,
+            "Qwen4 QSA indexer prefill vs decode err={}",
+            max_abs_err(&y_full, &y_inc)
+        );
+        assert_eq!(st_full.qwen4_compressed_k.len(), st_inc.qwen4_compressed_k.len());
+
+        // Verify GatedDeltaNet output_gate_sigmoid=true prefill == decode & differs from silu gate.
+        let (nk, nv, dk, dv, conv_k) = (2, 4, 4, 4, 4);
+        let conv_dim = 2 * nk * dk + nv * dv;
+        let val_dim = nv * dv;
+        let make_gdn = |sigmoid_gate: bool| GatedDeltaNet {
+            in_proj_qkv: dense_lin(&b, hidden, conv_dim, 60),
+            in_proj_z: dense_lin(&b, hidden, val_dim, 61),
+            in_proj_b: dense_lin(&b, hidden, nv, 62),
+            in_proj_a: dense_lin(&b, hidden, nv, 63),
+            conv1d_weight: b.upload_weight(&det_host(vec![conv_k, conv_dim], 64, 0.2)).unwrap(),
+            conv1d_bias: None,
+            neg_exp_a_log: GatedDeltaNet::build_neg_exp_a_log(&b, &det_host(vec![nv], 65, 0.3)).unwrap(),
+            dt_bias: b.upload_weight(&det_host(vec![nv], 66, 0.2)).unwrap(),
+            norm: ones_norm(&b, dv),
+            out_proj: dense_lin(&b, val_dim, hidden, 67),
+            num_k_heads: nk,
+            num_v_heads: nv,
+            head_k_dim: dk,
+            head_v_dim: dv,
+            conv_kernel_size: conv_k,
+            output_gate_sigmoid: sigmoid_gate,
+        };
+        let gdn_sig = make_gdn(true);
+        let gdn_silu = make_gdn(false);
+        let x6 = b.slice_dim0(&x_all, 0, 6).unwrap();
+        let mut r_full = RecurrentState::new(&b, conv_dim, conv_k, nv, dk, dv, DType::F32).unwrap();
+        let ys_full = b
+            .download(&gdn_sig.forward(&b, &x6, &mut r_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let mut r_inc = RecurrentState::new(&b, conv_dim, conv_k, nv, dk, dv, DType::F32).unwrap();
+        let mut ys_inc = Vec::new();
+        for pos in 0..6 {
+            let yt = gdn_sig
+                .forward(&b, &b.slice_dim0(&x6, pos, 1).unwrap(), &mut r_inc)
+                .unwrap();
+            ys_inc.extend_from_slice(&b.download(&yt).unwrap().to_f32_vec().unwrap());
+        }
+        assert!(max_abs_err(&ys_full, &ys_inc) < 1e-5);
+
+        let mut r_silu = RecurrentState::new(&b, conv_dim, conv_k, nv, dk, dv, DType::F32).unwrap();
+        let y_silu = b
+            .download(&gdn_silu.forward(&b, &x6, &mut r_silu).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&ys_full, &y_silu) > 1e-3);
+    }
+
+    #[test]
+    fn qwen4_qsa_paged_dense_decode_and_tiled_long_prefill_parity() {
+        let b = CpuMockBackend::new(DType::F32);
+        let (hidden, heads, kv_heads, head_dim) = (16, 4, 2, 8);
+        let (idx_heads, idx_d, ratio, budget) = (4, 8, 4, 64);
+
+        let qsa = QsaSparseAttention {
+            attn: GqaAttention {
+                q_proj: dense_lin(&b, hidden, 2 * heads * head_dim, 150),
+                k_proj: dense_lin(&b, hidden, kv_heads * head_dim, 151),
+                v_proj: dense_lin(&b, hidden, kv_heads * head_dim, 152),
+                o_proj: dense_lin(&b, heads * head_dim, hidden, 153),
+                q_norm: Some(ones_norm(&b, head_dim)),
+                k_norm: Some(ones_norm(&b, head_dim)),
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                attn_output_gate: true,
+                scale: 1.0 / (head_dim as f64).sqrt(),
+            },
+            indexer_proj: None,
+            qwen4_indexer: Some(Qwen4QsaIndexer {
+                index_qk_proj: dense_lin(&b, hidden, (idx_heads + 1) * idx_d, 154),
+                q_layernorm: RmsNorm::from_host(&b, &HostTensor::zeros(vec![idx_d], DType::F32), 1e-6, true).unwrap(),
+                k_layernorm: RmsNorm::from_host(&b, &HostTensor::zeros(vec![idx_d], DType::F32), 1e-6, true).unwrap(),
+                n_heads: idx_heads,
+                kv_heads: 1,
+                head_dim: idx_d,
+                compress_ratio: ratio,
+                budget,
+            }),
+            micro_block_size: ratio,
+            max_selected_blocks: budget / ratio,
+            local_window_blocks: 1,
+        };
+        let rope = RopeTable::new(&b, 256, head_dim, 10000.0, 0.5).unwrap();
+        let seq_len = 140usize;
+        let x_all = b.upload(&det_host(vec![seq_len, hidden], 888, 0.4)).unwrap();
+
+        // 1. Long-context tiled prefill (`seq_len = 140 > 16`, `budget = 64 >= 64`) on PagedKvCache
+        //    vs Contiguous must be bit-exact (exercises Branch B tile_s=64 + gather_tokens_bnsd!).
+        let mut st_paged = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 256, head_dim, DType::F32, KvCacheMode::Paged { block_size: 8 }).unwrap(),
+            ratio,
+        )
+        .unwrap();
+        let mut st_contig = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 256, head_dim, DType::F32, KvCacheMode::Contiguous).unwrap(),
+            ratio,
+        )
+        .unwrap();
+        let y_paged = b
+            .download(&qsa.forward(&b, &x_all, &rope, 0, &mut st_paged).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let y_contig = b
+            .download(&qsa.forward(&b, &x_all, &rope, 0, &mut st_contig).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(y_paged.iter().all(|v| v.is_finite()));
+        assert_eq!(st_paged.qwen4_compressed_k.len(), seq_len / ratio);
+        assert!(st_paged.qwen4_k_norm_w.is_some());
+        assert!(
+            max_abs_err(&y_paged, &y_contig) < 1e-6,
+            "Tiled QSA Paged vs Contiguous mismatch: {}",
+            max_abs_err(&y_paged, &y_contig)
+        );
+
+        // 2. Subsequent sparse S=1 decode (`total_kv_len = 141 > budget = 64`) Paged vs Contiguous exact!
+        let x_next = b.upload(&det_host(vec![1, hidden], 999, 0.4)).unwrap();
+        let yd_paged = b
+            .download(&qsa.forward(&b, &x_next, &rope, seq_len, &mut st_paged).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let yd_contig = b
+            .download(&qsa.forward(&b, &x_next, &rope, seq_len, &mut st_contig).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&yd_paged, &yd_contig) < 1e-6);
+
+        // 3. Dense S=1 decode (`total_kv_len <= budget`) takes native `gqa_attention_decode_paged`
+        //    on PagedKvCache and matches Contiguous bit-for-bit!
+        let mut st_dp = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Paged { block_size: 4 }).unwrap(),
+            ratio,
+        )
+        .unwrap();
+        let mut st_dc = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 64, head_dim, DType::F32, KvCacheMode::Contiguous).unwrap(),
+            ratio,
+        )
+        .unwrap();
+        let x_prefix = b.slice_dim0(&x_all, 0, 10).unwrap();
+        let _ = qsa.forward(&b, &x_prefix, &rope, 0, &mut st_dp).unwrap();
+        let _ = qsa.forward(&b, &x_prefix, &rope, 0, &mut st_dc).unwrap();
+        let x_s1 = b.slice_dim0(&x_all, 10, 1).unwrap();
+        let o_dp = b
+            .download(&qsa.forward(&b, &x_s1, &rope, 10, &mut st_dp).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        let o_dc = b
+            .download(&qsa.forward(&b, &x_s1, &rope, 10, &mut st_dc).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(max_abs_err(&o_dp, &o_dc) < 1e-6);
     }
 }

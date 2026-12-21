@@ -57,7 +57,7 @@ pub enum RopeScaling {
 }
 
 /// Vision encoder (ViT) configuration parsed from `vision_config` in Qwen3.5 / Qwen4 VLM checkpoints.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VisionConfig {
     pub depth: usize,
     pub hidden_size: usize,
@@ -68,6 +68,12 @@ pub struct VisionConfig {
     pub out_hidden_size: usize,
     pub in_channels: usize,
     pub image_token_id: Option<u32>,
+    pub vision_start_token_id: Option<u32>,
+    pub vision_end_token_id: Option<u32>,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+    pub vision_rope_theta: f64,
+    pub align_corners_pos_embed: bool,
 }
 
 /// Pre-quantized checkpoint metadata parsed from `config.json` (`quantization_config`)
@@ -155,14 +161,16 @@ pub struct ModelConfig {
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
 
-    // Hybrid linear-attention (Qwen3.5 Gated DeltaNet) fields
+    // Hybrid linear-attention (Qwen3.5 / Qwen4 Gated DeltaNet) fields
     pub layer_types: Vec<LayerKind>,
     pub linear_conv_kernel_dim: usize,
     pub linear_num_key_heads: usize,
     pub linear_num_value_heads: usize,
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
-    /// Whether `RMSNorm` weights use `1.0 + weight` parameterization (true for Qwen3.5).
+    /// Whether Gated DeltaNet output gate uses `sigmoid` (Qwen4 `output_gate_type: "sigmoid"`) instead of `silu`.
+    pub linear_output_gate_sigmoid: bool,
+    /// Whether `RMSNorm` weights use `1.0 + weight` parameterization (true for Qwen3.5 / Qwen4).
     pub rms_norm_add_one: bool,
     /// Whether full-attention `q_proj` includes a fused sigmoid output gate (`2 * num_heads * head_dim`).
     pub attn_output_gate: bool,
@@ -179,13 +187,31 @@ pub struct ModelConfig {
     pub decoder_sparse_step: usize,
     pub mlp_only_layers: Vec<usize>,
 
-    // Qwen4 QSA sparse attention & PLE (Per-Layer Embeddings) + MTP draft head fields
+    // Qwen4 Hyper-Connections, QSA sparse attention, PLE (Per-Layer Embeddings) & MTP draft head fields
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
     pub qsa_micro_block_size: usize,
     pub qsa_max_selected_blocks: usize,
+    pub indexer_n_heads: usize,
+    pub indexer_kv_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
     pub ple_enabled: bool,
     pub ple_layer_index: usize,
+    pub ple_layer_ids: Vec<usize>,
     pub ple_vocab_size: usize,
     pub ple_ngram_n: usize,
+    pub ple_embed_dim: usize,
+    pub ple_conv_kernel_size: usize,
+    pub heads_per_ngram: usize,
+    pub ngram_vocab_size_base: usize,
+    pub make_ngram_vocab_size_divisible_by: usize,
+    pub ple_seed: u64,
+    pub split_ngram_parts: usize,
+    /// EOS token ID parsed strictly from `text_config.eos_token_id` (before merging `generation_config.json`)
+    /// used to mask padding/start positions in Qwen4 PLE n-gram hashing.
+    pub ple_eos_token_id: u32,
     pub num_nextn_predict_layers: usize,
 
     // Nemotron-H Mamba-2 hybrid pattern & SSM dimensions
@@ -214,6 +240,39 @@ impl ModelConfig {
                 if let Ok(qtext) = std::fs::read_to_string(&qpath) {
                     if let Ok(qval) = serde_json::from_str::<Value>(&qtext) {
                         cfg.pre_quant = parse_quantization_config(&qval);
+                    }
+                }
+            }
+        }
+        // Merge EOS token IDs from `generation_config.json` (e.g. Qwen4 has `eos_token_id = 248044`
+        // in `config.json` and `[248046, 248044]` in `generation_config.json`). Keep `ple_eos_token_id`
+        // untouched so PLE masking still uses `text_config.eos_token_id`.
+        let gen_path = model_dir.join("generation_config.json");
+        if gen_path.is_file() {
+            if let Ok(gtext) = std::fs::read_to_string(&gen_path) {
+                if let Ok(gval) = serde_json::from_str::<Value>(&gtext) {
+                    if let Some(extra_eos) = parse_eos_ids(gval.get("eos_token_id")) {
+                        for id in extra_eos {
+                            if !cfg.eos_token_ids.contains(&id) {
+                                cfg.eos_token_ids.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Override vision normalization `(image_mean, image_std)` from `preprocessor_config.json` when present.
+        let prep_path = model_dir.join("preprocessor_config.json");
+        if prep_path.is_file() {
+            if let Some(ref mut vc) = cfg.vision_config {
+                if let Ok(ptext) = std::fs::read_to_string(&prep_path) {
+                    if let Ok(pval) = serde_json::from_str::<Value>(&ptext) {
+                        if let Some(mean) = opt_f32_3(&pval, "image_mean") {
+                            vc.image_mean = mean;
+                        }
+                        if let Some(std) = opt_f32_3(&pval, "image_std") {
+                            vc.image_std = std;
+                        }
                     }
                 }
             }
@@ -313,7 +372,7 @@ impl ModelConfig {
             });
         let partial_rotary_factor = opt_f64(cfg, "partial_rotary_factor")
             .or_else(|| rope_params.and_then(|rp| opt_f64(rp, "partial_rotary_factor")))
-            .unwrap_or(if is_qwen3_5 { 0.25 } else { 1.0 });
+            .unwrap_or(if is_qwen3_5 || is_qwen4 { 0.25 } else { 1.0 });
 
         let max_position_embeddings =
             opt_usize(cfg, "max_position_embeddings").unwrap_or(32768);
@@ -328,7 +387,9 @@ impl ModelConfig {
 
         let bos_token_id = opt_u32(cfg, "bos_token_id")
             .or_else(|| opt_u32(&root, "bos_token_id"));
-        let eos_token_ids = parse_eos_ids(cfg.get("eos_token_id"))
+        let text_eos_ids = parse_eos_ids(cfg.get("eos_token_id"));
+        let eos_token_ids = text_eos_ids
+            .clone()
             .or_else(|| parse_eos_ids(root.get("eos_token_id")))
             .unwrap_or_else(|| {
                 if is_llama_or_mistral {
@@ -337,9 +398,34 @@ impl ModelConfig {
                     vec![151645, 151643]
                 }
             });
+        let ple_eos_token_id = text_eos_ids
+            .as_deref()
+            .and_then(|ids| ids.first().copied())
+            .or_else(|| eos_token_ids.first().copied())
+            .unwrap_or(248044);
+
+        // Qwen4 QSA indexer parameters (parsed before `layer_types` so Qwen4 `"full_attention"` remapping applies)
+        let qsa_cfg = cfg.get("qsa_config");
+        let qsa_micro_block_size_opt = opt_usize(cfg, "qsa_micro_block_size")
+            .or_else(|| qsa_cfg.and_then(|q| opt_usize(q, "micro_block_size")));
+        let indexer_n_heads = opt_usize(cfg, "indexer_n_heads").unwrap_or(0);
+        let indexer_kv_heads = opt_usize(cfg, "indexer_kv_heads").unwrap_or(1);
+        let indexer_head_dim = opt_usize(cfg, "indexer_head_dim").unwrap_or(128);
+        let indexer_budget = opt_usize(cfg, "indexer_budget").unwrap_or(2048);
+        let indexer_compress_ratio = opt_usize(cfg, "indexer_compress_ratio")
+            .or(qsa_micro_block_size_opt)
+            .unwrap_or(4);
+        let qsa_micro_block_size = qsa_micro_block_size_opt.unwrap_or(if indexer_n_heads > 0 {
+            indexer_compress_ratio
+        } else {
+            0
+        });
+        let qsa_max_selected_blocks = opt_usize(cfg, "qsa_max_selected_blocks")
+            .or_else(|| qsa_cfg.and_then(|q| opt_usize(q, "max_selected_blocks")))
+            .unwrap_or(0);
 
         // Layer types for hybrid models (`layer_types`, `hybrid_override_pattern`, or Qwen3.5/Qwen4 defaults)
-        let layer_types = if let Some(arr) = cfg.get("layer_types").and_then(|v| v.as_array()) {
+        let mut layer_types = if let Some(arr) = cfg.get("layer_types").and_then(|v| v.as_array()) {
             let mut kinds = Vec::with_capacity(arr.len());
             for item in arr {
                 let s = item.as_str().unwrap_or("full_attention").to_ascii_lowercase();
@@ -350,12 +436,8 @@ impl ModelConfig {
             parse_hybrid_override_pattern(pat)?
         } else if is_qwen3_5 || is_qwen4 {
             let interval = opt_usize(cfg, "full_attention_interval").unwrap_or(4).max(1);
-            let qsa_enabled = opt_usize(cfg, "qsa_micro_block_size").unwrap_or(0) > 0
-                || cfg
-                    .get("qsa_config")
-                    .and_then(|q| opt_usize(q, "micro_block_size"))
-                    .unwrap_or(0)
-                    > 0;
+            let qsa_enabled =
+                qsa_micro_block_size > 0 || (is_qwen4 && indexer_n_heads > 0);
             (0..num_hidden_layers)
                 .map(|i| {
                     if (i + 1) % interval == 0 {
@@ -372,6 +454,15 @@ impl ModelConfig {
         } else {
             vec![LayerKind::FullAttention; num_hidden_layers]
         };
+        // Real Qwen4 checkpoints label QSA indexed-attention layers as `"full_attention"` in `layer_types`
+        // (matching `Qwen4MoeTextConfig.__post_init__` in `configuration_qwen4_moe.py:198-201`).
+        if is_qwen4 && indexer_n_heads > 0 {
+            for kind in &mut layer_types {
+                if *kind == LayerKind::FullAttention {
+                    *kind = LayerKind::QsaSparseAttention;
+                }
+            }
+        }
 
         let linear_conv_kernel_dim = opt_usize(cfg, "linear_conv_kernel_dim").unwrap_or(4);
         let linear_num_key_heads =
@@ -380,9 +471,13 @@ impl ModelConfig {
             opt_usize(cfg, "linear_num_value_heads").unwrap_or(num_attention_heads);
         let linear_key_head_dim = opt_usize(cfg, "linear_key_head_dim").unwrap_or(head_dim);
         let linear_value_head_dim = opt_usize(cfg, "linear_value_head_dim").unwrap_or(head_dim);
+        let linear_output_gate_sigmoid = cfg
+            .get("output_gate_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("sigmoid"));
 
-        let rms_norm_add_one = opt_bool(cfg, "rms_norm_add_one").unwrap_or(is_qwen3_5);
-        let attn_output_gate = opt_bool(cfg, "attn_output_gate").unwrap_or(is_qwen3_5);
+        let rms_norm_add_one = opt_bool(cfg, "rms_norm_add_one").unwrap_or(is_qwen3_5 || is_qwen4);
+        let attn_output_gate = opt_bool(cfg, "attn_output_gate").unwrap_or(is_qwen3_5 || is_qwen4);
         let pre_quant = cfg
             .get("quantization_config")
             .or_else(|| root.get("quantization_config"))
@@ -403,7 +498,7 @@ impl ModelConfig {
         let num_shared_experts = opt_usize(cfg, "num_shared_experts")
             .or_else(|| opt_usize(cfg, "n_shared_experts"))
             .unwrap_or(usize::from(moe_shared_expert_intermediate_size > 0));
-        let norm_topk_prob = opt_bool(cfg, "norm_topk_prob").unwrap_or(false);
+        let norm_topk_prob = opt_bool(cfg, "norm_topk_prob").unwrap_or(is_qwen4);
         let decoder_sparse_step = opt_usize(cfg, "decoder_sparse_step").unwrap_or(1).max(1);
         let mlp_only_layers = cfg
             .get("mlp_only_layers")
@@ -415,28 +510,52 @@ impl ModelConfig {
             })
             .unwrap_or_default();
 
-        // Qwen4 QSA + PLE + MTP
-        let qsa_cfg = cfg.get("qsa_config");
-        let qsa_micro_block_size = opt_usize(cfg, "qsa_micro_block_size")
-            .or_else(|| qsa_cfg.and_then(|q| opt_usize(q, "micro_block_size")))
-            .unwrap_or(0);
-        let qsa_max_selected_blocks = opt_usize(cfg, "qsa_max_selected_blocks")
-            .or_else(|| qsa_cfg.and_then(|q| opt_usize(q, "max_selected_blocks")))
-            .unwrap_or(0);
+        // Qwen4 Hyper-Connections + PLE + MTP
+        let hc_count = opt_usize(cfg, "hc_count").unwrap_or(1);
+        let hc_lowrank = opt_usize(cfg, "hc_lowrank").unwrap_or(256);
 
         let ple_cfg = cfg.get("ple_config");
+        let mut ple_layer_ids: Vec<usize> = cfg
+            .get("ple_layer_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as usize))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ple_layer_ids.sort_unstable();
+        ple_layer_ids.dedup();
+
         let ple_vocab_size = opt_usize(cfg, "ple_vocab_size")
             .or_else(|| ple_cfg.and_then(|p| opt_usize(p, "vocab_size")))
             .unwrap_or(0);
-        let ple_layer_index = opt_usize(cfg, "ple_layer_index")
+        let mut ple_layer_index = opt_usize(cfg, "ple_layer_index")
             .or_else(|| ple_cfg.and_then(|p| opt_usize(p, "layer_index")))
             .unwrap_or(0);
-        let ple_ngram_n = opt_usize(cfg, "ple_ngram_n")
+        let ple_ngram_n = opt_usize(cfg, "ngram_size")
+            .or_else(|| opt_usize(cfg, "ple_ngram_n"))
             .or_else(|| ple_cfg.and_then(|p| opt_usize(p, "ngram_n")))
             .unwrap_or(0);
-        let ple_enabled = opt_bool(cfg, "ple_enabled")
+        let mut ple_enabled = opt_bool(cfg, "ple_enabled")
             .or_else(|| ple_cfg.and_then(|p| opt_bool(p, "enabled")))
             .unwrap_or(ple_vocab_size > 0);
+        if !ple_layer_ids.is_empty() {
+            ple_enabled = true;
+            ple_layer_index = ple_layer_ids[0].saturating_sub(1);
+        }
+        let ple_embed_dim = opt_usize(cfg, "ple_embed_dim").unwrap_or(hidden_size);
+        let ple_conv_kernel_size = opt_usize(cfg, "ple_conv_kernel_size").unwrap_or(4);
+        let heads_per_ngram = opt_usize(cfg, "heads_per_ngram").unwrap_or(8);
+        let ngram_vocab_size_base =
+            opt_usize(cfg, "ngram_vocab_size_base").unwrap_or(10_000_000);
+        let make_ngram_vocab_size_divisible_by =
+            opt_usize(cfg, "make_ngram_vocab_size_divisible_by").unwrap_or(512);
+        let ple_seed = cfg
+            .get("seed")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(1234);
+        let split_ngram_parts = opt_usize(cfg, "split_ngram_parts").unwrap_or(0);
 
         let num_nextn_predict_layers = opt_usize(cfg, "num_nextn_predict_layers")
             .or_else(|| opt_usize(cfg, "mtp_num_hidden_layers"))
@@ -452,7 +571,7 @@ impl ModelConfig {
 
         let vision_config = root
             .get("vision_config")
-            .and_then(|vc| parse_vision_config(vc, &root));
+            .and_then(|vc| parse_vision_config(vc, &root, is_qwen4));
 
         let _ = is_nemotron_h;
 
@@ -482,6 +601,7 @@ impl ModelConfig {
             linear_num_value_heads,
             linear_key_head_dim,
             linear_value_head_dim,
+            linear_output_gate_sigmoid,
             rms_norm_add_one,
             attn_output_gate,
             pre_quant,
@@ -493,12 +613,28 @@ impl ModelConfig {
             norm_topk_prob,
             decoder_sparse_step,
             mlp_only_layers,
+            hc_count,
+            hc_lowrank,
             qsa_micro_block_size,
             qsa_max_selected_blocks,
+            indexer_n_heads,
+            indexer_kv_heads,
+            indexer_head_dim,
+            indexer_budget,
+            indexer_compress_ratio,
             ple_enabled,
             ple_layer_index,
+            ple_layer_ids,
             ple_vocab_size,
             ple_ngram_n,
+            ple_embed_dim,
+            ple_conv_kernel_size,
+            heads_per_ngram,
+            ngram_vocab_size_base,
+            make_ngram_vocab_size_divisible_by,
+            ple_seed,
+            split_ngram_parts,
+            ple_eos_token_id,
             num_nextn_predict_layers,
             hybrid_override_pattern,
             mamba_num_heads,
@@ -573,7 +709,7 @@ impl ModelConfig {
 }
 
 fn parse_layer_kind_str(s: &str) -> LayerKind {
-    if s.contains("qsa") || s.contains("sparse_attention") {
+    if s.contains("qsa") || s.contains("sparse_attention") || s.contains("indexed_attention") {
         LayerKind::QsaSparseAttention
     } else if s.contains("mamba") {
         LayerKind::Mamba2
@@ -673,20 +809,53 @@ fn parse_rope_scaling(
     (scaling, mrope_section)
 }
 
-fn parse_vision_config(vc: &Value, root: &Value) -> Option<VisionConfig> {
+fn parse_vision_config(vc: &Value, root: &Value, is_qwen4: bool) -> Option<VisionConfig> {
     let depth = opt_usize(vc, "depth").or_else(|| opt_usize(vc, "num_hidden_layers"))?;
     let hidden_size = opt_usize(vc, "hidden_size")?;
     let intermediate_size = opt_usize(vc, "intermediate_size").unwrap_or(hidden_size * 4);
     let num_heads = opt_usize(vc, "num_heads")
         .or_else(|| opt_usize(vc, "num_attention_heads"))
         .unwrap_or(16);
-    let patch_size = opt_usize(vc, "patch_size").unwrap_or(14);
+    let patch_size = opt_usize(vc, "patch_size")
+        .or_else(|| {
+            vc.get("patch_size")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+        })
+        .unwrap_or(14);
     let spatial_merge_size = opt_usize(vc, "spatial_merge_size").unwrap_or(2);
     let out_hidden_size = opt_usize(vc, "out_hidden_size").unwrap_or(hidden_size);
     let in_channels = opt_usize(vc, "in_channels")
         .or_else(|| opt_usize(vc, "in_chans"))
         .unwrap_or(3);
     let image_token_id = opt_u32(vc, "image_token_id").or_else(|| opt_u32(root, "image_token_id"));
+    let vision_start_token_id =
+        opt_u32(vc, "vision_start_token_id").or_else(|| opt_u32(root, "vision_start_token_id"));
+    let vision_end_token_id =
+        opt_u32(vc, "vision_end_token_id").or_else(|| opt_u32(root, "vision_end_token_id"));
+
+    let vc_model_type = vc.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+    let is_qwen4_vision = vc_model_type == "qwen4_moe_vision" || is_qwen4;
+
+    let image_mean = opt_f32_3(vc, "image_mean").unwrap_or(if is_qwen4_vision {
+        [0.5, 0.5, 0.5]
+    } else {
+        [0.48145466, 0.4578275, 0.40821073]
+    });
+    let image_std = opt_f32_3(vc, "image_std").unwrap_or(if is_qwen4_vision {
+        [0.5, 0.5, 0.5]
+    } else {
+        [0.26862954, 0.261_302_6, 0.275_777_1]
+    });
+    let vision_rope_theta = vc
+        .get("rope_parameters")
+        .and_then(|rp| opt_f64(rp, "rope_theta"))
+        .or_else(|| opt_f64(vc, "rope_theta"))
+        .unwrap_or(if is_qwen4_vision { 10_000.0 } else { 0.0 });
+    let align_corners_pos_embed = opt_bool(vc, "align_corners_pos_embed").unwrap_or(is_qwen4_vision);
+
     Some(VisionConfig {
         depth,
         hidden_size,
@@ -697,7 +866,25 @@ fn parse_vision_config(vc: &Value, root: &Value) -> Option<VisionConfig> {
         out_hidden_size,
         in_channels,
         image_token_id,
+        vision_start_token_id,
+        vision_end_token_id,
+        image_mean,
+        image_std,
+        vision_rope_theta,
+        align_corners_pos_embed,
     })
+}
+
+fn opt_f32_3(v: &Value, key: &str) -> Option<[f32; 3]> {
+    let arr = v.get(key)?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
 }
 
 fn req_usize(v: &Value, key: &str) -> InferResult<usize> {
@@ -1326,5 +1513,197 @@ mod tests {
         let nh_w = ModelConfig::from_json_str(nh_ws).unwrap();
         assert_eq!(nh_w.num_hidden_layers, 4);
         assert_eq!(nh_w.layer_types.len(), 4);
+    }
+
+    #[test]
+    fn parse_real_tech2wild_qwen4_35b_a3b_config_and_dir_metadata() {
+        let real_qwen4_json = r#"{
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "image_token_id": 248056,
+            "language_model_only": false,
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "attention_bias": false,
+                "attention_dropout": 0.0,
+                "bos_token_id": 248044,
+                "dtype": "bfloat16",
+                "eos_token_id": 248044,
+                "full_attention_interval": 4,
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "head_dim": 256,
+                "heads_per_ngram": 8,
+                "hidden_act": "silu",
+                "hidden_size": 2048,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "indexer_head_dim": 128,
+                "indexer_kv_heads": 1,
+                "indexer_n_heads": 4,
+                "layer_types": [
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention",
+                    "linear_attention", "linear_attention", "linear_attention", "full_attention"
+                ],
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "make_ngram_vocab_size_divisible_by": 512,
+                "max_position_embeddings": 1048576,
+                "model_type": "qwen4_moe_text",
+                "moe_intermediate_size": 512,
+                "mtp_num_hidden_layers": 1,
+                "ngram_size": 3,
+                "ngram_vocab_size_base": 10000000,
+                "num_attention_heads": 16,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "num_hidden_layers": 8,
+                "num_key_value_heads": 2,
+                "output_gate_type": "sigmoid",
+                "partial_rotary_factor": 0.25,
+                "ple_conv_kernel_size": 4,
+                "ple_embed_dim": 2048,
+                "ple_layer_ids": [2],
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                    "rope_type": "default"
+                },
+                "shared_expert_intermediate_size": 512,
+                "split_ngram_parts": 128,
+                "tie_word_embeddings": false,
+                "vocab_size": 248320
+            },
+            "tie_word_embeddings": false,
+            "video_token_id": 248057,
+            "vision_config": {
+                "depth": 27,
+                "hidden_act": "gelu_pytorch_tanh",
+                "hidden_size": 1152,
+                "in_channels": 3,
+                "intermediate_size": 4304,
+                "model_type": "qwen4_moe_vision",
+                "num_heads": 16,
+                "num_position_embeddings": 2304,
+                "out_hidden_size": 2048,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2
+            },
+            "vision_end_token_id": 248054,
+            "vision_start_token_id": 248053,
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["re:.*\\.experts\\..*"],
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "int",
+                            "symmetric": true,
+                            "strategy": "group",
+                            "group_size": 32
+                        }
+                    }
+                },
+                "ignore": [
+                    "lm_head",
+                    "re:.*embed_tokens.*",
+                    "re:.*visual.*",
+                    "re:.*\\.ple\\..*"
+                ]
+            }
+        }"#;
+
+        let cfg = ModelConfig::from_json_str(real_qwen4_json).unwrap();
+        assert_eq!(cfg.arch(), ModelArch::Qwen4Moe);
+        assert_eq!(cfg.hc_count, 4);
+        assert_eq!(cfg.hc_lowrank, 256);
+        assert_eq!(cfg.ple_layer_ids, vec![2]);
+        assert!(cfg.ple_enabled);
+        assert_eq!(cfg.ple_layer_index, 1);
+        assert_eq!(cfg.ple_embed_dim, 2048);
+        assert_eq!(cfg.ple_conv_kernel_size, 4);
+        assert_eq!(cfg.ple_ngram_n, 3);
+        assert_eq!(cfg.heads_per_ngram, 8);
+        assert_eq!(cfg.ngram_vocab_size_base, 10_000_000);
+        assert_eq!(cfg.make_ngram_vocab_size_divisible_by, 512);
+        assert_eq!(cfg.ple_seed, 1234);
+        assert_eq!(cfg.split_ngram_parts, 128);
+        assert_eq!(cfg.ple_eos_token_id, 248044);
+        assert!(cfg.linear_output_gate_sigmoid);
+        assert!(cfg.rms_norm_add_one);
+        assert!(cfg.attn_output_gate);
+        assert!(cfg.norm_topk_prob);
+        assert!((cfg.partial_rotary_factor - 0.25).abs() < 1e-12);
+        assert!((cfg.rope_theta - 10_000_000.0).abs() < 1e-6);
+        assert_eq!(cfg.indexer_n_heads, 4);
+        assert_eq!(cfg.indexer_kv_heads, 1);
+        assert_eq!(cfg.indexer_head_dim, 128);
+        assert_eq!(cfg.indexer_budget, 2048);
+        assert_eq!(cfg.indexer_compress_ratio, 4);
+        assert_eq!(cfg.qsa_micro_block_size, 4);
+        assert_eq!(cfg.layer_types[0], LayerKind::LinearAttention);
+        assert_eq!(cfg.layer_types[3], LayerKind::QsaSparseAttention);
+        assert_eq!(cfg.layer_types[7], LayerKind::QsaSparseAttention);
+        assert_eq!(cfg.num_nextn_predict_layers, 1);
+        assert_eq!(cfg.num_shared_experts, 1);
+        assert_eq!(cfg.moe_shared_expert_intermediate_size, 512);
+        assert_eq!(
+            cfg.rope_scaling,
+            RopeScaling::Mrope {
+                mrope_section: [11, 11, 10],
+                mrope_interleaved: true,
+            }
+        );
+        assert!(matches!(
+            cfg.pre_quant,
+            Some(PreQuantFormat::CompressedTensors {
+                bits: 4,
+                group_size: 32,
+                sym: true,
+                ..
+            })
+        ));
+        let vc = cfg.vision_config.as_ref().expect("vision_config parsed");
+        assert_eq!(vc.image_token_id, Some(248056));
+        assert_eq!(vc.vision_start_token_id, Some(248053));
+        assert_eq!(vc.vision_end_token_id, Some(248054));
+        assert_eq!(vc.image_mean, [0.5, 0.5, 0.5]);
+        assert_eq!(vc.image_std, [0.5, 0.5, 0.5]);
+        assert!((vc.vision_rope_theta - 10_000.0).abs() < 1e-9);
+        assert!(vc.align_corners_pos_embed);
+
+        // Verify `from_model_dir` merges `generation_config.json` EOS IDs without mutating `ple_eos_token_id`,
+        // and overrides `vision_config.image_mean` / `image_std` from `preprocessor_config.json`.
+        let dir = std::env::temp_dir().join(format!("velta_qwen4_cfg_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), real_qwen4_json).unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"bos_token_id": 248044, "eos_token_id": [248046, 248044]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"image_mean": [0.4, 0.5, 0.6], "image_std": [0.25, 0.5, 0.75]}"#,
+        )
+        .unwrap();
+
+        let dir_cfg = ModelConfig::from_model_dir(&dir).unwrap();
+        assert_eq!(dir_cfg.ple_eos_token_id, 248044);
+        assert_eq!(dir_cfg.eos_token_ids, vec![248044, 248046]);
+        let dir_vc = dir_cfg.vision_config.as_ref().unwrap();
+        assert_eq!(dir_vc.image_mean, [0.4, 0.5, 0.6]);
+        assert_eq!(dir_vc.image_std, [0.25, 0.5, 0.75]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

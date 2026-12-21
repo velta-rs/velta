@@ -289,17 +289,47 @@ pub fn decode_data_url(url: &str) -> InferResult<DecodedImage> {
 }
 
 /// Aspect-ratio-preserving smart resize to multiples of `patch_size * spatial_merge_size`,
-/// CLIP RGB normalization, and spatial-merge-block patch extraction `[num_patches, 3 * P * P]`.
+/// CLIP RGB normalization (`DEFAULT_IMAGE_MEAN` / `DEFAULT_IMAGE_STD`), and spatial-merge-block
+/// patch extraction `[num_patches, 3 * P * P]`.
 pub fn preprocess_patches(
     img: &DecodedImage,
     patch_size: usize,
     spatial_merge_size: usize,
     max_side: usize,
 ) -> InferResult<PreprocessedImage> {
+    preprocess_patches_with_norm(
+        img,
+        patch_size,
+        spatial_merge_size,
+        max_side,
+        DEFAULT_IMAGE_MEAN,
+        DEFAULT_IMAGE_STD,
+    )
+}
+
+/// Aspect-ratio-preserving smart resize to multiples of `patch_size * spatial_merge_size`,
+/// RGB normalization with explicit `(mean, std)` (e.g. `[0.5, 0.5, 0.5]` for Qwen4-VL or CLIP
+/// defaults for Qwen2.5/3.5-VL), and spatial-merge-block patch extraction `[num_patches, 3 * P * P]`.
+pub fn preprocess_patches_with_norm(
+    img: &DecodedImage,
+    patch_size: usize,
+    spatial_merge_size: usize,
+    max_side: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> InferResult<PreprocessedImage> {
     if patch_size == 0 || spatial_merge_size == 0 {
         return Err(InferError::Config(format!(
             "invalid patch_size={patch_size} or spatial_merge_size={spatial_merge_size}"
         )));
+    }
+    for c in 0..3 {
+        if !mean[c].is_finite() || !std[c].is_finite() || std[c] <= 0.0 {
+            return Err(InferError::Config(format!(
+                "invalid vision normalization at channel {c}: mean={}, std={}",
+                mean[c], std[c]
+            )));
+        }
     }
     validate_dimensions(img.width, img.height)?;
     let expected_rgb = img.width * img.height * 3;
@@ -369,7 +399,7 @@ pub fn preprocess_patches(
                 let bot =
                     (img.rgb[i10 + c] as f32) * (1.0 - wx) + (img.rgb[i11 + c] as f32) * wx;
                 let val = (top * (1.0 - wy) + bot * wy) / 255.0;
-                norm_rgb[dst + c] = (val - DEFAULT_IMAGE_MEAN[c]) / DEFAULT_IMAGE_STD[c];
+                norm_rgb[dst + c] = (val - mean[c]) / std[c];
             }
         }
     }
@@ -528,6 +558,11 @@ impl VisionNorm {
             return Err(InferError::Shape("VisionNorm LayerNorm received 0D tensor".into()));
         }
         let d = *sh.last().unwrap();
+        if d == 0 {
+            return Err(InferError::Shape(
+                "VisionNorm LayerNorm received zero-width last dimension".into(),
+            ));
+        }
         if self.weight_f32.len() != d || bias.len() != d {
             return Err(InferError::Shape(format!(
                 "VisionNorm LayerNorm dim mismatch: x_last={d}, w={}, b={}",
@@ -626,7 +661,9 @@ impl VisionEncoder {
             )));
         }
         let head_dim = vcfg.hidden_size / vcfg.num_heads;
-        let eps = config.rms_norm_eps;
+        // `Qwen4MoeVisionBlock` and `Qwen4MoeVisionPatchMerger` use fixed `nn.LayerNorm(..., eps=1e-6)`
+        // (`ref_hf_modeling_qwen4_moe.py:1819, 1930-1931`), independent of LLM `rms_norm_eps`.
+        let eps = 1e-6;
 
         // Patch embedding projection supports 2D `[H, patch_dim]`, 4D Conv2d `[H, C, P, P]`,
         // or 5D Conv3d `[H, C, T, P, P]` flattened cleanly to 2D `[H, in_dim]`.
@@ -833,11 +870,13 @@ impl VisionEncoder {
         backend: &dyn OpBackend,
         img: &DecodedImage,
     ) -> InferResult<(BackendTensor, (usize, usize, usize))> {
-        let prep = preprocess_patches(
+        let prep = preprocess_patches_with_norm(
             img,
             self.config.patch_size,
             self.config.spatial_merge_size,
             self.max_side,
+            self.config.image_mean,
+            self.config.image_std,
         )?;
         let embeds = self.encode_preprocessed(backend, &prep)?;
         let grid = prep.merged_grid_thw(self.config.spatial_merge_size);
@@ -895,6 +934,7 @@ impl VisionEncoder {
                 grid_h,
                 grid_w,
                 self.merger.spatial_merge_size,
+                self.config.align_corners_pos_embed,
             )?;
             let pos_dev = backend.upload(&HostTensor::from_f32(
                 vec![num_patches, h],
@@ -904,9 +944,24 @@ impl VisionEncoder {
             hidden = backend.add(&hidden, &pos_dev)?;
         }
 
+        let head_dim = self.config.hidden_size / self.config.num_heads.max(1);
+        let vision_rope = if self.config.vision_rope_theta > 0.0 {
+            Some(build_vision_axial_rope(
+                prep.grid_thw,
+                self.merger.spatial_merge_size,
+                head_dim,
+                self.config.vision_rope_theta,
+            )?)
+        } else {
+            None
+        };
+        let rope_ref = vision_rope
+            .as_ref()
+            .map(|(c, s)| (c.as_slice(), s.as_slice()));
+
         for block in &self.blocks {
             let normed1 = block.norm1.forward(backend, &hidden)?;
-            let attn_out = vision_bidirectional_attn(backend, block, &normed1)?;
+            let attn_out = vision_bidirectional_attn(backend, block, &normed1, rope_ref)?;
             hidden = backend.add(&hidden, &attn_out)?;
 
             let normed2 = block.norm2.forward(backend, &hidden)?;
@@ -923,7 +978,7 @@ impl VisionEncoder {
             hidden = backend.add(&hidden, &mlp_out)?;
         }
 
-        // Spatial PatchMerger: norm -> group `merge*merge` adjacent patches -> fc1 -> GELU -> fc2.
+        // Spatial PatchMerger: norm -> group `merge*merge` adjacent patches -> fc1 -> exact GELU -> fc2.
         let normed_m = self.merger.norm.forward(backend, &hidden)?;
         let merge_sq = self.merger.spatial_merge_size * self.merger.spatial_merge_size;
         if !num_patches.is_multiple_of(merge_sq) {
@@ -937,13 +992,14 @@ impl VisionEncoder {
             &[merged_tokens, merge_sq * self.config.hidden_size],
         )?;
         let m1 = self.merger.fc1.forward(backend, &merged_in)?;
-        let m_act = gelu_tanh(backend, &m1)?;
+        let m_act = gelu_exact(backend, &m1)?;
         self.merger.fc2.forward(backend, &m_act)
     }
 }
 
 /// 2D bilinear interpolation of row-major `[src_side, src_side, H]` learnable `pos_embed` onto
-/// `(grid_h, grid_w)`, followed by `(bh, bw, mh, mw)` spatial-merge-block permutation matching
+/// `(grid_h, grid_w)` (supporting PyTorch `align_corners=True` for Qwen4-VL and `align_corners=False`
+/// for legacy ViTs), followed by `(bh, bw, mh, mw)` spatial-merge-block permutation matching
 /// [`preprocess_patches`] verbatim.
 fn interpolate_and_permute_pos_embed(
     pos_f32: &[f32],
@@ -952,6 +1008,7 @@ fn interpolate_and_permute_pos_embed(
     grid_h: usize,
     grid_w: usize,
     merge: usize,
+    align_corners: bool,
 ) -> InferResult<Vec<f32>> {
     let num_patches = grid_h * grid_w;
     if num_pos == 0 || hidden == 0 || pos_f32.len() != num_pos * hidden {
@@ -968,11 +1025,18 @@ fn interpolate_and_permute_pos_embed(
     if src_side * src_side == num_pos && src_side > 0 {
         let scale_y = (src_side as f64) / (grid_h as f64);
         let scale_x = (src_side as f64) / (grid_w as f64);
+        let max_src = (src_side - 1) as f64;
         for dy in 0..grid_h {
             let sy = if grid_h == src_side {
                 dy as f64
+            } else if align_corners {
+                if grid_h <= 1 {
+                    0.0
+                } else {
+                    ((dy as f64) * max_src / ((grid_h - 1) as f64)).clamp(0.0, max_src)
+                }
             } else {
-                ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (src_side - 1) as f64)
+                ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_src)
             };
             let y0 = sy.floor() as usize;
             let y1 = (y0 + 1).min(src_side - 1);
@@ -980,8 +1044,14 @@ fn interpolate_and_permute_pos_embed(
             for dx in 0..grid_w {
                 let sx = if grid_w == src_side {
                     dx as f64
+                } else if align_corners {
+                    if grid_w <= 1 {
+                        0.0
+                    } else {
+                        ((dx as f64) * max_src / ((grid_w - 1) as f64)).clamp(0.0, max_src)
+                    }
                 } else {
-                    ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (src_side - 1) as f64)
+                    ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_src)
                 };
                 let x0 = sx.floor() as usize;
                 let x1 = (x0 + 1).min(src_side - 1);
@@ -1031,11 +1101,157 @@ fn interpolate_and_permute_pos_embed(
     Ok(out)
 }
 
+/// Precompute 2D axial vision rotary embeddings `(cos, sin)` of shape `[num_patches, head_dim]`
+/// matching `Qwen4MoeVisionRotaryEmbedding` (`half_angles = [h * inv_freq, w * inv_freq]`,
+/// `cos = [cos(half_angles), cos(half_angles)]`, `sin = [sin(half_angles), sin(half_angles)]`)
+/// in `(bh, bw, mh, mw)` spatial-merge-block patch order.
+fn build_vision_axial_rope(
+    grid_thw: (usize, usize, usize),
+    merge: usize,
+    head_dim: usize,
+    theta: f64,
+) -> InferResult<(Vec<f32>, Vec<f32>)> {
+    let (grid_t, grid_h, grid_w) = grid_thw;
+    let num_patches = grid_t
+        .checked_mul(grid_h)
+        .and_then(|v| v.checked_mul(grid_w))
+        .ok_or_else(|| InferError::Shape("vision axial RoPE grid_thw overflow".into()))?;
+    if head_dim < 4 || !head_dim.is_multiple_of(4) {
+        return Err(InferError::Config(format!(
+            "2D axial vision RoPE requires head_dim >= 4 and divisible by 4, got {head_dim}"
+        )));
+    }
+    let spatial_dim = head_dim / 2;
+    let freq_len = spatial_dim / 2;
+    let inv_freq: Vec<f64> = (0..freq_len)
+        .map(|i| 1.0 / theta.powf(((2 * i) as f64) / (spatial_dim as f64)))
+        .collect();
+
+    let m = merge.max(1);
+    let mut coords: Vec<(usize, usize)> = Vec::with_capacity(grid_h * grid_w);
+    if grid_h.is_multiple_of(m) && grid_w.is_multiple_of(m) {
+        let blocks_h = grid_h / m;
+        let blocks_w = grid_w / m;
+        for bh in 0..blocks_h {
+            for bw in 0..blocks_w {
+                for mh in 0..m {
+                    for mw in 0..m {
+                        coords.push((bh * m + mh, bw * m + mw));
+                    }
+                }
+            }
+        }
+    } else {
+        for y in 0..grid_h {
+            for x in 0..grid_w {
+                coords.push((y, x));
+            }
+        }
+    }
+
+    let mut cos = vec![0.0f32; num_patches * head_dim];
+    let mut sin = vec![0.0f32; num_patches * head_dim];
+    for t in 0..grid_t {
+        for (idx, &(h_coord, w_coord)) in coords.iter().enumerate() {
+            let patch_idx = t * coords.len() + idx;
+            let base = patch_idx * head_dim;
+            let hf = h_coord as f64;
+            let wf = w_coord as f64;
+            for (i, &inv_f) in inv_freq.iter().enumerate() {
+                let (sh, ch) = (hf * inv_f).sin_cos();
+                let ch32 = ch as f32;
+                let sh32 = sh as f32;
+                cos[base + i] = ch32;
+                cos[base + spatial_dim + i] = ch32;
+                sin[base + i] = sh32;
+                sin[base + spatial_dim + i] = sh32;
+
+                let (sw, cw) = (wf * inv_f).sin_cos();
+                let cw32 = cw as f32;
+                let sw32 = sw as f32;
+                cos[base + freq_len + i] = cw32;
+                cos[base + spatial_dim + freq_len + i] = cw32;
+                sin[base + freq_len + i] = sw32;
+                sin[base + spatial_dim + freq_len + i] = sw32;
+            }
+        }
+    }
+    Ok((cos, sin))
+}
+
+/// Apply `(q * cos) + (rotate_half(q) * sin)` and `(k * cos) + (rotate_half(k) * sin)` in-place
+/// for Qwen4-VL 2D axial vision RoPE (`q`, `k` layout `[n, num_heads * head_dim]`).
+fn apply_vision_axial_rope(
+    q: &mut [f32],
+    k: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    num_heads: usize,
+    head_dim: usize,
+) {
+    let h = num_heads * head_dim;
+    let half = head_dim / 2;
+    for t in 0..n {
+        let cs_base = t * head_dim;
+        for head in 0..num_heads {
+            let base = t * h + head * head_dim;
+            for j in 0..half {
+                let c0 = cos[cs_base + j] as f64;
+                let s0 = sin[cs_base + j] as f64;
+                let c1 = cos[cs_base + half + j] as f64;
+                let s1 = sin[cs_base + half + j] as f64;
+
+                let q0 = q[base + j] as f64;
+                let q1 = q[base + half + j] as f64;
+                q[base + j] = (q0 * c0 - q1 * s0) as f32;
+                q[base + half + j] = (q1 * c1 + q0 * s1) as f32;
+
+                let k0 = k[base + j] as f64;
+                let k1 = k[base + half + j] as f64;
+                k[base + j] = (k0 * c0 - k1 * s0) as f32;
+                k[base + half + j] = (k1 * c1 + k0 * s1) as f32;
+            }
+        }
+    }
+}
+
 fn has_linear(loader: &SafetensorsLoader, base: &str) -> bool {
     loader.contains(&format!("{base}.weight"))
         || loader.contains(&format!("{base}.qweight"))
         || loader.contains(&format!("{base}.weight_packed"))
         || loader.contains(&format!("{base}.blocks"))
+}
+
+/// Abramowitz & Stegun `7.1.26` rational approximation to `erf(x)` (max abs error `< 1.5e-7`).
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-ax * ax).exp();
+    sign * y
+}
+
+/// Exact PyTorch `nn.GELU()`: `0.5 * x * (1 + erf(x / sqrt(2)))` (used by `Qwen4MoeVisionPatchMerger`).
+fn gelu_exact(backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendTensor> {
+    let vals = backend.download(x)?.to_f32_vec()?;
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let out: Vec<f32> = vals
+        .into_iter()
+        .map(|v| {
+            let xf = v as f64;
+            (0.5 * xf * (1.0 + erf_approx(xf * inv_sqrt2))) as f32
+        })
+        .collect();
+    backend.upload(&HostTensor::from_f32(
+        x.shape().to_vec(),
+        &out,
+        x.dtype(),
+    )?)
 }
 
 /// Standard PyTorch/HF tanh-approximate GELU: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
@@ -1058,23 +1274,36 @@ fn gelu_tanh(backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendT
 }
 
 /// Non-causal (bidirectional) multi-head self-attention for ViT blocks (`qkv` & `proj` execute
-/// natively on `OpBackend`, while bidirectional softmax runs in exact FP64 accumulation).
+/// natively on `OpBackend`, while optional 2D axial vision RoPE and bidirectional softmax run
+/// in exact FP64 accumulation).
 fn vision_bidirectional_attn(
     backend: &dyn OpBackend,
     block: &VisionBlock,
     x: &BackendTensor,
+    rope: Option<(&[f32], &[f32])>,
 ) -> InferResult<BackendTensor> {
     let n = x.shape()[0];
     let h = block.num_heads * block.head_dim;
     let qkv = block.qkv.forward(backend, x)?;
     let (q_dev, k_dev, v_dev) = backend.split_qkv_columns(&qkv, n, h, h)?;
 
-    let q = backend.download(&q_dev)?.to_f32_vec()?;
-    let k = backend.download(&k_dev)?.to_f32_vec()?;
+    let mut q = backend.download(&q_dev)?.to_f32_vec()?;
+    let mut k = backend.download(&k_dev)?.to_f32_vec()?;
     let v = backend.download(&v_dev)?.to_f32_vec()?;
 
     let d = block.head_dim;
     let nh = block.num_heads;
+    if let Some((cos, sin)) = rope {
+        if cos.len() != n * d || sin.len() != n * d {
+            return Err(InferError::Shape(format!(
+                "vision axial RoPE cos/sin len ({}, {}) != expected n*head_dim ({})",
+                cos.len(),
+                sin.len(),
+                n * d
+            )));
+        }
+        apply_vision_axial_rope(&mut q, &mut k, cos, sin, n, nh, d);
+    }
     let scale = 1.0f64 / (d as f64).sqrt();
     let mut out = vec![0.0f32; n * h];
     let mut scores = vec![0.0f64; n];
@@ -1465,7 +1694,7 @@ mod tests {
                 pos_4x4.push(x as f32);
             }
         }
-        let permuted = interpolate_and_permute_pos_embed(&pos_4x4, 16, 2, 4, 4, 2).unwrap();
+        let permuted = interpolate_and_permute_pos_embed(&pos_4x4, 16, 2, 4, 4, 2, false).unwrap();
         // Block (bh=0, bw=0) => (0,0), (0,1), (1,0), (1,1)
         // Block (bh=0, bw=1) => (0,2), (0,3), (1,2), (1,3)
         // Block (bh=1, bw=0) => (2,0), (2,1), (3,0), (3,1)
@@ -1483,7 +1712,7 @@ mod tests {
 
         // 3. 2D bilinear upsampling 2x2 -> 4x4 preserves corner monotonicity and spatial-merge ordering!
         let pos_2x2 = vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
-        let up = interpolate_and_permute_pos_embed(&pos_2x2, 4, 2, 4, 4, 2).unwrap();
+        let up = interpolate_and_permute_pos_embed(&pos_2x2, 4, 2, 4, 4, 2, false).unwrap();
         assert_eq!(up.len(), 16 * 2);
         // Top-left corner (bh=0, bw=0, mh=0, mw=0) == (0, 0)
         assert_eq!((up[0], up[1]), (0.0, 0.0));
@@ -1499,5 +1728,112 @@ mod tests {
         let gy = b.download(&gelu_tanh(&b, &gx).unwrap()).unwrap().to_f32_vec().unwrap();
         assert!((gy[0] - 0.841_192).abs() < 1e-5, "gelu_tanh(1.0)={}", gy[0]);
         assert!((gy[1] - (-0.158_808)).abs() < 1e-5, "gelu_tanh(-1.0)={}", gy[1]);
+    }
+
+    #[test]
+    fn vision_2d_axial_rope_align_corners_exact_gelu_and_qwen4_norm() {
+        let b = CpuMockBackend::new(DType::F32);
+
+        // 1. 2D axial vision RoPE matches `Qwen4MoeVisionRotaryEmbedding` verbatim
+        // head_dim=8 => spatial_dim=4, freq_len=2, inv_freq=[1.0, 10000^(-2/4)=0.01]
+        let (cos, sin) = build_vision_axial_rope((1, 4, 4), 2, 8, 10_000.0).unwrap();
+        assert_eq!(cos.len(), 16 * 8);
+        assert_eq!(sin.len(), 16 * 8);
+        // Patch 0: (h=0, w=0) => cos=1, sin=0
+        for (&c, &s) in cos.iter().zip(sin.iter()).take(8) {
+            assert!((c - 1.0).abs() < 1e-6);
+            assert!(s.abs() < 1e-6);
+        }
+        // Patch 5: (bh=0, bw=1, mh=0, mw=1) => (h=0, w=3) => half_angles=[0, 0, 3.0, 0.03]
+        let p5 = 5 * 8;
+        let expected_p5_angles = [0.0f64, 0.0, 3.0, 0.03, 0.0, 0.0, 3.0, 0.03];
+        for (d, &ang) in expected_p5_angles.iter().enumerate() {
+            assert!((cos[p5 + d] as f64 - ang.cos()).abs() < 1e-6);
+            assert!((sin[p5 + d] as f64 - ang.sin()).abs() < 1e-6);
+        }
+        // Patch 10: (bh=1, bw=0, mh=1, mw=0) => (h=3, w=0) => half_angles=[3.0, 0.03, 0, 0]
+        let p10 = 10 * 8;
+        let expected_p10_angles = [3.0f64, 0.03, 0.0, 0.0, 3.0, 0.03, 0.0, 0.0];
+        for (d, &ang) in expected_p10_angles.iter().enumerate() {
+            assert!((cos[p10 + d] as f64 - ang.cos()).abs() < 1e-6);
+            assert!((sin[p10 + d] as f64 - ang.sin()).abs() < 1e-6);
+        }
+        // Applying 2D axial RoPE preserves L2 norm and matches `(q * cos) + (rotate_half(q) * sin)`
+        let q_orig: Vec<f32> = (0..16 * 8).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+        let k_orig: Vec<f32> = (0..16 * 8).map(|i| ((i % 11) as f32 - 5.0) * 0.3).collect();
+        let mut q_rot = q_orig.clone();
+        let mut k_rot = k_orig.clone();
+        apply_vision_axial_rope(&mut q_rot, &mut k_rot, &cos, &sin, 16, 1, 8);
+        // Patch 0 (h=0, w=0) stays strictly identical
+        for (&qr, &qo) in q_rot.iter().zip(q_orig.iter()).take(8) {
+            assert!((qr - qo).abs() < 1e-6);
+        }
+        for (&kr, &ko) in k_rot.iter().zip(k_orig.iter()).take(8) {
+            assert!((kr - ko).abs() < 1e-6);
+        }
+        // Every patch preserves L2 norm and matches rotate_half formula
+        for t in 0..16 {
+            let base = t * 8;
+            let n_before: f64 = q_orig[base..base + 8].iter().map(|&x| (x as f64) * (x as f64)).sum();
+            let n_after: f64 = q_rot[base..base + 8].iter().map(|&x| (x as f64) * (x as f64)).sum();
+            assert!((n_before - n_after).abs() < 1e-4, "RoPE norm drift at patch {t}");
+            for j in 0..4 {
+                let ref_lo = (q_orig[base + j] as f64) * (cos[base + j] as f64)
+                    - (q_orig[base + 4 + j] as f64) * (sin[base + j] as f64);
+                let ref_hi = (q_orig[base + 4 + j] as f64) * (cos[base + 4 + j] as f64)
+                    + (q_orig[base + j] as f64) * (sin[base + 4 + j] as f64);
+                assert!((q_rot[base + j] as f64 - ref_lo).abs() < 1e-5);
+                assert!((q_rot[base + 4 + j] as f64 - ref_hi).abs() < 1e-5);
+            }
+        }
+
+        // 2. `align_corners = true` bilinear upsampling 2x2 -> 4x4 produces exact 1/3 & 2/3 interior coords
+        let pos_2x2 = vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+        let up_ac = interpolate_and_permute_pos_embed(&pos_2x2, 4, 2, 4, 4, 2, true).unwrap();
+        // Patch 0: (0, 0) -> (0.0, 0.0)
+        assert!(up_ac[0].abs() < 1e-6 && up_ac[1].abs() < 1e-6);
+        // Patch 1: (dy=0, dx=1) -> (0.0, 1/3)
+        assert!(up_ac[2].abs() < 1e-6 && (up_ac[3] - (1.0 / 3.0)).abs() < 1e-6);
+        // Patch 3: (dy=1, dx=1) -> (1/3, 1/3) (distinct from align_corners=false's 0.25!)
+        assert!((up_ac[6] - (1.0 / 3.0)).abs() < 1e-6 && (up_ac[7] - (1.0 / 3.0)).abs() < 1e-6);
+        // Patch 12: (bh=1, bw=1, mh=0, mw=0 => dy=2, dx=2) -> (2/3, 2/3)
+        assert!((up_ac[24] - (2.0 / 3.0)).abs() < 1e-6 && (up_ac[25] - (2.0 / 3.0)).abs() < 1e-6);
+        // Patch 15: (dy=3, dx=3) -> (1.0, 1.0)
+        assert!((up_ac[30] - 1.0).abs() < 1e-6 && (up_ac[31] - 1.0).abs() < 1e-6);
+
+        // 3. Qwen4 `[0.5, 0.5, 0.5]` normalization maps RGB `[255, 128, 0]` -> `[+1.0, ~+0.00392, -1.0]`
+        let mut rgb = Vec::with_capacity(8 * 8 * 3);
+        for _ in 0..8 * 8 {
+            rgb.extend_from_slice(&[255u8, 128u8, 0u8]);
+        }
+        let img = DecodedImage {
+            width: 8,
+            height: 8,
+            rgb,
+        };
+        let prep = preprocess_patches_with_norm(&img, 4, 2, 64, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+            .unwrap();
+        let pvals = prep.patches.to_f32_vec().unwrap();
+        // Patch 0 CHW layout: plane 0 (R) [0..16], plane 1 (G) [16..32], plane 2 (B) [32..48]
+        assert!((pvals[0] - 1.0).abs() < 1e-5);
+        assert!((pvals[16] - ((128.0 / 255.0 - 0.5) / 0.5)).abs() < 1e-5);
+        assert!((pvals[32] - (-1.0)).abs() < 1e-5);
+
+        // 4. Exact erf-based GELU (`nn.GELU()`) matches analytical values (`< 1e-6`)
+        let gx = b
+            .upload(&HostTensor::from_f32(vec![3], &[0.0, 1.0, -1.0], DType::F32).unwrap())
+            .unwrap();
+        let gy = b
+            .download(&gelu_exact(&b, &gx).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+        assert!(gy[0].abs() < 1e-6);
+        assert!((gy[1] - 0.841_344_7).abs() < 1e-5, "gelu_exact(1.0)={}", gy[1]);
+        assert!(
+            (gy[2] - (-0.158_655_25)).abs() < 1e-5,
+            "gelu_exact(-1.0)={}",
+            gy[2]
+        );
     }
 }

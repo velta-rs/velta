@@ -5,6 +5,7 @@ pub use prefix_cache::{LayerSnapshot, PrefixCache, PrefixCacheStats, PrefixSnaps
 use crate::core::backend::{BackendTensor, OpBackend};
 use crate::core::tensor::{f32_to_f8e4m3fn, f8e4m3fn_to_f32, DType, HostTensor};
 use crate::error::{InferError, InferResult};
+use crate::primitives::ple_qwen4::Qwen4PleState;
 
 /// Default tokens per KV page block (matches CANN 9.2.1 PagedAttention `blockSize = 64`).
 pub const DEFAULT_KV_BLOCK_SIZE: usize = 64;
@@ -852,6 +853,174 @@ impl LayerKvCache {
         }
     }
 
+    /// Gather an arbitrary list of token positions `tok_positions` into contiguous BNSD
+    /// `[1, num_kv_heads, tok_positions.len(), head_dim]` in compute dtype without copying the
+    /// full KV prefix (O(sel_len) for 64K QSA sparse attention on Ascend 910B4).
+    pub fn gather_tokens_bnsd(
+        &self,
+        backend: &dyn OpBackend,
+        tok_positions: &[usize],
+    ) -> InferResult<(BackendTensor, BackendTensor)> {
+        let sel_len = tok_positions.len();
+        if sel_len == 0 {
+            return Err(InferError::Shape(
+                "LayerKvCache::gather_tokens_bnsd called with empty tok_positions".into(),
+            ));
+        }
+        match self {
+            LayerKvCache::Contiguous(kv) => {
+                for &p in tok_positions {
+                    if p >= kv.seq_len {
+                        return Err(InferError::Shape(format!(
+                            "Contiguous KvCache::gather_tokens_bnsd pos {p} >= seq_len ({})",
+                            kv.seq_len
+                        )));
+                    }
+                }
+                let n_kv = kv.num_kv_heads;
+                let max_s = kv.max_seq_len;
+                let d = kv.head_dim;
+                let k_table = backend.reshape(&kv.k, &[n_kv * max_s, d])?;
+                let v_table = backend.reshape(&kv.v, &[n_kv * max_s, d])?;
+                let mut gather_ids = Vec::with_capacity(n_kv * sel_len);
+                for h in 0..n_kv {
+                    let head_base = h * max_s;
+                    for &p in tok_positions {
+                        gather_ids.push((head_base + p) as i64);
+                    }
+                }
+                let ids_dev =
+                    backend.upload(&HostTensor::from_i64(vec![n_kv * sel_len], &gather_ids)?)?;
+                let k_sel =
+                    backend.reshape(&backend.embedding(&k_table, &ids_dev)?, &[1, n_kv, sel_len, d])?;
+                let v_sel =
+                    backend.reshape(&backend.embedding(&v_table, &ids_dev)?, &[1, n_kv, sel_len, d])?;
+                Ok((k_sel, v_sel))
+            }
+            LayerKvCache::Paged(pkv) => {
+                let n_kv = pkv.num_kv_heads;
+                let d = pkv.head_dim;
+                let bs = pkv.block_size;
+                let mut slot_ids = Vec::with_capacity(sel_len);
+                for &p in tok_positions {
+                    if p >= pkv.seq_len {
+                        return Err(InferError::Shape(format!(
+                            "PagedKvCache::gather_tokens_bnsd pos {p} >= seq_len ({})",
+                            pkv.seq_len
+                        )));
+                    }
+                    let logical_blk = p / bs;
+                    let phys_i32 = *pkv.block_table.get(logical_blk).ok_or_else(|| {
+                        InferError::Shape(format!(
+                            "PagedKvCache::gather_tokens_bnsd logical block {logical_blk} out of block_table ({})",
+                            pkv.block_table.len()
+                        ))
+                    })?;
+                    if phys_i32 < 0 || (phys_i32 as usize) >= pkv.pool_blocks {
+                        return Err(InferError::Shape(format!(
+                            "PagedKvCache::gather_tokens_bnsd invalid physical block {phys_i32} (pool_blocks={})",
+                            pkv.pool_blocks
+                        )));
+                    }
+                    slot_ids.push(((phys_i32 as usize) * bs + (p % bs)) as i64);
+                }
+                let total_slots = pkv.pool_blocks * bs;
+                let tok_dim = n_kv * d;
+                let k_table = backend.reshape(&pkv.k_pool, &[total_slots, tok_dim])?;
+                let v_table = backend.reshape(&pkv.v_pool, &[total_slots, tok_dim])?;
+                let ids_dev = backend.upload(&HostTensor::from_i64(vec![sel_len], &slot_ids)?)?;
+                let k_bsnd = backend.reshape(
+                    &backend.embedding(&k_table, &ids_dev)?,
+                    &[1, sel_len, n_kv, d],
+                )?;
+                let v_bsnd = backend.reshape(
+                    &backend.embedding(&v_table, &ids_dev)?,
+                    &[1, sel_len, n_kv, d],
+                )?;
+                Ok((
+                    backend.transpose_bsnd_to_bnsd(&k_bsnd)?,
+                    backend.transpose_bsnd_to_bnsd(&v_bsnd)?,
+                ))
+            }
+            LayerKvCache::QuantizedPaged(qpkv) => {
+                let n_kv = qpkv.num_kv_heads;
+                let d = qpkv.head_dim;
+                let bs = qpkv.block_size;
+                let mut resolved = Vec::with_capacity(sel_len);
+                let mut min_phys = usize::MAX;
+                let mut max_phys = 0usize;
+                for &p in tok_positions {
+                    if p >= qpkv.seq_len {
+                        return Err(InferError::Shape(format!(
+                            "QuantizedPagedKvCache::gather_tokens_bnsd pos {p} >= seq_len ({})",
+                            qpkv.seq_len
+                        )));
+                    }
+                    let logical_blk = p / bs;
+                    let phys_i32 = *qpkv.block_table.get(logical_blk).ok_or_else(|| {
+                        InferError::Shape(format!(
+                            "QuantizedPagedKvCache::gather_tokens_bnsd logical block {logical_blk} out of block_table ({})",
+                            qpkv.block_table.len()
+                        ))
+                    })?;
+                    if phys_i32 < 0 || (phys_i32 as usize) >= qpkv.pool_blocks {
+                        return Err(InferError::Shape(format!(
+                            "QuantizedPagedKvCache::gather_tokens_bnsd invalid physical block {phys_i32} (pool_blocks={})",
+                            qpkv.pool_blocks
+                        )));
+                    }
+                    let phys = phys_i32 as usize;
+                    min_phys = min_phys.min(phys);
+                    max_phys = max_phys.max(phys);
+                    resolved.push((phys, p % bs));
+                }
+                let span_blocks = max_phys - min_phys + 1;
+                let k_slice = backend.slice_dim0(&qpkv.k_pool, min_phys, span_blocks)?;
+                let v_slice = backend.slice_dim0(&qpkv.v_pool, min_phys, span_blocks)?;
+                let ks_slice = backend.slice_dim0(&qpkv.k_scales, min_phys, span_blocks)?;
+                let vs_slice = backend.slice_dim0(&qpkv.v_scales, min_phys, span_blocks)?;
+                let k_raw = backend.download(&k_slice)?.data;
+                let v_raw = backend.download(&v_slice)?.data;
+                let ks_vals = backend.download(&ks_slice)?.to_f32_vec()?;
+                let vs_vals = backend.download(&vs_slice)?.to_f32_vec()?;
+
+                let mut k_bnsd = vec![0.0f32; n_kv * sel_len * d];
+                let mut v_bnsd = vec![0.0f32; n_kv * sel_len * d];
+                let tok_elems = n_kv * d;
+                for (out_idx, &(phys, slot)) in resolved.iter().enumerate() {
+                    let base_slot = (phys - min_phys) * bs + slot;
+                    let pool_tok_off = base_slot * tok_elems;
+                    let scale_tok_off = base_slot * n_kv;
+                    for h in 0..n_kv {
+                        let ks = ks_vals[scale_tok_off + h];
+                        let vs = vs_vals[scale_tok_off + h];
+                        let src_h = pool_tok_off + h * d;
+                        let dst_h = (h * sel_len + out_idx) * d;
+                        match qpkv.kv_dtype {
+                            KvCacheDType::F8E4M3 => {
+                                for j in 0..d {
+                                    k_bnsd[dst_h + j] = f8e4m3fn_to_f32(k_raw[src_h + j]) * ks;
+                                    v_bnsd[dst_h + j] = f8e4m3fn_to_f32(v_raw[src_h + j]) * vs;
+                                }
+                            }
+                            KvCacheDType::I8 => {
+                                for j in 0..d {
+                                    k_bnsd[dst_h + j] = ((k_raw[src_h + j] as i8) as f32) * ks;
+                                    v_bnsd[dst_h + j] = ((v_raw[src_h + j] as i8) as f32) * vs;
+                                }
+                            }
+                            KvCacheDType::Compute => unreachable!(),
+                        }
+                    }
+                }
+                let out_shape = vec![1, n_kv, sel_len, d];
+                let k_host = HostTensor::from_f32(out_shape.clone(), &k_bnsd, qpkv.compute_dtype)?;
+                let v_host = HostTensor::from_f32(out_shape, &v_bnsd, qpkv.compute_dtype)?;
+                Ok((backend.upload(&k_host)?, backend.upload(&v_host)?))
+            }
+        }
+    }
+
     pub fn truncate(&mut self, new_seq_len: usize) {
         match self {
             LayerKvCache::Contiguous(kv) => kv.truncate(new_seq_len),
@@ -975,12 +1144,34 @@ impl Mamba2State {
     }
 }
 
-/// State for Qwen Sparse Attention (QSA): backing KV cache plus lightweight micro-block summary keys.
+/// Lightweight host snapshot of a [`QsaState`]'s indexer state (excluding the backing KV cache)
+/// for exact O(1) rollback across `micro_block_size` group boundaries during speculative MTP decode.
+#[derive(Debug, Clone)]
+pub struct QsaIndexerSnapshot {
+    pub indexer_keys: Vec<Vec<f32>>,
+    pub qwen4_compressed_k: Vec<Vec<f32>>,
+    pub qwen4_tail_k: Vec<Vec<f32>>,
+    pub qwen4_tail_cos0: Option<Vec<f32>>,
+    pub qwen4_tail_sin0: Option<Vec<f32>>,
+}
+
+/// State for Qwen Sparse Attention (QSA): backing KV cache plus lightweight micro-block summary
+/// keys (both legacy mean-key mode and Qwen4 `Qwen4MoeTextQSAIndexer` compressed-key + tail state).
 pub struct QsaState {
     pub kv: LayerKvCache,
-    /// Micro-block (`micro_block_size`, default `4`) summary key vectors for sparse block selection.
+    /// Legacy micro-block (`micro_block_size`, default `4`) summary key vectors.
     pub indexer_keys: Vec<Vec<f32>>,
     pub micro_block_size: usize,
+    /// Qwen4 QSA completed compressed key groups (post-`k_layernorm` + group-start partial RoPE, each `[idx_head_dim]`).
+    pub qwen4_compressed_k: Vec<Vec<f32>>,
+    /// Qwen4 QSA incomplete group tail (`0..compress_ratio-1` raw unnormalized `k` vectors).
+    pub qwen4_tail_k: Vec<Vec<f32>>,
+    /// Group-start partial RoPE `cos` saved from the first token of `qwen4_tail_k`.
+    pub qwen4_tail_cos0: Option<Vec<f32>>,
+    /// Group-start partial RoPE `sin` saved from the first token of `qwen4_tail_k`.
+    pub qwen4_tail_sin0: Option<Vec<f32>>,
+    /// Lazily populated host cache of `k_layernorm.weight` (`[idx_head_dim]`) avoiding per-token D2H.
+    pub qwen4_k_norm_w: Option<Vec<f32>>,
 }
 
 impl QsaState {
@@ -994,6 +1185,11 @@ impl QsaState {
             kv,
             indexer_keys: Vec::new(),
             micro_block_size,
+            qwen4_compressed_k: Vec::new(),
+            qwen4_tail_k: Vec::new(),
+            qwen4_tail_cos0: None,
+            qwen4_tail_sin0: None,
+            qwen4_k_norm_w: None,
         })
     }
 
@@ -1001,15 +1197,55 @@ impl QsaState {
         self.indexer_keys.push(summary_key);
     }
 
+    /// Capture lightweight host snapshot of all QSA indexer keys/tails without touching KV HBM.
+    pub fn snapshot_indexer(&self) -> QsaIndexerSnapshot {
+        QsaIndexerSnapshot {
+            indexer_keys: self.indexer_keys.clone(),
+            qwen4_compressed_k: self.qwen4_compressed_k.clone(),
+            qwen4_tail_k: self.qwen4_tail_k.clone(),
+            qwen4_tail_cos0: self.qwen4_tail_cos0.clone(),
+            qwen4_tail_sin0: self.qwen4_tail_sin0.clone(),
+        }
+    }
+
+    /// Restore QSA indexer keys/tails verbatim from a prior [`QsaIndexerSnapshot`].
+    pub fn restore_indexer(&mut self, snap: &QsaIndexerSnapshot) {
+        self.indexer_keys = snap.indexer_keys.clone();
+        self.qwen4_compressed_k = snap.qwen4_compressed_k.clone();
+        self.qwen4_tail_k = snap.qwen4_tail_k.clone();
+        self.qwen4_tail_cos0 = snap.qwen4_tail_cos0.clone();
+        self.qwen4_tail_sin0 = snap.qwen4_tail_sin0.clone();
+    }
+
+    /// Truncate backing KV cache and indexer state to `new_seq_len`.
+    ///
+    /// Note: rolling back across a `micro_block_size` group boundary cannot reconstruct an earlier
+    /// incomplete group's raw `qwen4_tail_k` vectors after that group was already compressed and
+    /// cleared; callers rolling back across group boundaries MUST restore via
+    /// [`QsaState::snapshot_indexer`] / [`QsaState::restore_indexer`].
     pub fn truncate(&mut self, new_seq_len: usize) {
         self.kv.truncate(new_seq_len);
         let keep_blocks = new_seq_len.div_ceil(self.micro_block_size);
         self.indexer_keys.truncate(keep_blocks);
+        let keep_qwen4_groups = new_seq_len / self.micro_block_size;
+        self.qwen4_compressed_k.truncate(keep_qwen4_groups);
+        let keep_tail = new_seq_len % self.micro_block_size;
+        if keep_tail == 0 || self.qwen4_tail_k.len() < keep_tail {
+            self.qwen4_tail_k.clear();
+            self.qwen4_tail_cos0 = None;
+            self.qwen4_tail_sin0 = None;
+        } else if self.qwen4_tail_k.len() > keep_tail {
+            self.qwen4_tail_k.truncate(keep_tail);
+        }
     }
 
     pub fn reset(&mut self, _backend: &dyn OpBackend) -> InferResult<()> {
         self.kv.reset();
         self.indexer_keys.clear();
+        self.qwen4_compressed_k.clear();
+        self.qwen4_tail_k.clear();
+        self.qwen4_tail_cos0 = None;
+        self.qwen4_tail_sin0 = None;
         Ok(())
     }
 }
@@ -1092,6 +1328,8 @@ impl LayerState {
 /// Complete model generation state across all layers.
 pub struct ModelState {
     pub layers: Vec<LayerState>,
+    /// Optional per-layer Qwen4 PLE recurrent N-gram & dilated-conv state (`len == layers.len()`).
+    pub ple_states: Vec<Option<Qwen4PleState>>,
     max_seq_len: usize,
     seq_len: usize,
     /// Multimodal MRoPE position offset (`next_rope_pos = seq_len + rope_delta`):
@@ -1105,13 +1343,30 @@ pub struct ModelState {
 
 impl ModelState {
     pub fn new(layers: Vec<LayerState>, max_seq_len: usize) -> Self {
+        let num_layers = layers.len();
         Self {
             layers,
+            ple_states: vec![None; num_layers],
             max_seq_len,
             seq_len: 0,
             rope_delta: 0,
             token_history: Vec::new(),
         }
+    }
+
+    /// Attach a [`Qwen4PleState`] to layer `layer_idx`.
+    pub fn set_ple_state(&mut self, layer_idx: usize, ple_state: Qwen4PleState) -> InferResult<()> {
+        let len = self.ple_states.len();
+        let slot = self.ple_states.get_mut(layer_idx).ok_or_else(|| {
+            InferError::Runtime(format!("ple_state index {layer_idx} out of bounds ({len})"))
+        })?;
+        *slot = Some(ple_state);
+        Ok(())
+    }
+
+    /// Borrow mutable [`Qwen4PleState`] for layer `layer_idx` if present.
+    pub fn ple_state_mut(&mut self, layer_idx: usize) -> Option<&mut Qwen4PleState> {
+        self.ple_states.get_mut(layer_idx).and_then(Option::as_mut)
     }
 
     pub fn seq_len(&self) -> usize {
@@ -1155,14 +1410,16 @@ impl ModelState {
         self.token_history = tokens;
     }
 
-    /// Returns `true` if every layer supports O(1) rollback (`Kv` or `Empty`).
+    /// Returns `true` if every layer supports O(1) rollback (`Kv` or `Empty`) and no layer holds
+    /// stateful `Qwen4PleState`.
     ///
-    /// `Qsa` returns `false` so speculative MTP rollback falls back to exact `PrefixSnapshot`
-    /// restoration, preserving partial micro-block `indexer_keys` verbatim without corruption.
+    /// `Qsa` and `Qwen4PleState` return `false` so speculative MTP rollback falls back to exact
+    /// `PrefixSnapshot` restoration, preserving partial micro-block keys and PLE conv state verbatim.
     pub fn supports_fast_rollback(&self) -> bool {
         self.layers
             .iter()
             .all(|l| matches!(l, LayerState::Kv(_) | LayerState::Empty))
+            && self.ple_states.iter().all(Option::is_none)
     }
 
     /// O(1) rollback for pure KV / Empty states (used by lossless speculative MTP decode).
@@ -1197,6 +1454,9 @@ impl ModelState {
     pub fn reset(&mut self, backend: &dyn OpBackend) -> InferResult<()> {
         for layer in &mut self.layers {
             layer.reset(backend)?;
+        }
+        for ple in self.ple_states.iter_mut().flatten() {
+            ple.reset();
         }
         self.seq_len = 0;
         self.rope_delta = 0;
@@ -1761,5 +2021,100 @@ mod tests {
 
         let bad_heads = b.zeros(&[1, 3, 2, 4], DType::F32).unwrap();
         assert!(kv.append(&b, &bad_heads, &bad_heads).is_err());
+    }
+
+    #[test]
+    fn gather_tokens_bnsd_exact_across_all_kv_modes_and_qsa_snapshot_rollback() {
+        let b = CpuMockBackend::new(DType::F32);
+        let (n_kv, seq_len, d) = (2usize, 15usize, 4usize);
+        let k_vals: Vec<f32> = (0..seq_len * n_kv * d)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let v_vals: Vec<f32> = (0..seq_len * n_kv * d)
+            .map(|i| ((i as f32) * 0.19).cos())
+            .collect();
+        let k_bsnd = b
+            .upload(&HostTensor::from_f32(vec![1, seq_len, n_kv, d], &k_vals, DType::F32).unwrap())
+            .unwrap();
+        let v_bsnd = b
+            .upload(&HostTensor::from_f32(vec![1, seq_len, n_kv, d], &v_vals, DType::F32).unwrap())
+            .unwrap();
+        let k_bnsd = b.transpose_bsnd_to_bnsd(&k_bsnd).unwrap();
+        let v_bnsd = b.transpose_bsnd_to_bnsd(&v_bsnd).unwrap();
+
+        let mut kv_c = LayerKvCache::new(&b, n_kv, 32, d, DType::F32, KvCacheMode::Contiguous).unwrap();
+        let mut kv_p = LayerKvCache::new(&b, n_kv, 32, d, DType::F32, KvCacheMode::Paged { block_size: 4 }).unwrap();
+        let mut kv_q = LayerKvCache::new(
+            &b,
+            n_kv,
+            32,
+            d,
+            DType::F32,
+            KvCacheMode::QuantizedPaged {
+                block_size: 4,
+                kv_dtype: KvCacheDType::F8E4M3,
+            },
+        )
+        .unwrap();
+
+        if let LayerKvCache::Contiguous(ref mut c) = kv_c {
+            c.append(&b, &k_bnsd, &v_bnsd).unwrap();
+        }
+        if let LayerKvCache::Paged(ref mut p) = kv_p {
+            p.append_bsnd(&b, &k_bsnd, &v_bsnd).unwrap();
+        }
+        if let LayerKvCache::QuantizedPaged(ref mut q) = kv_q {
+            q.append_bsnd(&b, &k_bsnd, &v_bsnd).unwrap();
+        }
+
+        let sel = [0usize, 3, 4, 7, 11, 14];
+        let (kc, vc) = kv_c.gather_tokens_bnsd(&b, &sel).unwrap();
+        let (kp, vp) = kv_p.gather_tokens_bnsd(&b, &sel).unwrap();
+        let (kq, vq) = kv_q.gather_tokens_bnsd(&b, &sel).unwrap();
+        assert_eq!(kc.shape(), &[1, n_kv, sel.len(), d]);
+        assert_eq!(kp.shape(), &[1, n_kv, sel.len(), d]);
+        assert_eq!(kq.shape(), &[1, n_kv, sel.len(), d]);
+
+        let kc_v = b.download(&kc).unwrap().to_f32_vec().unwrap();
+        let kp_v = b.download(&kp).unwrap().to_f32_vec().unwrap();
+        let vc_v = b.download(&vc).unwrap().to_f32_vec().unwrap();
+        let vp_v = b.download(&vp).unwrap().to_f32_vec().unwrap();
+        let kq_v = b.download(&kq).unwrap().to_f32_vec().unwrap();
+        let vq_v = b.download(&vq).unwrap().to_f32_vec().unwrap();
+
+        assert_eq!(kc_v, kp_v, "Contiguous vs Paged gather K must be bit-exact");
+        assert_eq!(vc_v, vp_v, "Contiguous vs Paged gather V must be bit-exact");
+        assert!(
+            kc_v.iter().zip(kq_v.iter()).all(|(a, b)| (a - b).abs() < 0.08),
+            "QuantizedPaged FP8 gather K diverged"
+        );
+        assert!(
+            vc_v.iter().zip(vq_v.iter()).all(|(a, b)| (a - b).abs() < 0.08),
+            "QuantizedPaged FP8 gather V diverged"
+        );
+        // Out-of-bounds & empty positions must cleanly error.
+        assert!(kv_c.gather_tokens_bnsd(&b, &[]).is_err());
+        assert!(kv_p.gather_tokens_bnsd(&b, &[seq_len]).is_err());
+        assert!(kv_q.gather_tokens_bnsd(&b, &[seq_len]).is_err());
+
+        // Verify QsaState snapshot/restore & crossing-boundary truncate safety.
+        let mut qsa = QsaState::new(kv_p, 4).unwrap();
+        qsa.qwen4_tail_k = vec![vec![1.0; 4], vec![2.0; 4], vec![3.0; 4]];
+        qsa.qwen4_tail_cos0 = Some(vec![1.0; 2]);
+        qsa.qwen4_tail_sin0 = Some(vec![0.0; 2]);
+        let snap = qsa.snapshot_indexer();
+        // Simulate crossing compress_ratio=4 boundary (group 0 compressed, tail cleared).
+        qsa.qwen4_compressed_k.push(vec![0.5; 4]);
+        qsa.qwen4_tail_k.clear();
+        qsa.qwen4_tail_cos0 = None;
+        qsa.qwen4_tail_sin0 = None;
+        // Truncate back to 3 without snapshot clears mismatched tail safely; restore_indexer recovers exact 3-elem tail.
+        qsa.truncate(3);
+        assert!(qsa.qwen4_compressed_k.is_empty());
+        assert!(qsa.qwen4_tail_k.is_empty());
+        assert!(qsa.qwen4_tail_cos0.is_none());
+        qsa.restore_indexer(&snap);
+        assert_eq!(qsa.qwen4_tail_k.len(), 3);
+        assert_eq!(qsa.qwen4_tail_cos0.as_deref(), Some(&[1.0f32, 1.0][..]));
     }
 }

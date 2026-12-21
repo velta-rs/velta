@@ -10,12 +10,13 @@ use crate::core::tensor::{DType, HostTensor};
 use crate::error::{InferError, InferResult};
 use crate::primitives::{
     verify_greedy_drafts, ChannelMixer, DepthSchedule, ExpertPlacement, ExternalLookup,
-    GatedDeltaNet, GqaAttention, MtpDraftHead, Relu2Mlp, RmsNorm, RopeScaling as PosRopeScaling,
-    RopeTable, SparseMoe, SpeculativeOutcome, SwiGluMlp, TokenMixer,
+    GatedDeltaNet, GqaAttention, GroupedRmsNorm, HyperConnection, MtpDraftHead, Qwen4MtpDraftHead,
+    Qwen4PleLayer, Qwen4PleState, Relu2Mlp, RmsNorm, RopeScaling as PosRopeScaling, RopeTable,
+    SparseMoe, SpeculativeOutcome, SwiGluMlp, TokenMixer,
 };
 use crate::state::{
     KvCacheMode, LayerKvCache, LayerState, Mamba2State, ModelState, PrefixCache, PrefixSnapshot,
-    QsaState, RecurrentState,
+    QsaIndexerSnapshot, QsaState, RecurrentState,
 };
 use crate::weights::{
     is_encrypted_model_dir, pack_expert_to_pinned, prepare_linear_weight_host,
@@ -196,13 +197,16 @@ impl StaticDecodeHeadGraph {
 }
 
 /// One composable layer in Velta's 7-module unified execution backbone:
-/// supports paired Attn/GDN/QSA/Mamba2/MLA + Dense/SparseMoe layers, optional PLE/Engram
-/// `ExternalLookup`, AND standalone token-mixer-only or channel-mixer-only layers (Nemotron-H).
+/// supports paired Attn/GDN/QSA/Mamba2/MLA + Dense/SparseMoe layers, 4-stream `HyperConnection`,
+/// `Qwen4PleLayer` / legacy `ExternalLookup`, AND standalone token-mixer-only or channel-mixer-only layers.
 pub struct UnifiedLayer {
-    pub input_layernorm: RmsNorm,
+    pub input_layernorm: Option<RmsNorm>,
+    pub attn_hc: Option<HyperConnection>,
+    pub qwen4_ple: Option<Qwen4PleLayer>,
     pub token_mixer: TokenMixer,
     pub external_lookup: Option<ExternalLookup>,
     pub post_attention_layernorm: Option<RmsNorm>,
+    pub mlp_hc: Option<HyperConnection>,
     pub channel_mixer: ChannelMixer,
     pub decode_pre_graph: Option<UnifiedDecodePreGraph>,
     pub decode_mlp_graph: Option<StaticDecodeMlpGraph>,
@@ -214,7 +218,9 @@ pub struct UnifiedModel {
     pub config: ModelConfig,
     pub embed_tokens: BackendTensor,
     pub layers: Vec<UnifiedLayer>,
-    pub norm: RmsNorm,
+    pub norm: Option<RmsNorm>,
+    pub hc_count: usize,
+    pub final_hc_mixer: Option<HyperConnection>,
     pub lm_head: LinearWeight,
     pub rope: RopeTable,
     /// Optional dedicated RoPE table for `TokenMixer::Mla` layers whose decoupled `qk_rope_head_dim`
@@ -222,6 +228,7 @@ pub struct UnifiedModel {
     pub mla_rope: Option<RopeTable>,
     pub schedule: DepthSchedule,
     pub draft_head: Option<MtpDraftHead>,
+    pub qwen4_draft_head: Option<Qwen4MtpDraftHead>,
     pub use_acl_graph: bool,
     pub decode_head_graph: Option<StaticDecodeHeadGraph>,
     pub graph_stats: AclGraphStats,
@@ -280,7 +287,7 @@ impl UnifiedModel {
         let schedule = DepthSchedule::standard(layers.len());
 
         let (decode_head_graph, graph_stats) = if opts.use_acl_graph {
-            capture_unified_decode_graphs(backend, &config, &mut layers, &norm, &lm_head)?
+            capture_unified_decode_graphs(backend, &config, &mut layers, Some(&norm), None, &lm_head)?
         } else {
             (None, count_possible_decode_graphs(&layers))
         };
@@ -289,12 +296,15 @@ impl UnifiedModel {
             config,
             embed_tokens,
             layers,
-            norm,
+            norm: Some(norm),
+            hc_count: 1,
+            final_hc_mixer: None,
             lm_head,
             rope,
             mla_rope,
             schedule,
             draft_head,
+            qwen4_draft_head: None,
             use_acl_graph: opts.use_acl_graph,
             decode_head_graph,
             graph_stats,
@@ -302,6 +312,68 @@ impl UnifiedModel {
             prefill_chunk_size: opts.prefill_chunk_size,
             offload_tracker,
         })
+    }
+
+    /// Assemble a multi-stream `HyperConnection` `UnifiedModel` (real `Qwen4-35B-A3B`) using
+    /// `final_hc_mixer` for final readout and optional 4-stream `Qwen4MtpDraftHead`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_with_hc(
+        config: ModelConfig,
+        embed_tokens: BackendTensor,
+        mut layers: Vec<UnifiedLayer>,
+        final_hc_mixer: HyperConnection,
+        lm_head: LinearWeight,
+        qwen4_draft_head: Option<Qwen4MtpDraftHead>,
+        offload_tracker: Option<MoeOffloadTracker>,
+        backend: &dyn OpBackend,
+        max_seq_len: usize,
+        opts: &LoadOptions,
+    ) -> InferResult<Self> {
+        let effective_max_seq = max_seq_len.min(config.max_position_embeddings).max(64);
+        let rope = build_rope_table(backend, &config, effective_max_seq)?;
+        let schedule = DepthSchedule::standard(layers.len());
+        let hc_count = config.hc_count.max(1);
+        let (decode_head_graph, graph_stats) = if opts.use_acl_graph {
+            capture_unified_decode_graphs(
+                backend,
+                &config,
+                &mut layers,
+                None,
+                Some(&final_hc_mixer),
+                &lm_head,
+            )?
+        } else {
+            (None, count_possible_decode_graphs(&layers))
+        };
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm: None,
+            hc_count,
+            final_hc_mixer: Some(final_hc_mixer),
+            lm_head,
+            rope,
+            mla_rope: None,
+            schedule,
+            draft_head: None,
+            qwen4_draft_head,
+            use_acl_graph: opts.use_acl_graph,
+            decode_head_graph,
+            graph_stats,
+            kv_mode: opts.kv_mode(),
+            prefill_chunk_size: opts.prefill_chunk_size,
+            offload_tracker,
+        })
+    }
+
+    pub fn has_draft_head(&self) -> bool {
+        self.draft_head.is_some() || self.qwen4_draft_head.is_some()
+    }
+
+    pub fn has_qwen4_draft_head(&self) -> bool {
+        self.qwen4_draft_head.is_some()
     }
 
     pub fn offload_stats(&self) -> Option<OffloadStats> {
@@ -367,7 +439,33 @@ impl UnifiedModel {
             };
             layer_states.push(st);
         }
-        Ok(ModelState::new(layer_states, max_seq_len))
+        let mut state = ModelState::new(layer_states, max_seq_len);
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(ref ple) = layer.qwen4_ple {
+                state.set_ple_state(i, ple.new_state())?;
+            }
+        }
+        Ok(state)
+    }
+
+    /// Allocate a dedicated QSA state matching `self.qwen4_draft_head` (when Qwen4 MTP is attached).
+    pub fn new_mtp_qsa_state(
+        &self,
+        backend: &dyn OpBackend,
+        max_seq_len: usize,
+    ) -> InferResult<Option<QsaState>> {
+        let Some(ref head) = self.qwen4_draft_head else {
+            return Ok(None);
+        };
+        let kv = LayerKvCache::new(
+            backend,
+            head.attn.attn.num_kv_heads,
+            max_seq_len,
+            head.attn.attn.head_dim,
+            backend.compute_dtype(),
+            KvCacheMode::Contiguous,
+        )?;
+        Ok(Some(QsaState::new(kv, head.attn.micro_block_size)?))
     }
 
     /// Allocate a dedicated KV cache matching `self.draft_head` (if MTP is attached).
@@ -428,8 +526,7 @@ impl UnifiedModel {
         let last_slice = backend.slice_dim0(&hidden, last_len - 1, 1)?;
         // Return an independently owned `[1, H]` buffer (never aliases a graph slot or multi-token slab).
         let last_hidden = copy_owned_tensor(backend, &last_slice)?;
-        let normed = self.norm.forward(backend, &last_hidden)?;
-        let logits = self.lm_head.forward(backend, &normed)?;
+        let logits = self.project_hidden_logits(backend, &last_hidden)?;
         Ok((logits, last_hidden))
     }
 
@@ -475,10 +572,101 @@ impl UnifiedModel {
     ) -> InferResult<BackendTensor> {
         let hidden = self.forward_hidden(backend, &[token_id], state, None, true)?;
         if let Some(ref hg) = self.decode_head_graph {
-            return hg.replay(backend, &hidden, self.config.hidden_size);
+            return hg.replay(backend, &hidden, self.hc_count * self.config.hidden_size);
         }
-        let normed = self.norm.forward(backend, &hidden)?;
-        self.lm_head.forward(backend, &normed)
+        self.project_hidden_logits(backend, &hidden)
+    }
+
+    /// Lossless greedy speculative Multi-Token Prediction for real 4-stream `Qwen4MtpDraftHead`:
+    /// chains `num_draft_tokens` draft steps on `prev_hc_hidden_1_4h` (`[1, hc_count * H]`),
+    /// verifies in one batched target forward pass, and rolls back via lightweight
+    /// `MtpNonKvRollback` + O(1) KV truncation + `QsaIndexerSnapshot` on mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_step_qwen4_mtp(
+        &self,
+        backend: &dyn OpBackend,
+        prev_token_id: u32,
+        prev_hc_hidden: &BackendTensor,
+        num_draft_tokens: usize,
+        state: &mut ModelState,
+        mtp_qsa_state: &mut QsaState,
+    ) -> InferResult<(SpeculativeOutcome, BackendTensor)> {
+        let head = self.qwen4_draft_head.as_ref().ok_or_else(|| {
+            InferError::Runtime("decode_step_qwen4_mtp called without Qwen4MtpDraftHead".into())
+        })?;
+        let pos_before = state.seq_len();
+        let rope_pos_before = state.next_rope_pos();
+        let mtp_pos_before = mtp_qsa_state.kv.seq_len();
+        let rem_state = state.max_seq_len().saturating_sub(pos_before);
+        let rem_rope = self.rope.max_seq_len.saturating_sub(rope_pos_before);
+        let rem_mtp_kv = kv_max_seq_len(&mtp_qsa_state.kv).saturating_sub(mtp_pos_before);
+        if rem_state == 0 || rem_rope == 0 {
+            return Err(InferError::Runtime(format!(
+                "decode_step_qwen4_mtp: sequence limit reached at pos={pos_before}"
+            )));
+        }
+        let k = num_draft_tokens
+            .min(rem_state.saturating_sub(1))
+            .min(rem_mtp_kv)
+            .min(rem_rope.saturating_sub(1));
+        if k == 0 {
+            let h = self.forward_hidden(backend, &[prev_token_id], state, None, false)?;
+            let h_owned = copy_owned_tensor(backend, &h)?;
+            let logits = self.project_hidden_logits(backend, &h_owned)?;
+            let row = backend.download(&logits)?.to_f32_vec()?;
+            return Ok((verify_greedy_drafts(&[], &[row]), h_owned));
+        }
+
+        let non_kv_rollback = MtpNonKvRollback::capture(backend, state)?;
+        let mut mtp_idx_snaps = Vec::with_capacity(k + 1);
+        mtp_idx_snaps.push(mtp_qsa_state.snapshot_indexer());
+
+        let mut drafts = Vec::with_capacity(k);
+        let mut cur_hc = prev_hc_hidden.clone();
+        let mut cur_tok = prev_token_id;
+        for step in 0..k {
+            let id_dev = backend.upload(&HostTensor::from_i64(vec![1], &[cur_tok as i64])?)?;
+            let tok_emb = backend.embedding(&self.embed_tokens, &id_dev)?;
+            let (next_hc, draft_logits) = head.draft_step(
+                backend,
+                &cur_hc,
+                &tok_emb,
+                &self.lm_head,
+                &self.rope,
+                rope_pos_before + step,
+                mtp_qsa_state,
+            )?;
+            let d_tok = backend.argmax_last_token(&draft_logits)?;
+            drafts.push(d_tok);
+            mtp_idx_snaps.push(mtp_qsa_state.snapshot_indexer());
+            cur_hc = next_hc;
+            cur_tok = d_tok;
+        }
+
+        let mut verify_input = Vec::with_capacity(k + 1);
+        verify_input.push(prev_token_id);
+        verify_input.extend_from_slice(&drafts);
+
+        let hidden_all = self.forward_hidden(backend, &verify_input, state, None, false)?;
+        let logits_all = self.project_hidden_logits(backend, &hidden_all)?;
+        let logits_flat = backend.download(&logits_all)?.to_f32_vec()?;
+        let vocab = self.config.vocab_size;
+        let mut target_rows = Vec::with_capacity(k + 1);
+        for r in 0..(k + 1) {
+            target_rows.push(logits_flat[r * vocab..(r + 1) * vocab].to_vec());
+        }
+
+        let outcome = verify_greedy_drafts(&drafts, &target_rows);
+        let accepted = outcome.num_draft_accepted;
+        if accepted < k {
+            non_kv_rollback.restore_and_truncate_kv(backend, state)?;
+            let _ = self.forward_hidden(backend, &verify_input[..1 + accepted], state, None, false)?;
+            mtp_qsa_state.kv.truncate(mtp_pos_before + accepted);
+            mtp_qsa_state.restore_indexer(&mtp_idx_snaps[accepted]);
+        }
+        let row_slice = backend.slice_dim0(&hidden_all, accepted, 1)?;
+        let next_last_hc = copy_owned_tensor(backend, &row_slice)?;
+        Ok((outcome, next_last_hc))
     }
 
     /// Lossless greedy speculative Multi-Token Prediction (`MtpDraftHead`) decode step:
@@ -534,13 +722,10 @@ impl UnifiedModel {
         }
 
         let fast_rollback = state.supports_fast_rollback();
-        let pre_snapshot = if fast_rollback {
+        let pre_rollback = if fast_rollback {
             None
         } else {
-            Some((
-                PrefixSnapshot::capture_from_state(backend, state)?,
-                state.token_history().to_vec(),
-            ))
+            Some(MtpNonKvRollback::capture(backend, state)?)
         };
 
         // 1. Propose `K` speculative draft tokens via chained `MtpDraftHead::draft_step`
@@ -590,9 +775,8 @@ impl UnifiedModel {
             if fast_rollback {
                 let ok = state.truncate_kv_only(confirmed_kv_len);
                 debug_assert!(ok);
-            } else if let Some((snap, prev_hist)) = pre_snapshot {
-                snap.restore_into_state(backend, state)?;
-                state.set_token_history(prev_hist);
+            } else if let Some(rollback) = pre_rollback {
+                rollback.restore_and_truncate_kv(backend, state)?;
                 let _ =
                     self.forward_hidden(backend, &verify_input[..1 + accepted], state, None, false)?;
             }
@@ -621,13 +805,30 @@ impl UnifiedModel {
         copy_owned_tensor(backend, &h)
     }
 
-    /// Project a `[rows, hidden_size]` slice through `final_norm -> lm_head` into `[rows, vocab_size]`.
+    /// Collapse final multi-stream state via `hyper_connection_mixer` (or apply `final_norm`).
+    pub fn apply_final_readout(
+        &self,
+        backend: &dyn OpBackend,
+        hidden_slice: &BackendTensor,
+    ) -> InferResult<BackendTensor> {
+        if let Some(ref mixer) = self.final_hc_mixer {
+            mixer.final_mix(backend, hidden_slice)
+        } else if let Some(ref norm) = self.norm {
+            norm.forward(backend, hidden_slice)
+        } else {
+            Err(InferError::Config(
+                "UnifiedModel has neither final_hc_mixer nor final norm".into(),
+            ))
+        }
+    }
+
+    /// Project a `[rows, H]` (or `[rows, hc*H]` for Qwen4) hidden slice into `[rows, vocab_size]`.
     pub fn project_hidden_logits(
         &self,
         backend: &dyn OpBackend,
         hidden_slice: &BackendTensor,
     ) -> InferResult<BackendTensor> {
-        let normed = self.norm.forward(backend, hidden_slice)?;
+        let normed = self.apply_final_readout(backend, hidden_slice)?;
         self.lm_head.forward(backend, &normed)
     }
 
@@ -640,7 +841,7 @@ impl UnifiedModel {
     ) -> InferResult<ForwardDump> {
         let mut dumps: Vec<(String, HostTensor)> = Vec::with_capacity(self.layers.len() + 3);
         let hidden = self.forward_hidden(backend, token_ids, state, Some(&mut dumps), false)?;
-        let normed = self.norm.forward(backend, &hidden)?;
+        let normed = self.apply_final_readout(backend, &hidden)?;
         let normed_f32 = backend.download(&normed)?.into_dtype(DType::F32)?;
         dumps.push(("final_norm".to_string(), normed_f32));
 
@@ -694,8 +895,8 @@ impl UnifiedModel {
             }
         }
         if self.prefill_chunk_size > 0 && seq_len > self.prefill_chunk_size && dumps.is_none() {
-            let hidden_size = self.config.hidden_size;
-            let out = backend.alloc(&[seq_len, hidden_size], embeds.dtype())?;
+            let out_width = self.hc_count * self.config.hidden_size;
+            let out = backend.alloc(&[seq_len, out_width], embeds.dtype())?;
             let mut offset = 0usize;
             while offset < seq_len {
                 let clen = self.prefill_chunk_size.min(seq_len - offset);
@@ -711,7 +912,7 @@ impl UnifiedModel {
                     None,
                     false,
                 )?;
-                backend.copy_slice(&out, offset * hidden_size, &h_chunk, 0, clen * hidden_size)?;
+                backend.copy_slice(&out, offset * out_width, &h_chunk, 0, clen * out_width)?;
                 offset += clen;
             }
             return Ok(out);
@@ -746,6 +947,22 @@ impl UnifiedModel {
             )));
         }
         let seq_len = esh[0];
+        if let Some(toks) = token_ids {
+            if toks.len() != seq_len {
+                return Err(InferError::Shape(format!(
+                    "forward_last_hidden_with_embeds token_ids len {} != embeds rows {seq_len}",
+                    toks.len()
+                )));
+            }
+        }
+        if let Some(pos) = mrope_pos_ids {
+            if pos.len() != seq_len {
+                return Err(InferError::Shape(format!(
+                    "forward_last_hidden_with_embeds mrope_pos_ids len {} != embeds rows {seq_len}",
+                    pos.len()
+                )));
+            }
+        }
         let chunk_sz = if self.prefill_chunk_size > 0 {
             self.prefill_chunk_size
         } else {
@@ -808,6 +1025,9 @@ impl UnifiedModel {
                 backend.download(&hidden)?.into_dtype(DType::F32)?,
             ));
         }
+        if self.hc_count > 1 {
+            hidden = HyperConnection::widen_streams(backend, &hidden, self.hc_count)?;
+        }
 
         let mrope_interleaved = matches!(
             self.config.rope_scaling,
@@ -833,9 +1053,79 @@ impl UnifiedModel {
         for layer_idx in self.schedule.execution_order() {
             let layer = &self.layers[layer_idx];
 
+            // Qwen4 multi-stream PLE injection (runs BEFORE attn_hyper_connection on `layer.qwen4_ple`)
+            if let (Some(ref ple), Some(toks)) = (&layer.qwen4_ple, token_ids) {
+                if let Some(ple_st) = state.ple_state_mut(layer_idx) {
+                    let ple_delta = ple.forward(backend, &hidden, toks, ple_st)?;
+                    hidden = backend.add(&hidden, &ple_delta)?;
+                }
+            }
+
+            // Case 0: Multi-stream Hyper-Connection layer (`Qwen4-35B-A3B` exact path)
+            if let (Some(ref attn_hc), Some(ref mlp_hc)) = (&layer.attn_hc, &layer.mlp_hc) {
+                let layer_rope = if matches!(layer.token_mixer, TokenMixer::Mla(_)) {
+                    self.mla_rope.as_ref().unwrap_or(&self.rope)
+                } else {
+                    &self.rope
+                };
+                let is_qsa = matches!(layer.token_mixer, TokenMixer::Qsa(_));
+                let effective_mrope = mrope_pos_ids.or(if is_qsa {
+                    uniform_mrope_fallback.as_deref()
+                } else {
+                    None
+                });
+                let mrope_arg = effective_mrope.map(|pos_thw| {
+                    let sec = self
+                        .config
+                        .mrope_section
+                        .filter(|s| 2 * (s[0] + s[1] + s[2]) == layer_rope.rotary_dim)
+                        .unwrap_or_else(|| {
+                            let half = layer_rope.rotary_dim / 2;
+                            let s0 = half / 3;
+                            let s1 = half / 3;
+                            [s0, s1, half - s0 - s1]
+                        });
+                    (pos_thw, sec, mrope_interleaved)
+                });
+                let mixer_start_pos = if is_qsa { kv_pos } else { rope_pos };
+
+                let (mixed_attn_in, inj_attn_opt) = attn_hc.pre_block(backend, &hidden)?;
+                let inj_attn = inj_attn_opt.ok_or_else(|| {
+                    InferError::Config(format!("layer {layer_idx} attn_hc missing block_inject_weight"))
+                })?;
+                let lst = state.layer_mut(layer_idx)?;
+                let mixer_out = layer.token_mixer.forward(
+                    backend,
+                    &mixed_attn_in,
+                    layer_rope,
+                    mixer_start_pos,
+                    mrope_arg,
+                    lst,
+                )?;
+                hidden = attn_hc.combine(backend, &hidden, &mixer_out, &inj_attn)?;
+
+                let (mixed_mlp_in, inj_mlp_opt) = mlp_hc.pre_block(backend, &hidden)?;
+                let inj_mlp = inj_mlp_opt.ok_or_else(|| {
+                    InferError::Config(format!("layer {layer_idx} mlp_hc missing block_inject_weight"))
+                })?;
+                let ffn_out = layer.channel_mixer.forward(backend, &mixed_mlp_in)?;
+                hidden = mlp_hc.combine(backend, &hidden, &ffn_out, &inj_mlp)?;
+
+                if let Some(ref mut d) = dumps {
+                    d.push((
+                        format!("layer.{layer_idx}"),
+                        backend.download(&hidden)?.into_dtype(DType::F32)?,
+                    ));
+                }
+                continue;
+            }
+
             // Case 1: Standalone ChannelMixer-only layer (e.g. Nemotron-H `E` / `-` layer)
             if layer.token_mixer.is_none() && !layer.channel_mixer.is_none() {
-                let normed = layer.input_layernorm.forward(backend, &hidden)?;
+                let iln = layer.input_layernorm.as_ref().ok_or_else(|| {
+                    InferError::Config(format!("layer {layer_idx} missing input_layernorm"))
+                })?;
+                let normed = iln.forward(backend, &hidden)?;
                 let mut ffn_out = layer.channel_mixer.forward(backend, &normed)?;
                 if let (Some(ref ext), Some(toks)) = (&layer.external_lookup, token_ids) {
                     let ext_delta = ext.forward(backend, toks, state.token_history())?;
@@ -913,7 +1203,10 @@ impl UnifiedModel {
                     )?
                 }
                 (mixer, _) => {
-                    let normed_in = layer.input_layernorm.forward(backend, &hidden)?;
+                    let iln = layer.input_layernorm.as_ref().ok_or_else(|| {
+                        InferError::Config(format!("layer {layer_idx} missing input_layernorm"))
+                    })?;
+                    let normed_in = iln.forward(backend, &hidden)?;
                     let lst = state.layer_mut(layer_idx)?;
                     mixer.forward(
                         backend,
@@ -1018,6 +1311,145 @@ fn copy_owned_tensor(backend: &dyn OpBackend, src: &BackendTensor) -> InferResul
     Ok(dst)
 }
 
+enum NonKvLayerRollback {
+    Recurrent {
+        conv: BackendTensor,
+        ssm: BackendTensor,
+        seq_len: usize,
+    },
+    Mamba2 {
+        conv: BackendTensor,
+        ssm: BackendTensor,
+        seq_len: usize,
+    },
+    Qsa {
+        indexer: QsaIndexerSnapshot,
+    },
+    KvOrEmpty,
+}
+
+/// Lightweight speculative MTP rollback snapshot: copies ONLY tiny non-KV states
+/// (Recurrent/Mamba2 tensors via on-HBM D2D, host `QsaIndexerSnapshot`s, and `ple_states`)
+/// while truncating every KV cache in O(1) — zero full-KV D2H/H2D per decode step.
+struct MtpNonKvRollback {
+    layers: Vec<NonKvLayerRollback>,
+    ple_states: Vec<Option<Qwen4PleState>>,
+    seq_len: usize,
+    rope_delta: isize,
+    token_history: Vec<u32>,
+}
+
+impl MtpNonKvRollback {
+    fn capture(backend: &dyn OpBackend, state: &ModelState) -> InferResult<Self> {
+        let mut layers = Vec::with_capacity(state.layers.len());
+        for layer in &state.layers {
+            match layer {
+                LayerState::Recurrent(rec) => {
+                    layers.push(NonKvLayerRollback::Recurrent {
+                        conv: copy_owned_tensor(backend, &rec.conv_state)?,
+                        ssm: copy_owned_tensor(backend, &rec.ssm_state)?,
+                        seq_len: rec.seq_len,
+                    });
+                }
+                LayerState::Mamba2(m2) => {
+                    layers.push(NonKvLayerRollback::Mamba2 {
+                        conv: copy_owned_tensor(backend, &m2.conv_state)?,
+                        ssm: copy_owned_tensor(backend, &m2.ssm_state)?,
+                        seq_len: m2.seq_len,
+                    });
+                }
+                LayerState::Qsa(qsa) => {
+                    layers.push(NonKvLayerRollback::Qsa {
+                        indexer: qsa.snapshot_indexer(),
+                    });
+                }
+                LayerState::Kv(_) | LayerState::Empty => {
+                    layers.push(NonKvLayerRollback::KvOrEmpty);
+                }
+            }
+        }
+        Ok(Self {
+            layers,
+            ple_states: state.ple_states.clone(),
+            seq_len: state.seq_len(),
+            rope_delta: state.rope_delta(),
+            token_history: state.token_history().to_vec(),
+        })
+    }
+
+    fn restore_and_truncate_kv(
+        self,
+        backend: &dyn OpBackend,
+        state: &mut ModelState,
+    ) -> InferResult<()> {
+        if self.layers.len() != state.layers.len() {
+            return Err(InferError::Runtime(format!(
+                "MtpNonKvRollback layer count {} != state layers {}",
+                self.layers.len(),
+                state.layers.len()
+            )));
+        }
+        let target_pos = self.seq_len;
+        let mut copied_device_state = false;
+        for (saved, dst) in self.layers.iter().zip(state.layers.iter_mut()) {
+            match (saved, dst) {
+                (
+                    NonKvLayerRollback::Recurrent { conv, ssm, seq_len },
+                    LayerState::Recurrent(rec),
+                ) => {
+                    let ce = conv.num_elems();
+                    if ce > 0 {
+                        backend.copy_slice(&rec.conv_state, 0, conv, 0, ce)?;
+                    }
+                    let se = ssm.num_elems();
+                    if se > 0 {
+                        backend.copy_slice(&rec.ssm_state, 0, ssm, 0, se)?;
+                    }
+                    rec.seq_len = *seq_len;
+                    copied_device_state = true;
+                }
+                (
+                    NonKvLayerRollback::Mamba2 { conv, ssm, seq_len },
+                    LayerState::Mamba2(m2),
+                ) => {
+                    let ce = conv.num_elems();
+                    if ce > 0 {
+                        backend.copy_slice(&m2.conv_state, 0, conv, 0, ce)?;
+                    }
+                    let se = ssm.num_elems();
+                    if se > 0 {
+                        backend.copy_slice(&m2.ssm_state, 0, ssm, 0, se)?;
+                    }
+                    m2.seq_len = *seq_len;
+                    copied_device_state = true;
+                }
+                (NonKvLayerRollback::Qsa { indexer }, LayerState::Qsa(qsa)) => {
+                    qsa.kv.truncate(target_pos);
+                    qsa.restore_indexer(indexer);
+                }
+                (NonKvLayerRollback::KvOrEmpty, LayerState::Kv(kv)) => {
+                    kv.truncate(target_pos);
+                }
+                (NonKvLayerRollback::KvOrEmpty, LayerState::Empty) => {}
+                _ => {
+                    return Err(InferError::Runtime(
+                        "MtpNonKvRollback layer kind mismatch".into(),
+                    ));
+                }
+            }
+        }
+        if copied_device_state {
+            // Ensure async on-HBM D2D restores finish before temporary backup buffers drop.
+            backend.sync()?;
+        }
+        state.ple_states = self.ple_states;
+        state.set_seq_len(target_pos);
+        state.set_rope_delta(self.rope_delta);
+        state.set_token_history(self.token_history);
+        Ok(())
+    }
+}
+
 /// Build `RopeTable` honoring `config.rope_scaling` (None / Linear / YaRN including `mscale` & `mscale_all_dim`).
 pub(crate) fn build_rope_table(
     backend: &dyn OpBackend,
@@ -1086,10 +1518,15 @@ fn count_possible_decode_graphs(layers: &[UnifiedLayer]) -> AclGraphStats {
         ..Default::default()
     };
     for layer in layers {
-        if matches!(
-            layer.token_mixer,
-            TokenMixer::Gqa(_) | TokenMixer::GatedDeltaNet(_)
-        ) {
+        if layer.attn_hc.is_some() {
+            continue;
+        }
+        if layer.input_layernorm.is_some()
+            && matches!(
+                layer.token_mixer,
+                TokenMixer::Gqa(_) | TokenMixer::GatedDeltaNet(_)
+            )
+        {
             stats.pre_total += 1;
         }
         if !layer.token_mixer.is_none()
@@ -1106,7 +1543,8 @@ fn capture_unified_decode_graphs(
     backend: &dyn OpBackend,
     config: &ModelConfig,
     layers: &mut [UnifiedLayer],
-    norm: &RmsNorm,
+    norm: Option<&RmsNorm>,
+    final_hc_mixer: Option<&HyperConnection>,
     lm_head: &LinearWeight,
 ) -> InferResult<(Option<StaticDecodeHeadGraph>, AclGraphStats)> {
     let mut stats = count_possible_decode_graphs(layers);
@@ -1120,38 +1558,42 @@ fn capture_unified_decode_graphs(
 
     // Capture Head FIRST so WorkspaceArena warms up to lm_head peak size before freezing!
     let mut decode_head_graph = None;
-    if let Some(hg) =
-        capture_decode_head_graph(backend, norm, lm_head, config.hidden_size, config.vocab_size)?
-    {
+    if let Some(hg) = capture_decode_head_graph(
+        backend,
+        norm,
+        final_hc_mixer,
+        lm_head,
+        config.hc_count.max(1) * config.hidden_size,
+        config.vocab_size,
+    )? {
         decode_head_graph = Some(hg);
         stats.head_captured = 1;
     }
 
     for layer in layers.iter_mut() {
-        match &layer.token_mixer {
-            TokenMixer::Gqa(attn) => {
-                if let Some(pg) = capture_layer_decode_attn_pre_graph(
-                    backend,
-                    &layer.input_layernorm,
-                    attn,
-                    config.hidden_size,
-                )? {
-                    layer.decode_pre_graph = Some(UnifiedDecodePreGraph::FullAttn(pg));
-                    stats.pre_captured += 1;
+        if layer.attn_hc.is_some() {
+            continue;
+        }
+        if let Some(ref iln) = layer.input_layernorm {
+            match &layer.token_mixer {
+                TokenMixer::Gqa(attn) => {
+                    if let Some(pg) =
+                        capture_layer_decode_attn_pre_graph(backend, iln, attn, config.hidden_size)?
+                    {
+                        layer.decode_pre_graph = Some(UnifiedDecodePreGraph::FullAttn(pg));
+                        stats.pre_captured += 1;
+                    }
                 }
-            }
-            TokenMixer::GatedDeltaNet(gdn) => {
-                if let Some(pg) = capture_layer_decode_gdn_pre_graph(
-                    backend,
-                    &layer.input_layernorm,
-                    gdn,
-                    config.hidden_size,
-                )? {
-                    layer.decode_pre_graph = Some(UnifiedDecodePreGraph::LinearAttn(pg));
-                    stats.pre_captured += 1;
+                TokenMixer::GatedDeltaNet(gdn) => {
+                    if let Some(pg) =
+                        capture_layer_decode_gdn_pre_graph(backend, iln, gdn, config.hidden_size)?
+                    {
+                        layer.decode_pre_graph = Some(UnifiedDecodePreGraph::LinearAttn(pg));
+                        stats.pre_captured += 1;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         if !layer.token_mixer.is_none() {
             if let (Some(ref post_norm), ChannelMixer::Dense(ref mlp)) =
@@ -1325,25 +1767,35 @@ fn capture_layer_decode_mlp_graph(
 
 fn capture_decode_head_graph(
     backend: &dyn OpBackend,
-    final_norm: &RmsNorm,
+    final_norm: Option<&RmsNorm>,
+    final_hc_mixer: Option<&HyperConnection>,
     lm_head: &LinearWeight,
-    hidden_size: usize,
+    in_dim: usize,
     vocab_size: usize,
 ) -> InferResult<Option<StaticDecodeHeadGraph>> {
     let dt = backend.compute_dtype();
-    let in_hidden = backend.zeros(&[1, hidden_size], dt)?;
+    let in_hidden = backend.zeros(&[1, in_dim], dt)?;
     let out_logits = backend.alloc(&[1, vocab_size], dt)?;
 
+    let run_head = |x: &BackendTensor| -> InferResult<BackendTensor> {
+        let normed = if let Some(hc) = final_hc_mixer {
+            hc.final_mix(backend, x)?
+        } else if let Some(n) = final_norm {
+            n.forward(backend, x)?
+        } else {
+            return Err(InferError::Config("missing final readout for head graph".into()));
+        };
+        lm_head.forward(backend, &normed)
+    };
+
     {
-        let normed = final_norm.forward(backend, &in_hidden)?;
-        let logits = lm_head.forward(backend, &normed)?;
+        let logits = run_head(&in_hidden)?;
         backend.copy_slice(&out_logits, 0, &logits, 0, vocab_size)?;
         backend.sync()?;
     }
 
     let mut body = || -> InferResult<()> {
-        let normed = final_norm.forward(backend, &in_hidden)?;
-        let logits = lm_head.forward(backend, &normed)?;
+        let logits = run_head(&in_hidden)?;
         backend.copy_slice(&out_logits, 0, &logits, 0, vocab_size)?;
         Ok(())
     };
@@ -1444,6 +1896,63 @@ pub(crate) fn load_embed_and_lm_head(
     };
 
     Ok((embed_tokens, lm_head))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_hyper_connection(
+    loader: &mut SafetensorsLoader,
+    base: &str,
+    config: &ModelConfig,
+    use_combine: bool,
+    backend: &dyn OpBackend,
+    quant_cfg: &QuantConfig,
+    pre_quant: Option<&PreQuantFormat>,
+    mut cache: Option<&mut QuantCacheSession>,
+) -> InferResult<HyperConnection> {
+    let hc_norm_host = loader.read_tensor_owned(&format!("{base}.hc_norm.weight"))?;
+    let hc_norm = GroupedRmsNorm::from_host(
+        backend,
+        &hc_norm_host,
+        config.hidden_size,
+        config.rms_norm_eps,
+        true,
+    )?;
+    let input_mix_weight_down = load_linear(
+        loader,
+        &format!("{base}.input_mix_weight_down"),
+        backend,
+        quant_cfg,
+        pre_quant,
+        cache.as_deref_mut(),
+    )?;
+    let input_mix_weight_up = load_linear(
+        loader,
+        &format!("{base}.input_mix_weight_up"),
+        backend,
+        quant_cfg,
+        pre_quant,
+        cache.as_deref_mut(),
+    )?;
+    let block_inject_weight = if use_combine {
+        Some(load_linear(
+            loader,
+            &format!("{base}.block_inject_weight"),
+            backend,
+            quant_cfg,
+            pre_quant,
+            cache,
+        )?)
+    } else {
+        None
+    };
+    Ok(HyperConnection {
+        hc_count: config.hc_count,
+        hidden_size: config.hidden_size,
+        hc_norm,
+        input_mix_weight_down,
+        input_mix_weight_up,
+        block_inject_weight,
+    })
 }
 
 pub(crate) fn load_rms_norm(
@@ -1852,6 +2361,7 @@ pub(crate) fn load_gated_delta_net(
         head_k_dim: config.linear_key_head_dim,
         head_v_dim: config.linear_value_head_dim,
         conv_kernel_size: config.linear_conv_kernel_dim,
+        output_gate_sigmoid: config.linear_output_gate_sigmoid,
     })
 }
 
@@ -1896,6 +2406,92 @@ pub(crate) fn load_sparse_moe(
     };
 
     let mut experts = Vec::with_capacity(config.num_experts);
+    let fused_gu_key = format!("{mlp_base}.experts.gate_up_proj");
+    let fused_dn_key = format!("{mlp_base}.experts.down_proj");
+    if loader.contains(&fused_gu_key)
+        && loader.contains(&fused_dn_key)
+        && !has_linear_tensor(loader, &format!("{mlp_base}.experts.0.gate_proj"))
+    {
+        // Official 3D fused experts (`gate_up_proj [E, 2*I, H]`, `down_proj [E, H, I]`, BF16/FP16/F32)
+        let gu_all = loader.read_tensor_owned(&fused_gu_key)?;
+        let dn_all = loader.read_tensor_owned(&fused_dn_key)?;
+        if gu_all.shape.len() != 3 || dn_all.shape.len() != 3 {
+            return Err(InferError::Shape(format!(
+                "fused experts require 3D tensors, got gate_up_proj={:?}, down_proj={:?}",
+                gu_all.shape, dn_all.shape
+            )));
+        }
+        let (gu_e, gu_rows, gu_cols) = (gu_all.shape[0], gu_all.shape[1], gu_all.shape[2]);
+        let (dn_e, dn_rows, dn_cols) = (dn_all.shape[0], dn_all.shape[1], dn_all.shape[2]);
+        let inter = gu_rows / 2;
+        if gu_e != config.num_experts
+            || dn_e != config.num_experts
+            || !gu_rows.is_multiple_of(2)
+            || inter == 0
+            || dn_cols != inter
+            || gu_cols != dn_rows
+        {
+            return Err(InferError::Shape(format!(
+                "fused experts shape mismatch: gate_up_proj={:?}, down_proj={:?}, num_experts={}",
+                gu_all.shape, dn_all.shape, config.num_experts
+            )));
+        }
+        for e in 0..config.num_experts {
+            let gu_e_host = gu_all.slice_dim0(e, 1)?;
+            let gu_2d = HostTensor::from_raw(vec![gu_rows, gu_cols], gu_e_host.dtype, gu_e_host.data)?;
+            let gate_2d = gu_2d.slice_dim0(0, inter)?;
+            let up_2d = gu_2d.slice_dim0(inter, inter)?;
+            let dn_e_host = dn_all.slice_dim0(e, 1)?;
+            let down_2d = HostTensor::from_raw(vec![dn_rows, dn_cols], dn_e_host.dtype, dn_e_host.data)?;
+            let gate_h = prepare_linear_weight_host(
+                &format!("{mlp_base}.experts.{e}.gate_proj.weight"),
+                &gate_2d,
+                None,
+                compute_dtype,
+                quant_cfg,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let up_h = prepare_linear_weight_host(
+                &format!("{mlp_base}.experts.{e}.up_proj.weight"),
+                &up_2d,
+                None,
+                compute_dtype,
+                quant_cfg,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let down_h = prepare_linear_weight_host(
+                &format!("{mlp_base}.experts.{e}.down_proj.weight"),
+                &down_2d,
+                None,
+                compute_dtype,
+                quant_cfg,
+                cache.as_deref_mut(),
+            )?
+            .normalize_for_backend(backend)?;
+            let exp_bytes = gate_h
+                .aligned_byte_len()
+                .saturating_add(up_h.aligned_byte_len())
+                .saturating_add(down_h.aligned_byte_len());
+            acct.total_experts += 1;
+            if acct.used_expert_hbm_bytes.saturating_add(exp_bytes) <= layer_cum_budget {
+                let mlp = SwiGluMlp {
+                    gate_proj: gate_h.upload_to_hbm(backend)?,
+                    up_proj: up_h.upload_to_hbm(backend)?,
+                    down_proj: down_h.upload_to_hbm(backend)?,
+                };
+                acct.used_expert_hbm_bytes = acct.used_expert_hbm_bytes.saturating_add(exp_bytes);
+                acct.hbm_resident_experts += 1;
+                experts.push(ExpertPlacement::Resident(mlp));
+            } else {
+                let pinned = pack_expert_to_pinned(backend, gate_h, up_h, down_h)?;
+                acct.pinned_ram_bytes = acct.pinned_ram_bytes.saturating_add(pinned.total_bytes());
+                acct.offloaded_experts += 1;
+                experts.push(ExpertPlacement::Offloaded(Box::new(pinned)));
+            }
+        }
+    } else {
     for e in 0..config.num_experts {
         let ep = format!("{mlp_base}.experts.{e}.");
         let has_gate = has_linear_tensor(loader, &format!("{ep}gate_proj"));
@@ -1980,6 +2576,7 @@ pub(crate) fn load_sparse_moe(
                 down_proj: down_h.upload_to_hbm(backend)?,
             }));
         }
+    }
     }
 
     // Support both singular `shared_expert` (Qwen/DeepSeek) and plural `shared_experts` (Nemotron-H),
@@ -2074,6 +2671,8 @@ pub(crate) fn estimate_non_expert_hbm_bytes(
         if name.contains(".mlp.experts.")
             || name.contains(".mixer.experts.")
             || name.contains(".ple.")
+            || name.starts_with("mtp.")
+            || name.ends_with(".weight_shape")
         {
             continue;
         }
@@ -2219,7 +2818,9 @@ mod tests {
         .unwrap();
 
         let mla_layer = UnifiedLayer {
-            input_layernorm: ones_norm(&b, hidden),
+            input_layernorm: Some(ones_norm(&b, hidden)),
+            attn_hc: None,
+            qwen4_ple: None,
             token_mixer: TokenMixer::Mla(Box::new(MlaAttention {
                 q_a_proj: Some(dense_lin(&b, hidden, q_lora, 10)),
                 q_a_layernorm: Some(ones_norm(&b, q_lora)),
@@ -2237,6 +2838,7 @@ mod tests {
             })),
             external_lookup: None,
             post_attention_layernorm: Some(ones_norm(&b, hidden)),
+            mlp_hc: None,
             channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp {
                 gate_proj: dense_lin(&b, hidden, inter, 15),
                 up_proj: dense_lin(&b, hidden, inter, 16),
@@ -2248,10 +2850,13 @@ mod tests {
 
         // Standalone ChannelMixer-only layer (even if post_attention_layernorm is Some, must NOT count for paired MLP graph!)
         let standalone_mlp_layer = UnifiedLayer {
-            input_layernorm: ones_norm(&b, hidden),
+            input_layernorm: Some(ones_norm(&b, hidden)),
+            attn_hc: None,
+            qwen4_ple: None,
             token_mixer: TokenMixer::None,
             external_lookup: None,
             post_attention_layernorm: Some(ones_norm(&b, hidden)),
+            mlp_hc: None,
             channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp {
                 gate_proj: dense_lin(&b, hidden, inter, 25),
                 up_proj: dense_lin(&b, hidden, inter, 26),

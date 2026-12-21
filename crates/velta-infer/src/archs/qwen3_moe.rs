@@ -185,10 +185,13 @@ impl Qwen3MoeModel {
             };
 
             layers.push(UnifiedLayer {
-                input_layernorm,
+                input_layernorm: Some(input_layernorm),
+                attn_hc: None,
+                qwen4_ple: None,
                 token_mixer: TokenMixer::Gqa(Box::new(attn)),
                 external_lookup: None,
                 post_attention_layernorm: Some(post_attention_layernorm),
+                mlp_hc: None,
                 channel_mixer,
                 decode_pre_graph: None,
                 decode_mlp_graph: None,

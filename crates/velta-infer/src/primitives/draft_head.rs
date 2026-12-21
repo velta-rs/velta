@@ -1,10 +1,11 @@
 use crate::core::backend::{BackendTensor, LinearWeight, OpBackend};
 use crate::error::{InferError, InferResult};
-use crate::primitives::channel_mixer::SwiGluMlp;
+use crate::primitives::channel_mixer::{ChannelMixer, SwiGluMlp};
+use crate::primitives::hyper_conn::HyperConnection;
 use crate::primitives::norm::RmsNorm;
 use crate::primitives::pos_emb::RopeTable;
-use crate::primitives::token_mixer::GqaAttention;
-use crate::state::LayerKvCache;
+use crate::primitives::token_mixer::{GqaAttention, QsaSparseAttention};
+use crate::state::{LayerKvCache, QsaState};
 
 /// Module #6: Native Multi-Token Prediction (`MtpDraftHead`) matching Qwen3.5 / Qwen4 / DeepSeek-V3
 /// `mtp.*` checkpoint weights:
@@ -90,6 +91,116 @@ impl MtpDraftHead {
         let draft_logits = lm_head.forward(backend, &final_h)?;
 
         Ok((new_hidden, draft_logits))
+    }
+}
+
+/// Official Qwen4 Hyper-Connection Multi-Token Prediction draft head (`Qwen4ExpForCausalLMMTP`,
+/// ref `ref_sglang_qwen4_exp_mtp.py:80-123`):
+///
+/// 1. `pre_fc_norm_embedding` (`[H]`, `1+w`) -> `fc_embedding` (`[H, H]`) on `next_token_embed`
+/// 2. Full-width `pre_fc_norm_hidden` (`[hc*H]`, `1+w`, NOT grouped!) -> reshape `[hc, H]` -> `fc_hidden` (`[H, H]`)
+/// 3. Shared residual fusion: `reshape(e [1, H] + h_proj [hc, H], [1, hc*H])`
+/// 4. Single Qwen4 HC decoder block (`attn_hc -> QsaSparseAttention -> combine -> mlp_hc -> ChannelMixer -> combine`)
+/// 5. Final `hyper_connection_mixer` (`use_combine = false`) -> shared `lm_head` -> draft logits `[1, V]`
+#[derive(Clone)]
+pub struct Qwen4MtpDraftHead {
+    pub pre_fc_norm_embedding: RmsNorm,
+    pub pre_fc_norm_hidden: RmsNorm,
+    pub fc_embedding: LinearWeight,
+    pub fc_hidden: LinearWeight,
+    pub attn_hc: HyperConnection,
+    pub attn: QsaSparseAttention,
+    pub mlp_hc: HyperConnection,
+    pub mlp: ChannelMixer,
+    pub hyper_connection_mixer: HyperConnection,
+    pub hc_count: usize,
+    pub hidden_size: usize,
+}
+
+impl Qwen4MtpDraftHead {
+    /// Exact `_fuse_residual_linear_shared` fusion (`ref_sglang_qwen4_exp_mtp.py:112-123`):
+    /// maps `prev_hc_hidden [S, hc*H]` and `next_token_embed [S, H]` to fused HC stream `[S, hc*H]`.
+    pub fn fuse_inputs(
+        &self,
+        backend: &dyn OpBackend,
+        prev_hc_hidden: &BackendTensor,
+        next_token_embed: &BackendTensor,
+    ) -> InferResult<BackendTensor> {
+        let h_sh = prev_hc_hidden.shape();
+        let e_sh = next_token_embed.shape();
+        let hc_width = self.hc_count * self.hidden_size;
+        if h_sh.len() != 2
+            || e_sh.len() != 2
+            || h_sh[0] != e_sh[0]
+            || h_sh[1] != hc_width
+            || e_sh[1] != self.hidden_size
+        {
+            return Err(InferError::Shape(format!(
+                "Qwen4MtpDraftHead::fuse_inputs expects hidden=[S, {hc_width}] & embed=[S, {}], got {h_sh:?} & {e_sh:?}",
+                self.hidden_size
+            )));
+        }
+        let s = h_sh[0];
+        let norm_e = self.pre_fc_norm_embedding.forward(backend, next_token_embed)?;
+        let e = self.fc_embedding.forward(backend, &norm_e)?;
+        let e3 = backend.reshape(&e, &[s, 1, self.hidden_size])?;
+
+        let norm_h = self.pre_fc_norm_hidden.forward(backend, prev_hc_hidden)?;
+        let h_view = backend.reshape(&norm_h, &[s * self.hc_count, self.hidden_size])?;
+        let h_proj = self.fc_hidden.forward(backend, &h_view)?;
+        let h3 = backend.reshape(&h_proj, &[s, self.hc_count, self.hidden_size])?;
+
+        let fused3 = backend.add(&e3, &h3)?;
+        backend.reshape(&fused3, &[s, hc_width])
+    }
+
+    /// Execute one speculative Qwen4 HC-MTP draft step at position `pos`, returning
+    /// `(next_hc_hidden [1, hc*H], draft_logits [1, V])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_step(
+        &self,
+        backend: &dyn OpBackend,
+        prev_hc_hidden_1_4h: &BackendTensor,
+        next_token_embed_1h: &BackendTensor,
+        lm_head: &LinearWeight,
+        rope: &RopeTable,
+        pos: usize,
+        qsa_state: &mut QsaState,
+    ) -> InferResult<(BackendTensor, BackendTensor)> {
+        if prev_hc_hidden_1_4h.shape()[0] != 1 || next_token_embed_1h.shape()[0] != 1 {
+            return Err(InferError::Shape(format!(
+                "Qwen4MtpDraftHead::draft_step expects S=1, got hidden={:?}, embed={:?}",
+                prev_hc_hidden_1_4h.shape(),
+                next_token_embed_1h.shape()
+            )));
+        }
+        let fused = self.fuse_inputs(backend, prev_hc_hidden_1_4h, next_token_embed_1h)?;
+
+        let (attn_in, attn_inj_opt) = self.attn_hc.pre_block(backend, &fused)?;
+        let attn_inj = attn_inj_opt.ok_or_else(|| {
+            InferError::Config("Qwen4MtpDraftHead attn_hc missing block_inject_weight".into())
+        })?;
+        let attn_out = self.attn.forward_with_rope_pos(
+            backend,
+            &attn_in,
+            rope,
+            qsa_state.kv.seq_len(),
+            pos,
+            None,
+            qsa_state,
+        )?;
+        let after_attn = self.attn_hc.combine(backend, &fused, &attn_out, &attn_inj)?;
+
+        let (mlp_in, mlp_inj_opt) = self.mlp_hc.pre_block(backend, &after_attn)?;
+        let mlp_inj = mlp_inj_opt.ok_or_else(|| {
+            InferError::Config("Qwen4MtpDraftHead mlp_hc missing block_inject_weight".into())
+        })?;
+        let mlp_out = self.mlp.forward(backend, &mlp_in)?;
+        let next_hc_hidden = self.mlp_hc.combine(backend, &after_attn, &mlp_out, &mlp_inj)?;
+
+        let mixed = self.hyper_connection_mixer.final_mix(backend, &next_hc_hidden)?;
+        let draft_logits = lm_head.forward(backend, &mixed)?;
+        Ok((next_hc_hidden, draft_logits))
     }
 }
 
@@ -647,5 +758,138 @@ mod tests {
                 "token {v}: empirical={empirical:.4} vs expected={expected:.4}"
             );
         }
+    }
+
+    #[test]
+    fn qwen4_mtp_draft_head_hc_fusion_and_chained_steps() {
+        use crate::primitives::hyper_conn::GroupedRmsNorm;
+        use crate::primitives::token_mixer::Qwen4QsaIndexer;
+
+        let b = CpuMockBackend::new(DType::F32);
+        let dense_lin = |backend: &dyn OpBackend, k: usize, n: usize, seed: u64| {
+            LinearWeight::dense(
+                backend
+                    .upload_weight(&det_host(vec![k, n], seed, 0.25))
+                    .unwrap(),
+                k,
+                n,
+                None,
+            )
+        };
+        let (hidden, hc_count, lowrank, inter, vocab) = (8, 4, 4, 16, 24);
+        let hc_width = hc_count * hidden;
+        let (heads, kv_heads, head_dim) = (2, 1, 4);
+
+        let make_hc = |seed: u64, with_combine: bool| HyperConnection {
+            hc_count,
+            hidden_size: hidden,
+            hc_norm: GroupedRmsNorm::from_host(
+                &b,
+                &HostTensor::zeros(vec![hc_width], DType::F32),
+                hidden,
+                1e-6,
+                true,
+            )
+            .unwrap(),
+            input_mix_weight_down: dense_lin(&b, hc_width, lowrank, seed),
+            input_mix_weight_up: dense_lin(&b, lowrank, hc_width, seed + 1),
+            block_inject_weight: with_combine.then(|| dense_lin(&b, hc_width, hc_count, seed + 2)),
+        };
+
+        let head = Qwen4MtpDraftHead {
+            pre_fc_norm_embedding: RmsNorm::from_host(
+                &b,
+                &HostTensor::zeros(vec![hidden], DType::F32),
+                1e-6,
+                true,
+            )
+            .unwrap(),
+            pre_fc_norm_hidden: RmsNorm::from_host(
+                &b,
+                &HostTensor::zeros(vec![hc_width], DType::F32),
+                1e-6,
+                true,
+            )
+            .unwrap(),
+            fc_embedding: dense_lin(&b, hidden, hidden, 10),
+            fc_hidden: dense_lin(&b, hidden, hidden, 11),
+            attn_hc: make_hc(20, true),
+            attn: QsaSparseAttention {
+                attn: GqaAttention {
+                    q_proj: dense_lin(&b, hidden, 2 * heads * head_dim, 30),
+                    k_proj: dense_lin(&b, hidden, kv_heads * head_dim, 31),
+                    v_proj: dense_lin(&b, hidden, kv_heads * head_dim, 32),
+                    o_proj: dense_lin(&b, heads * head_dim, hidden, 33),
+                    q_norm: Some(ones_norm(&b, head_dim)),
+                    k_norm: Some(ones_norm(&b, head_dim)),
+                    num_heads: heads,
+                    num_kv_heads: kv_heads,
+                    head_dim,
+                    attn_output_gate: true,
+                    scale: 1.0 / (head_dim as f64).sqrt(),
+                },
+                indexer_proj: None,
+                qwen4_indexer: Some(Qwen4QsaIndexer {
+                    index_qk_proj: dense_lin(&b, hidden, 3 * head_dim, 34),
+                    q_layernorm: RmsNorm::from_host(
+                        &b,
+                        &HostTensor::zeros(vec![head_dim], DType::F32),
+                        1e-6,
+                        true,
+                    )
+                    .unwrap(),
+                    k_layernorm: RmsNorm::from_host(
+                        &b,
+                        &HostTensor::zeros(vec![head_dim], DType::F32),
+                        1e-6,
+                        true,
+                    )
+                    .unwrap(),
+                    n_heads: 2,
+                    kv_heads: 1,
+                    head_dim,
+                    compress_ratio: 4,
+                    budget: 16,
+                }),
+                micro_block_size: 4,
+                max_selected_blocks: 4,
+                local_window_blocks: 1,
+            },
+            mlp_hc: make_hc(40, true),
+            mlp: ChannelMixer::Dense(Box::new(SwiGluMlp {
+                gate_proj: dense_lin(&b, hidden, inter, 50),
+                up_proj: dense_lin(&b, hidden, inter, 51),
+                down_proj: dense_lin(&b, inter, hidden, 52),
+            })),
+            hyper_connection_mixer: make_hc(60, false),
+            hc_count,
+            hidden_size: hidden,
+        };
+
+        let lm_head = dense_lin(&b, hidden, vocab, 70);
+        let rope = RopeTable::new(&b, 32, head_dim, 10000.0, 1.0).unwrap();
+        let mut qsa_state = QsaState::new(
+            LayerKvCache::new(&b, kv_heads, 32, head_dim, DType::F32, KvCacheMode::Contiguous)
+                .unwrap(),
+            4,
+        )
+        .unwrap();
+
+        let mut cur_hc = b.upload(&det_host(vec![1, hc_width], 80, 0.5)).unwrap();
+        for step in 0..3usize {
+            let emb = b
+                .upload(&det_host(vec![1, hidden], 90 + step as u64, 0.5))
+                .unwrap();
+            let (next_hc, logits) = head
+                .draft_step(&b, &cur_hc, &emb, &lm_head, &rope, step, &mut qsa_state)
+                .unwrap();
+            assert_eq!(next_hc.shape(), &[1, hc_width]);
+            assert_eq!(logits.shape(), &[1, vocab]);
+            let lv = b.download(&logits).unwrap().to_f32_vec().unwrap();
+            assert!(lv.iter().all(|v| v.is_finite()));
+            cur_hc = next_hc;
+        }
+        assert_eq!(qsa_state.kv.seq_len(), 3);
+        assert_eq!(qsa_state.qwen4_tail_k.len(), 3);
     }
 }

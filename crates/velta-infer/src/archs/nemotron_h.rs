@@ -146,8 +146,9 @@ impl NemotronHModel {
             };
 
             layers.push(UnifiedLayer {
-                input_layernorm, token_mixer, external_lookup: None,
-                post_attention_layernorm: None, channel_mixer, decode_pre_graph: None, decode_mlp_graph: None,
+                input_layernorm: Some(input_layernorm), attn_hc: None, qwen4_ple: None,
+                token_mixer, external_lookup: None, post_attention_layernorm: None,
+                mlp_hc: None, channel_mixer, decode_pre_graph: None, decode_mlp_graph: None,
             });
         }
 

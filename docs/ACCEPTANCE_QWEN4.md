@@ -89,7 +89,7 @@ flowchart LR
 | **T1.1 加载与核验** | 真机加载 `Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE`，验证 `model.language_model.`、`tokenizer-compat/tokenizer.json`、`10,240` W4A16 专家、128 分片 FP8 PLE 与 ViT 全部完整载入 | 启动零报错；加载耗时与 HBM/RSS 实测归档；HBM `< 26.5 GiB` |
 | **T1.2 PLE 三模式逐位一致** | 同一组中英文与代码提示词，分别在 **`--ple-mode disk`**（`DiskMapped`）与 **`--ple-mode pinned`**（`PinnedHost`）下贪心生成 128 tokens（950PR 追加 `--ple-mode hbm`） | 生成 token 序列 **100% 逐 token 完全一致**；记录两种模式单步延迟与 Host RSS 差异 |
 | **T1.3 Prefill/Decode 与 MTP 无损一致** | 校验首轮 Prefill 与逐 token Decode 贪心一致性；开启 `--mtp` 与关闭 `--mtp` 在同一组样本下对比生成序列 | MTP 开关输出 **100% 逐 token 完全一致**；记录 MTP 平均接受率与实际 Decode 加速比 |
-| **T1.4 困惑度与黄金输出** | `velta eval-ppl` 实测公开 `WikiText-2` 测试集困惑度；`velta golden-diff` 与真机 PyTorch/CPU 参考对齐（若宿主可装 `transformers` 则直接对跑单层/短序列参考） | `WikiText-2` PPL 处于 `Qwen4-35B-A3B W4A16` 正常区间（无乱码、无 NaN/Inf，输出语义连贯） |
+| **T1.4 困惑度与黄金输出** | `velta eval-ppl` 实测公开 `WikiText-2` 测试集困惑度；`velta verify` 与真机 PyTorch/CPU 参考对齐（若宿主可装 `transformers` 则直接对跑单层/短序列参考） | `WikiText-2` PPL 处于 `Qwen4-35B-A3B W4A16` 正常区间（无乱码、无 NaN/Inf，输出语义连贯） |
 
 #### T2：公开权威能力、思考模式与工具调用（经 `velta serve` OpenAI 接口黑盒测试）
 

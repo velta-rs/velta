@@ -648,8 +648,33 @@ pub fn splice_multimodal_prompt_ids(
     image_token_counts: &[usize],
     image_token_id: u32,
 ) -> Result<Vec<u32>, String> {
-    let vision_start = tokenizer.token_to_id("<|vision_start|>");
-    let vision_end = tokenizer.token_to_id("<|vision_end|>");
+    splice_multimodal_prompt_ids_with_bounds(
+        tokenizer,
+        prompt_text,
+        image_token_counts,
+        image_token_id,
+        None,
+        None,
+    )
+}
+
+/// Variant of [`splice_multimodal_prompt_ids`] that falls back to explicit config-provided
+/// `vision_start_token_id` / `vision_end_token_id` when `<|vision_start|>` / `<|vision_end|>`
+/// are absent from the tokenizer vocabulary.
+pub fn splice_multimodal_prompt_ids_with_bounds(
+    tokenizer: &BpeTokenizer,
+    prompt_text: &str,
+    image_token_counts: &[usize],
+    image_token_id: u32,
+    fallback_vision_start_id: Option<u32>,
+    fallback_vision_end_id: Option<u32>,
+) -> Result<Vec<u32>, String> {
+    let vision_start = tokenizer
+        .token_to_id("<|vision_start|>")
+        .or(fallback_vision_start_id);
+    let vision_end = tokenizer
+        .token_to_id("<|vision_end|>")
+        .or(fallback_vision_end_id);
     let mut out = Vec::new();
     let mut rest = prompt_text;
 
@@ -714,6 +739,7 @@ fn admit_job<'a>(
     let mut preprocessed_images = Vec::with_capacity(job.image_urls.len());
     let mut image_token_counts = Vec::with_capacity(job.image_urls.len());
     let mut img_token_id_opt = None;
+    let mut vision_bounds: (Option<u32>, Option<u32>) = (None, None);
 
     if !job.image_urls.is_empty() {
         let Some(vision) = engine.model.vision_encoder() else {
@@ -731,6 +757,10 @@ fn admit_job<'a>(
             return None;
         };
         img_token_id_opt = Some(img_tok_id);
+        vision_bounds = (
+            vision.config.vision_start_token_id,
+            vision.config.vision_end_token_id,
+        );
 
         for url in &job.image_urls {
             let img = match crate::vision::decode_data_url(url) {
@@ -743,11 +773,13 @@ fn admit_job<'a>(
                     return None;
                 }
             };
-            match crate::vision::preprocess_patches(
+            match crate::vision::preprocess_patches_with_norm(
                 &img,
                 vision.config.patch_size,
                 vision.config.spatial_merge_size,
                 vision.max_side,
+                vision.config.image_mean,
+                vision.config.image_std,
             ) {
                 Ok(pp) => {
                     let merged = pp.merged_tokens(vision.config.spatial_merge_size);
@@ -769,11 +801,13 @@ fn admit_job<'a>(
     let prompt_text =
         format_chatml_with_tools(&job.chat_messages, job.req.tools.as_deref(), true);
     let prompt_ids = if let Some(img_tok_id) = img_token_id_opt {
-        match splice_multimodal_prompt_ids(
+        match splice_multimodal_prompt_ids_with_bounds(
             &engine.tokenizer,
             &prompt_text,
             &image_token_counts,
             img_tok_id,
+            vision_bounds.0,
+            vision_bounds.1,
         ) {
             Ok(ids) => ids,
             Err(msg) => {
@@ -2378,7 +2412,8 @@ mod tests {
         let lm_head = mk_lin(hidden, vocab_size, 2);
 
         let layer = UnifiedLayer {
-            input_layernorm: mk_norm(),
+            input_layernorm: Some(mk_norm()),
+            attn_hc: None,
             token_mixer: TokenMixer::Gqa(Box::new(GqaAttention {
                 q_proj: mk_lin(hidden, num_heads * head_dim, 3),
                 k_proj: mk_lin(hidden, num_kv_heads * head_dim, 4),
@@ -2393,7 +2428,9 @@ mod tests {
                 scale: 1.0 / (head_dim as f64).sqrt(),
             })),
             external_lookup: None,
+            qwen4_ple: None,
             post_attention_layernorm: Some(mk_norm()),
+            mlp_hc: None,
             channel_mixer: ChannelMixer::Dense(Box::new(SwiGluMlp {
                 gate_proj: mk_lin(hidden, intermediate, 7),
                 up_proj: mk_lin(hidden, intermediate, 8),
@@ -2957,6 +2994,25 @@ mod tests {
         let stray_prompt = format_chatml_with_tools(&stray_chat, None, true);
         let err = splice_multimodal_prompt_ids(&tok, &stray_prompt, &[4], img_tok_id).unwrap_err();
         assert!(err.contains("unexpected image_token_id"));
+
+        // When tokenizer lacks `<|vision_start|>`/`<|vision_end|>`, config fallback IDs wrap each span.
+        let ids_fb = splice_multimodal_prompt_ids_with_bounds(
+            &tok,
+            &prompt_text,
+            &[2, 3],
+            img_tok_id,
+            Some(248053),
+            Some(248054),
+        )
+        .unwrap();
+        let vs_positions: Vec<usize> = ids_fb
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &id)| (id == 248053).then_some(idx))
+            .collect();
+        assert_eq!(vs_positions.len(), 2);
+        assert_eq!(&ids_fb[vs_positions[0]..vs_positions[0] + 4], &[248053, img_tok_id, img_tok_id, 248054]);
+        assert_eq!(&ids_fb[vs_positions[1]..vs_positions[1] + 5], &[248053, img_tok_id, img_tok_id, img_tok_id, 248054]);
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::error::{InferError, InferResult};
 
-const DEFAULT_QWEN_SPLIT_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const DEFAULT_QWEN_SPLIT_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Pure-Rust HuggingFace `tokenizer.json` ByteLevel BPE encoder & decoder.
 ///
@@ -45,7 +45,17 @@ pub struct ChatMessage {
 
 impl BpeTokenizer {
     pub fn from_model_dir(model_dir: &Path) -> InferResult<Self> {
-        let path = model_dir.join("tokenizer.json");
+        let primary = model_dir.join("tokenizer.json");
+        let path = if primary.is_file() {
+            primary
+        } else {
+            let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+            if compat.is_file() {
+                compat
+            } else {
+                primary
+            }
+        };
         let text = std::fs::read_to_string(&path).map_err(|e| {
             InferError::Tokenizer(format!("failed to read {}: {e}", path.display()))
         })?;
@@ -329,7 +339,7 @@ impl BpeTokenizer {
 
     fn decode_token_bytes(&self, id: u32, skip_special_tokens: bool, out: &mut Vec<u8>) {
         if let Some((content, special)) = self.added_by_id.get(&id) {
-            if *special && skip_special_tokens {
+            if *special && skip_special_tokens && !is_preserved_structural_tag(content) {
                 return;
             }
             out.extend_from_slice(content.as_bytes());
@@ -346,6 +356,21 @@ impl BpeTokenizer {
             }
         }
     }
+}
+
+/// Structural reasoning and tool-calling XML tags that Qwen4 marks `"special": true` in
+/// `tokenizer.json` / `tokenizer_config.json`, yet MUST stay visible under `skip_special_tokens`
+/// so reasoning budget tracking and OpenAI tool-call parsers still receive them.
+fn is_preserved_structural_tag(content: &str) -> bool {
+    matches!(
+        content,
+        "<think>"
+            | "</think>"
+            | "<tool_call>"
+            | "</tool_call>"
+            | "<tool_response>"
+            | "</tool_response>"
+    )
 }
 
 /// Incremental streaming decoder preserving partial multi-byte UTF-8 sequences across tokens.
@@ -630,5 +655,73 @@ mod tests {
         }
         streamed.push_str(&stream.flush_lossy());
         assert_eq!(streamed, "user\nhello world 你好");
+    }
+
+    #[test]
+    fn from_model_dir_falls_back_to_tokenizer_compat() {
+        let dir = std::env::temp_dir().join(format!("velta_tok_compat_{}", std::process::id()));
+        let compat_dir = dir.join("tokenizer-compat");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&compat_dir).unwrap();
+        std::fs::write(compat_dir.join("tokenizer.json"), sample_tokenizer_json()).unwrap();
+
+        let tok = BpeTokenizer::from_model_dir(&dir).unwrap();
+        let ids = tok.encode("<|im_start|>hello world<|im_end|>").unwrap();
+        assert_eq!(ids[0], 151644);
+        assert_eq!(*ids.last().unwrap(), 151645);
+        assert_eq!(tok.decode(&ids, true).unwrap(), "hello world");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_special_reasoning_and_tool_tags_preserved_when_skipping_specials() {
+        let (b2c, _) = build_byte_unicode_tables();
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255u8 {
+            vocab.insert(b2c[b as usize].to_string(), Value::from(b as u64));
+        }
+        let qwen4_tok_json = serde_json::json!({
+            "added_tokens": [
+                { "id": 248044, "content": "<|endoftext|>", "special": true },
+                { "id": 248045, "content": "<|im_start|>", "special": true },
+                { "id": 248046, "content": "<|im_end|>", "special": true },
+                { "id": 248053, "content": "<|vision_start|>", "special": true },
+                { "id": 248054, "content": "<|vision_end|>", "special": true },
+                { "id": 248056, "content": "<|image_pad|>", "special": true },
+                { "id": 248058, "content": "<tool_call>", "special": true },
+                { "id": 248059, "content": "</tool_call>", "special": true },
+                { "id": 248060, "content": "<tool_response>", "special": true },
+                { "id": 248061, "content": "</tool_response>", "special": true },
+                { "id": 248068, "content": "<think>", "special": true },
+                { "id": 248069, "content": "</think>", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let tok = BpeTokenizer::from_json_str(&qwen4_tok_json.to_string()).unwrap();
+
+        let seq = "<|im_start|><|vision_start|><|image_pad|><|vision_end|><think>plan</think><tool_call>{}</tool_call><tool_response>ok</tool_response><|im_end|><|endoftext|>";
+        let ids = tok.encode(seq).unwrap();
+        assert!(ids.contains(&248068));
+        assert!(ids.contains(&248069));
+        assert!(ids.contains(&248058));
+        assert!(ids.contains(&248059));
+        assert!(ids.contains(&248046));
+        assert!(ids.contains(&248044));
+
+        let expected = "<think>plan</think><tool_call>{}</tool_call><tool_response>ok</tool_response>";
+        assert_eq!(tok.decode(&ids, true).unwrap(), expected);
+
+        let mut dec = tok.stream_decoder(true);
+        let mut streamed = String::new();
+        for &id in &ids {
+            streamed.push_str(&dec.push(id));
+        }
+        streamed.push_str(&dec.flush_lossy());
+        assert_eq!(streamed, expected);
     }
 }

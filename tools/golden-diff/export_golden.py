@@ -27,7 +27,7 @@ VGOLD_MAGIC = b"VGOLD01\x00"
 
 
 def resolve_backbone(model):
-    """Locate (embed_tokens, layers, final_norm) across Qwen2/Qwen3 and Qwen3.5 VLM layouts."""
+    """Locate (embed_tokens, layers, final_norm) across Qwen2/Qwen3, Qwen3.5, and Qwen4 VLM layouts."""
     candidates = [
         getattr(getattr(model, "model", None), "language_model", None),
         getattr(model, "language_model", None),
@@ -40,11 +40,12 @@ def resolve_backbone(model):
         if (
             hasattr(cand, "embed_tokens")
             and hasattr(cand, "layers")
-            and hasattr(cand, "norm")
+            and (hasattr(cand, "norm") or hasattr(cand, "hyper_connection_mixer"))
         ):
-            return cand.embed_tokens, cand.layers, cand.norm
+            final_norm = getattr(cand, "norm", None) or cand.hyper_connection_mixer
+            return cand.embed_tokens, cand.layers, final_norm
     raise RuntimeError(
-        "Unable to locate (embed_tokens, layers, norm) on loaded HuggingFace model."
+        "Unable to locate (embed_tokens, layers, norm|hyper_connection_mixer) on loaded HuggingFace model."
     )
 
 

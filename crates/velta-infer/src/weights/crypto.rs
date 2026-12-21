@@ -249,7 +249,8 @@ pub fn encrypt_model_dir(
         }
     }
     fs::create_dir_all(dst_dir)?;
-    if fs::canonicalize(dst_dir)? == canon_src {
+    let canon_dst = fs::canonicalize(dst_dir)?;
+    if canon_dst == canon_src {
         wipe_bytes(&mut key);
         return Err(InferError::Weight(
             "destination directory --out must differ from source --model directory".into(),
@@ -273,12 +274,25 @@ pub fn encrypt_model_dir(
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if fname.starts_with('.') {
+                continue;
+            }
+            if let Ok(canon_entry) = fs::canonicalize(&path) {
+                if canon_entry == canon_dst {
+                    continue;
+                }
+            }
+            metadata_files_copied += copy_metadata_subdir(&path, &dst_dir.join(fname), &canon_dst)?;
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
         if fname == ENCRYPTED_MANIFEST_NAME
             || fname.ends_with(".velta-w4")
             || fname.ends_with(".tmp")
@@ -343,6 +357,47 @@ pub fn encrypt_model_dir(
         total_weight_bytes,
         metadata_files_copied,
     })
+}
+
+/// Recursively copy non-hidden metadata subdirectories (such as `tokenizer-compat/`) from
+/// `src_sub` to `dst_sub`, skipping `.velta-enc.json`, `.velta-w4`, `.tmp`, `.safetensors`,
+/// hidden directories starting with `.`, and `canon_dst` itself.
+fn copy_metadata_subdir(src_sub: &Path, dst_sub: &Path, canon_dst: &Path) -> InferResult<usize> {
+    let mut copied = 0usize;
+    for entry in fs::read_dir(src_sub)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if fname.starts_with('.') {
+                continue;
+            }
+            if let Ok(canon_entry) = fs::canonicalize(&path) {
+                if canon_entry == canon_dst {
+                    continue;
+                }
+            }
+            copied += copy_metadata_subdir(&path, &dst_sub.join(fname), canon_dst)?;
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if fname == ENCRYPTED_MANIFEST_NAME
+            || fname.ends_with(".velta-w4")
+            || fname.ends_with(".tmp")
+            || path.extension().and_then(|s| s.to_str()) == Some("safetensors")
+        {
+            continue;
+        }
+        fs::create_dir_all(dst_sub)?;
+        fs::copy(&path, dst_sub.join(fname))?;
+        copied += 1;
+    }
+    Ok(copied)
 }
 
 fn encrypt_single_shard(
@@ -686,5 +741,63 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src_dir);
         let _ = fs::remove_dir_all(&enc_dir);
+    }
+
+    #[test]
+    fn encrypt_model_dir_preserves_tokenizer_compat_subdir() {
+        let base = std::env::temp_dir().join(format!(
+            "velta_crypto_subdir_test_{}",
+            std::process::id()
+        ));
+        let src_dir = base.join("plain");
+        let enc_dir = base.join("encrypted");
+        let _ = fs::remove_dir_all(&base);
+        let compat_dir = src_dir.join("tokenizer-compat");
+        let hidden_dir = src_dir.join(".hidden");
+        fs::create_dir_all(&compat_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+
+        let tok_json = serde_json::json!({
+            "added_tokens": [
+                { "id": 129, "content": "<|im_start|>", "special": true },
+                { "id": 130, "content": "<|im_end|>", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": { "h": 104, "i": 105 },
+                "merges": []
+            }
+        });
+        fs::write(compat_dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+        // Stray files that MUST NOT be copied from subdirectories:
+        fs::write(compat_dir.join("skip.safetensors"), b"ignored").unwrap();
+        fs::write(compat_dir.join("skip.tmp"), b"ignored").unwrap();
+        fs::write(compat_dir.join("skip.velta-w4"), b"ignored").unwrap();
+        fs::write(compat_dir.join(ENCRYPTED_MANIFEST_NAME), b"{}").unwrap();
+        fs::write(hidden_dir.join("ignored.txt"), b"hidden").unwrap();
+
+        let dummy = det_t(vec![4, 4], 99);
+        write_safetensors(&src_dir.join("model.safetensors"), &[("w", &dummy)]).unwrap();
+
+        let key = parse_hex_key_32(
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        )
+        .unwrap();
+        let rep = encrypt_model_dir(&src_dir, &enc_dir, key).unwrap();
+        assert_eq!(rep.shards_encrypted, 1);
+        assert_eq!(rep.metadata_files_copied, 1);
+        assert!(enc_dir.join("tokenizer-compat").join("tokenizer.json").is_file());
+        assert!(!enc_dir.join("tokenizer.json").exists());
+        assert!(!enc_dir.join("tokenizer-compat").join("skip.safetensors").exists());
+        assert!(!enc_dir.join("tokenizer-compat").join("skip.tmp").exists());
+        assert!(!enc_dir.join("tokenizer-compat").join("skip.velta-w4").exists());
+        assert!(!enc_dir.join("tokenizer-compat").join(ENCRYPTED_MANIFEST_NAME).exists());
+        assert!(!enc_dir.join(".hidden").exists());
+
+        let tok = crate::serve::tokenizer::BpeTokenizer::from_model_dir(&enc_dir).unwrap();
+        let ids = tok.encode("<|im_start|>hi<|im_end|>").unwrap();
+        assert_eq!(ids, vec![129, 104, 105, 130]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
