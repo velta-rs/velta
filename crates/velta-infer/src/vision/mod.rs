@@ -1273,9 +1273,8 @@ fn gelu_tanh(backend: &dyn OpBackend, x: &BackendTensor) -> InferResult<BackendT
     )?)
 }
 
-/// Non-causal (bidirectional) multi-head self-attention for ViT blocks (`qkv` & `proj` execute
-/// natively on `OpBackend`, while optional 2D axial vision RoPE and bidirectional softmax run
-/// in exact FP64 accumulation).
+/// Non-causal (bidirectional) multi-head self-attention for ViT blocks (`qkv`, bidirectional
+/// attention via `OpBackend::gqa_attention_bidirectional`, and `proj` execute natively on NPU).
 fn vision_bidirectional_attn(
     backend: &dyn OpBackend,
     block: &VisionBlock,
@@ -1283,16 +1282,12 @@ fn vision_bidirectional_attn(
     rope: Option<(&[f32], &[f32])>,
 ) -> InferResult<BackendTensor> {
     let n = x.shape()[0];
-    let h = block.num_heads * block.head_dim;
-    let qkv = block.qkv.forward(backend, x)?;
-    let (q_dev, k_dev, v_dev) = backend.split_qkv_columns(&qkv, n, h, h)?;
-
-    let mut q = backend.download(&q_dev)?.to_f32_vec()?;
-    let mut k = backend.download(&k_dev)?.to_f32_vec()?;
-    let v = backend.download(&v_dev)?.to_f32_vec()?;
-
     let d = block.head_dim;
     let nh = block.num_heads;
+    let h = nh * d;
+    let qkv = block.qkv.forward(backend, x)?;
+    let (mut q_dev, mut k_dev, v_dev) = backend.split_qkv_columns(&qkv, n, h, h)?;
+
     if let Some((cos, sin)) = rope {
         if cos.len() != n * d || sin.len() != n * d {
             return Err(InferError::Shape(format!(
@@ -1302,52 +1297,39 @@ fn vision_bidirectional_attn(
                 n * d
             )));
         }
-        apply_vision_axial_rope(&mut q, &mut k, cos, sin, n, nh, d);
-    }
-    let scale = 1.0f64 / (d as f64).sqrt();
-    let mut out = vec![0.0f32; n * h];
-    let mut scores = vec![0.0f64; n];
-
-    for head in 0..nh {
-        let h_off = head * d;
-        for qi in 0..n {
-            let q_base = qi * h + h_off;
-            let mut max_s = f64::NEG_INFINITY;
-            for (ki, slot) in scores.iter_mut().enumerate().take(n) {
-                let k_base = ki * h + h_off;
-                let mut dot = 0.0f64;
-                for dim in 0..d {
-                    dot += (q[q_base + dim] as f64) * (k[k_base + dim] as f64);
-                }
-                let s = dot * scale;
-                *slot = s;
-                if s > max_s {
-                    max_s = s;
-                }
-            }
-            let mut sum_exp = 0.0f64;
-            for slot in &mut scores {
-                *slot = (*slot - max_s).exp();
-                sum_exp += *slot;
-            }
-            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-            let o_base = qi * h + h_off;
-            for dim in 0..d {
-                let mut acc = 0.0f64;
-                for (ki, &w) in scores.iter().enumerate().take(n) {
-                    acc += (w * inv_sum) * (v[ki * h + h_off + dim] as f64);
-                }
-                out[o_base + dim] = acc as f32;
-            }
+        if d.is_multiple_of(16) {
+            let dt = backend.compute_dtype();
+            let cos_dev = backend.upload(&HostTensor::from_f32(vec![1, n, 1, d], cos, dt)?)?;
+            let sin_dev = backend.upload(&HostTensor::from_f32(vec![1, n, 1, d], sin, dt)?)?;
+            let q_bsnd = backend.reshape(&q_dev, &[1, n, nh, d])?;
+            let k_bsnd = backend.reshape(&k_dev, &[1, n, nh, d])?;
+            let q_rot = backend.rope(&q_bsnd, &cos_dev, &sin_dev)?;
+            let k_rot = backend.rope(&k_bsnd, &cos_dev, &sin_dev)?;
+            q_dev = backend.reshape(&q_rot, &[n, h])?;
+            k_dev = backend.reshape(&k_rot, &[n, h])?;
+        } else {
+            let mut q_vals = backend.download(&q_dev)?.to_f32_vec()?;
+            let mut k_vals = backend.download(&k_dev)?.to_f32_vec()?;
+            apply_vision_axial_rope(&mut q_vals, &mut k_vals, cos, sin, n, nh, d);
+            let dt = backend.compute_dtype();
+            q_dev = backend.upload(&HostTensor::from_f32(vec![n, h], &q_vals, dt)?)?;
+            k_dev = backend.upload(&HostTensor::from_f32(vec![n, h], &k_vals, dt)?)?;
         }
     }
 
-    let attn_dev = backend.upload(&HostTensor::from_f32(
-        vec![n, h],
-        &out,
-        backend.compute_dtype(),
-    )?)?;
-    block.proj.forward(backend, &attn_dev)
+    let q_bsnd = backend.reshape(&q_dev, &[1, n, nh, d])?;
+    let k_bsnd = backend.reshape(&k_dev, &[1, n, nh, d])?;
+    let v_bsnd = backend.reshape(&v_dev, &[1, n, nh, d])?;
+
+    let q_bnsd = backend.transpose_bsnd_to_bnsd(&q_bsnd)?;
+    let k_bnsd = backend.transpose_bsnd_to_bnsd(&k_bsnd)?;
+    let v_bnsd = backend.transpose_bsnd_to_bnsd(&v_bsnd)?;
+
+    let scale = 1.0f64 / (d as f64).sqrt();
+    let attn_bnsd = backend.gqa_attention_bidirectional(&q_bnsd, &k_bnsd, &v_bnsd, nh, scale)?;
+    let attn_bsnd = backend.transpose_bnsd_to_bsnd(&attn_bnsd)?;
+    let attn_2d = backend.reshape(&attn_bsnd, &[n, h])?;
+    block.proj.forward(backend, &attn_2d)
 }
 
 #[cfg(test)]

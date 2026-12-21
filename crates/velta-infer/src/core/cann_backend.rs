@@ -36,6 +36,8 @@ static WARNED_FP8_FALLBACK: AtomicBool = AtomicBool::new(false);
 static WARNED_MXFP4_FALLBACK: AtomicBool = AtomicBool::new(false);
 /// Cached CANN 9.2.1 PagedAttention mode: 0 = unprobed, 1 = BSND, 2 = BSH, 3 = gather fallback.
 static PAGED_ATTN_MODE: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 bidirectional ViT attention mode: 0 = unprobed, 1 = PFAv3, 2 = Cube mm+softmax+mm.
+static BIDIR_ATTN_MODE: AtomicU8 = AtomicU8::new(0);
 
 struct CapturePool {
     arena: WeightArena,
@@ -1629,6 +1631,117 @@ impl OpBackend for CannBackend {
                 self.rt.default_stream(),
             )
         })?;
+        Ok(out)
+    }
+
+    fn gqa_attention_bidirectional(
+        &self,
+        q_bnsd: &BackendTensor,
+        k_bnsd: &BackendTensor,
+        v_bnsd: &BackendTensor,
+        num_heads: usize,
+        scale: f64,
+    ) -> InferResult<BackendTensor> {
+        let qsh = q_bnsd.shape();
+        if qsh.len() != 4
+            || qsh[0] != 1
+            || qsh[1] != num_heads
+            || k_bnsd.shape() != qsh
+            || v_bnsd.shape() != qsh
+        {
+            return Err(InferError::Shape(format!(
+                "gqa_attention_bidirectional expects matching [1, {num_heads}, S, D], got q={qsh:?}, k={:?}, v={:?}",
+                k_bnsd.shape(),
+                v_bnsd.shape()
+            )));
+        }
+        let s = qsh[2];
+        let d = qsh[3];
+        let dt = q_bnsd.dtype();
+        let out = self.alloc_view(qsh, dt)?;
+        let qv = q_bnsd.as_cann()?;
+        let kv = k_bnsd.as_cann()?;
+        let vv = v_bnsd.as_cann()?;
+        let ov = out.as_cann()?;
+
+        let mode = BIDIR_ATTN_MODE.load(Ordering::Relaxed);
+        if mode == 0 || mode == 1 {
+            let actual_q = [s as i64];
+            let actual_kv = [s as i64];
+            let res = self.with_ws(|ws| {
+                self.rt.ops().prompt_flash_attention_v3(
+                    qv,
+                    kv,
+                    vv,
+                    None,
+                    Some(&actual_q),
+                    Some(&actual_kv),
+                    num_heads as i64,
+                    num_heads as i64,
+                    scale,
+                    2_147_483_647,
+                    2_147_483_647,
+                    "BNSD",
+                    0,
+                    0,
+                    ov,
+                    ws,
+                    self.rt.default_stream(),
+                )
+            });
+            if res.is_ok() {
+                if mode == 0 {
+                    BIDIR_ATTN_MODE.store(1, Ordering::Relaxed);
+                }
+                return Ok(out);
+            }
+            if mode == 0 {
+                BIDIR_ATTN_MODE.store(2, Ordering::Relaxed);
+            }
+        }
+
+        // Fallback (e.g. non-16-aligned head_dim such as Qwen4 ViT `d = 72`):
+        // 100% On-NPU Cube `mm(Q_h, K_h^T)` -> `muls(scale)` -> `softmax(-1)` -> `mm(P_h, V_h)` per head.
+        let elem_bytes = dt.elem_size_bytes().ok_or_else(|| {
+            InferError::DType(format!("gqa_attention_bidirectional unsupported dtype {dt:?}"))
+        })?;
+        let head_elems = s * d;
+        let head_bytes = head_elems * elem_bytes;
+        let cann_dt = dt.to_cann();
+
+        for h in 0..num_heads {
+            let byte_off = h * head_bytes;
+            let q_buf = qv.buf.subslice(byte_off, head_bytes)?;
+            let k_buf = kv.buf.subslice(byte_off, head_bytes)?;
+            let v_buf = vv.buf.subslice(byte_off, head_bytes)?;
+            let o_buf = ov.buf.subslice(byte_off, head_bytes)?;
+
+            let q_h = TensorView::contiguous(q_buf, vec![s as i64, d as i64], cann_dt)?;
+            let k_h = TensorView::contiguous(k_buf, vec![s as i64, d as i64], cann_dt)?;
+            let k_h_t = k_h.transpose_2d()?;
+            let v_h = TensorView::contiguous(v_buf, vec![s as i64, d as i64], cann_dt)?;
+            let o_h = TensorView::contiguous(o_buf, vec![s as i64, d as i64], cann_dt)?;
+
+            let scores = self.alloc_view(&[s, s], dt)?;
+            let scaled = self.alloc_view(&[s, s], dt)?;
+            let probs = self.alloc_view(&[s, s], dt)?;
+            let sv = scores.as_cann()?;
+            let scv = scaled.as_cann()?;
+            let pv = probs.as_cann()?;
+
+            self.with_ws(|ws| {
+                let stream = self.rt.default_stream();
+                self.rt.ops().mm(&q_h, &k_h_t, sv, 0, ws, stream)?;
+                self.rt.ops().muls(sv, scale as f32, scv, ws, stream)?;
+                self.rt.ops().softmax(scv, -1, pv, ws, stream)?;
+                self.rt.ops().mm(pv, &v_h, &o_h, 0, ws, stream)
+            })?;
+
+            // Keep temporary `[S, S]` HBM bounded for high-res images (`3072x3072` = 18 MiB/buf).
+            if (h + 1).is_multiple_of(4) || h + 1 == num_heads {
+                self.sync()?;
+            }
+        }
         Ok(out)
     }
 

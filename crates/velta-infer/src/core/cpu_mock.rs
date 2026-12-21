@@ -1057,6 +1057,71 @@ impl OpBackend for CpuMockBackend {
         self.write_f32(vec![1, num_heads, q_len, d], &out, q_bnsd.dtype())
     }
 
+    fn gqa_attention_bidirectional(
+        &self,
+        q_bnsd: &BackendTensor,
+        k_bnsd: &BackendTensor,
+        v_bnsd: &BackendTensor,
+        num_heads: usize,
+        scale: f64,
+    ) -> InferResult<BackendTensor> {
+        let qsh = q_bnsd.shape();
+        if qsh.len() != 4
+            || qsh[0] != 1
+            || qsh[1] != num_heads
+            || k_bnsd.shape() != qsh
+            || v_bnsd.shape() != qsh
+        {
+            return Err(InferError::Shape(format!(
+                "gqa_attention_bidirectional expects matching [1, {num_heads}, S, D], got q={qsh:?}, k={:?}, v={:?}",
+                k_bnsd.shape(),
+                v_bnsd.shape()
+            )));
+        }
+        let s = qsh[2];
+        let d = qsh[3];
+        let qv = self.read_host(q_bnsd)?.to_f32_vec()?;
+        let kv = self.read_host(k_bnsd)?.to_f32_vec()?;
+        let vv = self.read_host(v_bnsd)?.to_f32_vec()?;
+
+        let mut out = vec![0.0f32; num_heads * s * d];
+        let mut scores = vec![0.0f64; s];
+        for h in 0..num_heads {
+            let h_base = h * s * d;
+            for qi in 0..s {
+                let q_row = &qv[h_base + qi * d..h_base + (qi + 1) * d];
+                let mut max_s = f64::NEG_INFINITY;
+                for (ki, slot) in scores.iter_mut().enumerate().take(s) {
+                    let k_row = &kv[h_base + ki * d..h_base + (ki + 1) * d];
+                    let mut dot = 0.0f64;
+                    for j in 0..d {
+                        dot += (q_row[j] as f64) * (k_row[j] as f64);
+                    }
+                    let val = dot * scale;
+                    *slot = val;
+                    if val > max_s {
+                        max_s = val;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for slot in &mut scores {
+                    *slot = (*slot - max_s).exp();
+                    sum_exp += *slot;
+                }
+                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                let o_row = &mut out[h_base + qi * d..h_base + (qi + 1) * d];
+                for j in 0..d {
+                    let mut acc = 0.0f64;
+                    for (ki, &w) in scores.iter().enumerate().take(s) {
+                        acc += (w * inv_sum) * (vv[h_base + ki * d + j] as f64);
+                    }
+                    o_row[j] = acc as f32;
+                }
+            }
+        }
+        self.write_f32(qsh.to_vec(), &out, q_bnsd.dtype())
+    }
+
     fn gqa_attention_decode(
         &self,
         q_bnsd: &BackendTensor,

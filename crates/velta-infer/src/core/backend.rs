@@ -562,6 +562,17 @@ pub trait OpBackend: Send + Sync {
         scale: f64,
     ) -> InferResult<BackendTensor>;
 
+    /// Non-causal (bidirectional) multi-head self-attention for ViT blocks:
+    /// `q_bnsd`, `k_bnsd`, `v_bnsd` all have shape `[1, H, S, D]` -> `[1, H, S, D]`.
+    fn gqa_attention_bidirectional(
+        &self,
+        q_bnsd: &BackendTensor,
+        k_bnsd: &BackendTensor,
+        v_bnsd: &BackendTensor,
+        num_heads: usize,
+        scale: f64,
+    ) -> InferResult<BackendTensor>;
+
     /// Single-token GQA attention for decode against pre-allocated BNSD KV cache:
     /// `q_bnsd [1, H, 1, D]`, `k_cache/v_cache [1, H_kv, max_seq, D]`, valid length `kv_len`.
     #[allow(clippy::too_many_arguments)]
