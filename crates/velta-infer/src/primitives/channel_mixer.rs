@@ -237,17 +237,18 @@ impl SparseMoe {
             backend.moe_topk_gating(&router_logits, eff_top_k, self.norm_topk_prob)?
         };
 
-        // Group token assignments per expert so each active expert executes at most once
-        // (batched across all tokens routed to it during prefill; single-token during decode).
-        let mut expert_assignments: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_experts];
+        // Group token assignments per expert as `(tok_idx, slot_k, weight)` so each active expert
+        // executes at most once (batched across all tokens routed to it during prefill; single-token
+        // during decode).
+        let mut expert_assignments: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); num_experts];
         for (tok_idx, pairs) in routing.iter().enumerate() {
-            for &(exp_id, weight) in pairs {
+            for (slot_k, &(exp_id, weight)) in pairs.iter().enumerate() {
                 if exp_id >= num_experts {
                     return Err(InferError::Runtime(format!(
                         "MoE router selected expert_id={exp_id} >= num_experts={num_experts}"
                     )));
                 }
-                expert_assignments[exp_id].push((tok_idx, weight));
+                expert_assignments[exp_id].push((tok_idx, slot_k, weight));
             }
         }
 
@@ -264,7 +265,41 @@ impl SparseMoe {
             }
         }
 
-        let out = backend.zeros(&[seq_len, hidden], x.dtype())?;
+        // Batched prefill scatter-reduce (`seq_len >= 8`): pack each active expert's batched
+        // output into ONE flat `[S*K, H]` buffer via `copy_slice` (zero per-token launches), then
+        // perform ONE `embedding` (K-major reorder) + ONE `mul` (routing weights) + `K-1`
+        // `inplace_add` reductions instead of `S * K` individual `aclnnInplaceAdd` launches!
+        let use_batched_scatter = seq_len >= 8
+            && eff_top_k > 0
+            && routing.len() == seq_len
+            && routing.iter().all(|r| r.len() == eff_top_k);
+
+        let (out, flat_scatter) = if use_batched_scatter {
+            let total_rows = seq_len * eff_top_k;
+            let mut expert_offsets = vec![0usize; num_experts];
+            let mut gather_ids = vec![0i64; total_rows];
+            let mut weights_k_major = vec![0.0f32; total_rows];
+            let mut next_row = 0usize;
+            for &exp_id in resident_active.iter().chain(offloaded_active.iter()) {
+                let start_row = next_row;
+                expert_offsets[exp_id] = start_row;
+                for (local_i, &(tok_idx, slot_k, weight)) in
+                    expert_assignments[exp_id].iter().enumerate()
+                {
+                    let dst_idx = slot_k * seq_len + tok_idx;
+                    gather_ids[dst_idx] = (start_row + local_i) as i64;
+                    weights_k_major[dst_idx] = weight;
+                }
+                next_row += expert_assignments[exp_id].len();
+            }
+            let flat_y = backend.alloc(&[total_rows, hidden], x.dtype())?;
+            (
+                None,
+                Some((flat_y, expert_offsets, gather_ids, weights_k_major)),
+            )
+        } else {
+            (Some(backend.zeros(&[seq_len, hidden], x.dtype())?), None)
+        };
 
         // Overlap the FIRST cold expert's PCIe H2D transfer with resident expert AI Core compute!
         if !offloaded_active.is_empty() && !self.sync_offload {
@@ -278,22 +313,44 @@ impl SparseMoe {
         for &exp_id in &resident_active {
             match &self.experts[exp_id] {
                 ExpertPlacement::Resident(mlp) => {
-                    run_expert_fn_and_accumulate(
-                        backend,
-                        |b, inp| mlp.forward(b, inp),
-                        x,
-                        &out,
-                        &expert_assignments[exp_id],
-                    )?;
+                    if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
+                        run_expert_fn_into_flat(
+                            backend,
+                            |b, inp| mlp.forward(b, inp),
+                            x,
+                            flat_y,
+                            offsets[exp_id],
+                            &expert_assignments[exp_id],
+                        )?;
+                    } else {
+                        run_expert_fn_and_accumulate(
+                            backend,
+                            |b, inp| mlp.forward(b, inp),
+                            x,
+                            out.as_ref().expect("allocated"),
+                            &expert_assignments[exp_id],
+                        )?;
+                    }
                 }
                 ExpertPlacement::ResidentRelu2(mlp) => {
-                    run_expert_fn_and_accumulate(
-                        backend,
-                        |b, inp| mlp.forward(b, inp),
-                        x,
-                        &out,
-                        &expert_assignments[exp_id],
-                    )?;
+                    if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
+                        run_expert_fn_into_flat(
+                            backend,
+                            |b, inp| mlp.forward(b, inp),
+                            x,
+                            flat_y,
+                            offsets[exp_id],
+                            &expert_assignments[exp_id],
+                        )?;
+                    } else {
+                        run_expert_fn_and_accumulate(
+                            backend,
+                            |b, inp| mlp.forward(b, inp),
+                            x,
+                            out.as_ref().expect("allocated"),
+                            &expert_assignments[exp_id],
+                        )?;
+                    }
                 }
                 ExpertPlacement::Offloaded(_) => {}
             }
@@ -329,13 +386,24 @@ impl SparseMoe {
                 self.telemetry
                     .record_offload_transfer(cur_pinned.total_bytes());
                 let mlp = SwiGluMlp::from_staged(staged);
-                let run_res = run_expert_fn_and_accumulate(
-                    backend,
-                    |b, inp| mlp.forward(b, inp),
-                    x,
-                    &out,
-                    &expert_assignments[exp_id],
-                );
+                let run_res = if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
+                    run_expert_fn_into_flat(
+                        backend,
+                        |b, inp| mlp.forward(b, inp),
+                        x,
+                        flat_y,
+                        offsets[exp_id],
+                        &expert_assignments[exp_id],
+                    )
+                } else {
+                    run_expert_fn_and_accumulate(
+                        backend,
+                        |b, inp| mlp.forward(b, inp),
+                        x,
+                        out.as_ref().expect("allocated"),
+                        &expert_assignments[exp_id],
+                    )
+                };
                 // Always signal compute_done on `cur_slot` before propagating any error so
                 // slot state remains consistent.
                 let rel_res = backend.release_staged_expert(cur_slot, self.sync_offload);
@@ -351,6 +419,30 @@ impl SparseMoe {
                 }
             }
         }
+
+        // Finalize routed output: K-major batched gather + weight multiply + (K-1) slice adds.
+        let out = if let Some((flat_y, _, gather_ids, weights_k_major)) = flat_scatter {
+            let total_rows = seq_len * eff_top_k;
+            let ids_dev = backend.upload(&HostTensor::from_i64(vec![total_rows], &gather_ids)?)?;
+            let w_dev = backend.upload(&HostTensor::from_f32(
+                vec![total_rows, 1],
+                &weights_k_major,
+                x.dtype(),
+            )?)?;
+            let ordered_y = backend.embedding(&flat_y, &ids_dev)?;
+            drop(flat_y);
+            let weighted_y = backend.mul(&ordered_y, &w_dev)?;
+            drop(ordered_y);
+            let reduced = backend.alloc(&[seq_len, hidden], x.dtype())?;
+            backend.copy_slice(&reduced, 0, &weighted_y, 0, seq_len * hidden)?;
+            for k in 1..eff_top_k {
+                let slot_k = backend.slice_dim0(&weighted_y, k * seq_len, seq_len)?;
+                backend.inplace_add(&reduced, &slot_k)?;
+            }
+            reduced
+        } else {
+            out.expect("allocated")
+        };
 
         // 3. Optional always-active shared expert (SwiGLU or 2-matrix ReLU², with optional sigmoid gate).
         let shared_y_opt = if let Some(ref shared) = self.shared_expert {
@@ -373,13 +465,44 @@ impl SparseMoe {
     }
 }
 
+/// Run one expert forward closure on all tokens assigned to it and write the contiguous
+/// `[M, H]` result directly into `flat_y[start_row..start_row + M]` with ONE D2D copy.
+fn run_expert_fn_into_flat<F>(
+    backend: &dyn OpBackend,
+    eval_fn: F,
+    x: &BackendTensor,
+    flat_y: &BackendTensor,
+    start_row: usize,
+    assignments: &[(usize, usize, f32)],
+) -> InferResult<()>
+where
+    F: Fn(&dyn OpBackend, &BackendTensor) -> InferResult<BackendTensor>,
+{
+    let hidden = x.shape()[1];
+    let batch_y = if assignments.len() == 1 {
+        let tok_in = backend.slice_dim0(x, assignments[0].0, 1)?;
+        eval_fn(backend, &tok_in)?
+    } else {
+        let tok_indices: Vec<usize> = assignments.iter().map(|&(t, _, _)| t).collect();
+        let batch_in = backend.gather_rows(x, &tok_indices)?;
+        eval_fn(backend, &batch_in)?
+    };
+    backend.copy_slice(
+        flat_y,
+        start_row * hidden,
+        &batch_y,
+        0,
+        assignments.len() * hidden,
+    )
+}
+
 /// Run one expert forward closure on all tokens assigned to it and accumulate weighted rows into `out`.
 fn run_expert_fn_and_accumulate<F>(
     backend: &dyn OpBackend,
     eval_fn: F,
     x: &BackendTensor,
     out: &BackendTensor,
-    assignments: &[(usize, f32)],
+    assignments: &[(usize, usize, f32)],
 ) -> InferResult<()>
 where
     F: Fn(&dyn OpBackend, &BackendTensor) -> InferResult<BackendTensor>,
@@ -388,15 +511,15 @@ where
 
     // Fast Decode path (`S == 1`): zero gather, zero slice, fused scaled add!
     if seq_len == 1 && assignments.len() == 1 {
-        let weight = assignments[0].1;
+        let weight = assignments[0].2;
         let exp_y = eval_fn(backend, x)?;
         backend.inplace_add_scaled(out, &exp_y, weight)?;
         return Ok(());
     }
 
-    // Single-token assignment inside a multi-token prefill: zero-copy `slice_dim0`, fused scaled add.
+    // Single-token assignment inside a small-batch prefill (`seq_len < 8`): zero-copy `slice_dim0`, fused scaled add.
     if assignments.len() == 1 {
-        let (tok_idx, weight) = assignments[0];
+        let (tok_idx, _, weight) = assignments[0];
         let tok_in = backend.slice_dim0(x, tok_idx, 1)?;
         let exp_y = eval_fn(backend, &tok_in)?;
         let tok_out = backend.slice_dim0(out, tok_idx, 1)?;
@@ -404,13 +527,10 @@ where
         return Ok(());
     }
 
-    // Batched multi-token prefill path: gather all tokens routed to this expert into ONE
-    // contiguous `[M, H]` matrix so projections execute as single batched GEMMs, then
-    // fuse weight scaling directly into `aclnnInplaceAdd(alpha=weight)` (zero `muls` launches!).
-    let tok_indices: Vec<usize> = assignments.iter().map(|&(t, _)| t).collect();
+    let tok_indices: Vec<usize> = assignments.iter().map(|&(t, _, _)| t).collect();
     let batch_in = backend.gather_rows(x, &tok_indices)?;
     let batch_y = eval_fn(backend, &batch_in)?;
-    for (row_i, &(tok_idx, weight)) in assignments.iter().enumerate() {
+    for (row_i, &(tok_idx, _, weight)) in assignments.iter().enumerate() {
         let y_row = backend.slice_dim0(&batch_y, row_i, 1)?;
         let dst_row = backend.slice_dim0(out, tok_idx, 1)?;
         backend.inplace_add_scaled(&dst_row, &y_row, weight)?;
@@ -760,5 +880,96 @@ mod tests {
             .to_f32_vec()
             .unwrap();
         assert_eq!(max_abs_err(&y_dense, &shared_raw), 0.0);
+    }
+
+    #[test]
+    fn sparse_moe_batched_scatter_reduce_matches_per_row_exact() {
+        let b = CpuMockBackend::new(DType::F32);
+        let hidden = 16usize;
+        let inter = 24usize;
+        let num_experts = 8usize;
+        let seq_len = 16usize; // >= 8 triggers K-major batched scatter-reduce!
+
+        let router_w = det_host(vec![hidden, num_experts], 99, 0.45);
+        let router = LinearWeight::dense(
+            b.upload_weight(&router_w).unwrap(),
+            hidden,
+            num_experts,
+            None,
+        );
+        let mut experts = Vec::new();
+        for e in 0..num_experts {
+            let base = (e as u64 + 1) * 53;
+            let g = det_host(vec![hidden, inter], base + 1, 0.25);
+            let u = det_host(vec![hidden, inter], base + 2, 0.25);
+            let d = det_host(vec![inter, hidden], base + 3, 0.25);
+            if e < 5 {
+                experts.push(ExpertPlacement::Resident(SwiGluMlp {
+                    gate_proj: LinearWeight::dense(b.upload_weight(&g).unwrap(), hidden, inter, None),
+                    up_proj: LinearWeight::dense(b.upload_weight(&u).unwrap(), hidden, inter, None),
+                    down_proj: LinearWeight::dense(b.upload_weight(&d).unwrap(), inter, hidden, None),
+                }));
+            } else {
+                let pinned = pack_expert_to_pinned(
+                    &b,
+                    HostLinearWeight::Dense {
+                        weight_kn: g,
+                        bias: None,
+                        in_features: hidden,
+                        out_features: inter,
+                    },
+                    HostLinearWeight::Dense {
+                        weight_kn: u,
+                        bias: None,
+                        in_features: hidden,
+                        out_features: inter,
+                    },
+                    HostLinearWeight::Dense {
+                        weight_kn: d,
+                        bias: None,
+                        in_features: inter,
+                        out_features: hidden,
+                    },
+                )
+                .unwrap();
+                experts.push(ExpertPlacement::Offloaded(Box::new(pinned)));
+            }
+        }
+        let moe = SparseMoe {
+            router,
+            router_bias: None,
+            experts,
+            top_k: 3,
+            norm_topk_prob: true,
+            shared_expert: None,
+            shared_expert_relu2: None,
+            shared_expert_gate: None,
+            sync_offload: false,
+            telemetry: Arc::new(OffloadTelemetry::new()),
+        };
+
+        let x_host = det_host(vec![seq_len, hidden], 777, 0.8);
+        let x_full = b.upload(&x_host).unwrap();
+        let y_batched = b
+            .download(&moe.forward(&b, &x_full).unwrap())
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
+
+        // Compare row-by-row against `seq_len == 1` direct per-row path!
+        let mut y_single = Vec::with_capacity(seq_len * hidden);
+        for t in 0..seq_len {
+            let x_row = b.slice_dim0(&x_full, t, 1).unwrap();
+            let y_row = b
+                .download(&moe.forward(&b, &x_row).unwrap())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            y_single.extend_from_slice(&y_row);
+        }
+
+        let err = max_abs_err(&y_batched, &y_single);
+        assert!(err < 1e-5, "batched scatter-reduce max_abs_err={err}");
+        assert!(cosine_similarity(&y_batched, &y_single) > 0.999999);
     }
 }

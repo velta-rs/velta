@@ -216,9 +216,13 @@ def parse_npu_smi_hbm_mib(output: str, device_id: int = 0) -> tuple[float, float
         cap = float(cap_m.group(1))
         return (cap * float(rate_m.group(1)) / 100.0, cap)
 
-    # Format 2: Tabular `npu-smi info` output (2 lines per NPU chip)
+    # Format 2: Tabular `npu-smi info` output (2 lines per NPU chip).
+    # In single-card containers where the host allocates physical NPU ID != 0 (e.g. NPU 5),
+    # fall back to the first visible HBM usage pair (>= 16000 MB) if `device_id` is absent.
     lines = output.splitlines()
     watching_dev = False
+    in_chip_row = False
+    first_fallback: tuple[float, float] | None = None
     dev_header_re = re.compile(r"^\|\s*(\d+)\s+\S+")
     usage_pair_re = re.compile(r"(\d+)\s*/\s*(\d+)")
     for line in lines:
@@ -231,13 +235,19 @@ def parse_npu_smi_hbm_mib(output: str, device_id: int = 0) -> tuple[float, float
         m = dev_header_re.match(line)
         if m and not re.search(r"[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9]", line):
             watching_dev = int(m.group(1)) == device_id
+            in_chip_row = True
             continue
-        if watching_dev:
+        if in_chip_row:
             pairs = usage_pair_re.findall(line)
             if pairs:
                 used_s, total_s = pairs[-1]
-                return (float(used_s), float(total_s))
-    return None
+                pair = (float(used_s), float(total_s))
+                if watching_dev:
+                    return pair
+                if first_fallback is None and pair[1] >= 16000.0:
+                    first_fallback = pair
+            in_chip_row = False
+    return first_fallback
 
 
 def sample_npu_hbm_mib(device_id: int = 0) -> tuple[float, float] | None:
