@@ -226,15 +226,24 @@ def cmd_download_datasets(args):
             except Exception as e:
                 print(f"[datasets] BFCL fallback ({url}): {e}", flush=True)
 
-    # 5. LongBench hotpotqa
+    # 5. LongBench hotpotqa (via direct jsonl or THUDM/LongBench data.zip)
     lb_dst = ddir / "longbench_hotpotqa.jsonl"
     if not lb_dst.exists():
         for url in [
             f"{HF_MIRROR}/datasets/THUDM/LongBench/resolve/main/data/hotpotqa.jsonl",
-            f"{HF_MIRROR}/datasets/zai-org/LongBench/resolve/main/data/hotpotqa.jsonl",
+            f"{HF_MIRROR}/datasets/THUDM/LongBench/resolve/main/data.zip",
         ]:
             try:
-                download_file_resume(url, lb_dst)
+                if url.endswith(".zip"):
+                    import zipfile
+                    zp = ddir / "longbench_data.zip"
+                    download_file_resume(url, zp)
+                    with zipfile.ZipFile(zp, "r") as zf:
+                        target = next(n for n in zf.namelist() if n.endswith("hotpotqa.jsonl"))
+                        lb_dst.write_bytes(zf.read(target))
+                    zp.unlink(missing_ok=True)
+                else:
+                    download_file_resume(url, lb_dst)
                 print(f"[datasets] LongBench ready: {lb_dst.stat().st_size} bytes", flush=True)
                 break
             except Exception as e:
@@ -285,9 +294,12 @@ def normalize_num(s: str | None) -> str | None:
 def wait_health(url: str, timeout: int = 600) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        code, _ = http_json(f"{url.rstrip('/')}/health", None, timeout=5)
-        if code == 200:
-            return True
+        try:
+            code, _ = http_json(f"{url.rstrip('/')}/health", None, timeout=5)
+            if code == 200:
+                return True
+        except Exception:
+            pass
         time.sleep(2)
     return False
 
@@ -451,74 +463,10 @@ def cmd_t2(args):
     url = args.url
 
     report: dict = {"url": url}
+    def flush_t2():
+        (res_dir / "t2_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # --- T2.1: GSM8K (>= 100 real questions) ---
-    gsm_pq = ddir / "gsm8k_test.parquet"
-    if gsm_pq.exists():
-        tbl = pqmod.read_table(gsm_pq)
-        qs = tbl.column("question").to_pylist()[: args.gsm8k_limit]
-        ans = tbl.column("answer").to_pylist()[: args.gsm8k_limit]
-        correct = 0
-        items = []
-        for idx, (q, a) in enumerate(zip(qs, ans)):
-            gold = normalize_num(extract_gsm8k_answer(a))
-            msgs = [
-                {"role": "system", "content": "You are a precise math solver. Show brief steps and end with `#### <final_number>`."},
-                {"role": "user", "content": q},
-            ]
-            code, resp, lat = chat_complete(url, msgs, max_tokens=512, extra={"reasoning_effort": "none"})
-            text = ""
-            if code == 200 and isinstance(resp, dict):
-                text = resp["choices"][0]["message"].get("content", "")
-            pred = normalize_num(extract_gsm8k_answer(text))
-            ok = (pred is not None and gold is not None and pred == gold)
-            if ok:
-                correct += 1
-            items.append({"idx": idx, "gold": gold, "pred": pred, "ok": ok, "http": code, "lat_s": round(lat, 2), "output": text[:400]})
-            if (idx + 1) % 20 == 0 or idx + 1 == len(qs):
-                print(f"[T2.1 GSM8K] {idx+1}/{len(qs)} acc={correct}/{idx+1} ({100*correct/(idx+1):.1f}%)", flush=True)
-        report["t2_1_gsm8k"] = {"total": len(qs), "correct": correct, "acc_pct": round(100 * correct / max(len(qs), 1), 2)}
-        (res_dir / "t2_1_gsm8k_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    # --- T2.2: MMLU-Pro (>= 100 real questions) ---
-    mmlu_pq = ddir / "mmlu_pro_test.parquet"
-    if mmlu_pq.exists():
-        tbl = pqmod.read_table(mmlu_pq)
-        rows = tbl.to_pylist()
-        # Stratified across disciplines (take stride across rows so all categories covered)
-        step = max(1, len(rows) // args.mmlu_limit)
-        sample = rows[::step][: args.mmlu_limit]
-        letters = "ABCDEFGHIJ"
-        correct = 0
-        items = []
-        for idx, row in enumerate(sample):
-            q = row["question"]
-            opts = row["options"]
-            gold = str(row["answer"]).strip().upper()
-            opt_txt = "\n".join(f"{letters[i]}. {o}" for i, o in enumerate(opts) if i < len(letters))
-            msgs = [
-                {"role": "system", "content": "Answer the multiple-choice question. End your response with `Answer: <LETTER>` (a single uppercase letter A-J)."},
-                {"role": "user", "content": f"{q}\n\n{opt_txt}"},
-            ]
-            code, resp, lat = chat_complete(url, msgs, max_tokens=256, extra={"reasoning_effort": "none"})
-            text = ""
-            if code == 200 and isinstance(resp, dict):
-                text = resp["choices"][0]["message"].get("content", "")
-            cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-            m = re.findall(r"(?:Answer|答案)\s*[:：]?\s*\(?([A-J])\)?", cleaned, flags=re.I)
-            if not m:
-                m = re.findall(r"\b([A-J])\b", cleaned)
-            pred = m[-1].upper() if m else None
-            ok = pred == gold
-            if ok:
-                correct += 1
-            items.append({"idx": idx, "category": row.get("category", ""), "gold": gold, "pred": pred, "ok": ok, "http": code, "lat_s": round(lat, 2)})
-            if (idx + 1) % 20 == 0 or idx + 1 == len(sample):
-                print(f"[T2.2 MMLU-Pro] {idx+1}/{len(sample)} acc={correct}/{idx+1} ({100*correct/(idx+1):.1f}%)", flush=True)
-        report["t2_2_mmlu_pro"] = {"total": len(sample), "correct": correct, "acc_pct": round(100 * correct / max(len(sample), 1), 2)}
-        (res_dir / "t2_2_mmlu_pro_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    # --- T2.3: BFCL (>= 50 real function-calling prompts) ---
+    # --- T2.3 FIRST (fast ~5 min): BFCL (>= 50 real function-calling prompts) ---
     bfcl_path = ddir / "bfcl_simple.json"
     if bfcl_path.exists():
         raw_lines = [ln.strip() for ln in bfcl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -527,7 +475,6 @@ def cmd_t2(args):
         schema_valid = 0
         items = []
         for idx, row in enumerate(sample):
-            # Convert BFCL format to OpenAI messages + tools
             q_turns = row.get("question", [])
             msgs = q_turns[0] if (q_turns and isinstance(q_turns[0], list)) else [{"role": "user", "content": str(q_turns)}]
             funcs = row.get("function", [])
@@ -535,13 +482,12 @@ def cmd_t2(args):
             func_map = {}
             for fn in funcs:
                 params = fn.get("parameters", {"type": "object", "properties": {}})
-                # Normalize BFCL "dict" type to JSON Schema "object"
                 if params.get("type") == "dict":
                     params = dict(params)
                     params["type"] = "object"
                 tools.append({"type": "function", "function": {"name": fn["name"], "description": fn.get("description", ""), "parameters": params}})
                 func_map[fn["name"]] = params
-            code, resp, lat = chat_complete(url, msgs, max_tokens=256, extra={"tools": tools, "tool_choice": "auto", "reasoning_effort": "none"})
+            code, resp, lat = chat_complete(url, msgs, max_tokens=200, extra={"tools": tools, "tool_choice": "auto", "reasoning_effort": "none"})
             j_ok = False
             s_ok = False
             tc_parsed = None
@@ -581,8 +527,9 @@ def cmd_t2(args):
             "schema_pct": round(100 * schema_valid / max(len(sample), 1), 2),
         }
         (res_dir / "t2_3_bfcl_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        flush_t2()
 
-    # --- T2.4: reasoning_effort 4 tiers (none / low / medium / high) x 5 prompts ---
+    # --- T2.4 SECOND (fast ~5 min): reasoning_effort 4 tiers (none / low / medium / high) x 5 prompts ---
     re_prompts = [
         "Compute 17 * 23 + 45 - 12 and give the final integer.",
         "If 3x + 7 = 28, what is x^2 + 1?",
@@ -594,7 +541,7 @@ def cmd_t2(args):
     for effort in ["none", "low", "medium", "high"]:
         tier_rows = []
         for idx, p in enumerate(re_prompts):
-            code, resp, lat = chat_complete(url, [{"role": "user", "content": p}], max_tokens=1024, extra={"reasoning_effort": effort})
+            code, resp, lat = chat_complete(url, [{"role": "user", "content": p}], max_tokens=768, extra={"reasoning_effort": effort})
             content = ""
             comp_toks = 0
             if code == 200 and isinstance(resp, dict):
@@ -616,8 +563,75 @@ def cmd_t2(args):
         re_summary[effort] = {"avg_completion_tokens": round(avg_tok, 1), "avg_think_chars": round(avg_think, 1), "items": tier_rows}
         print(f"[T2.4 reasoning_effort={effort}] avg_comp_toks={avg_tok:.1f} avg_think_chars={avg_think:.1f}", flush=True)
     report["t2_4_reasoning_effort"] = re_summary
+    flush_t2()
 
-    (res_dir / "t2_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    # --- T2.1: GSM8K (>= 100 real questions) ---
+    gsm_pq = ddir / "gsm8k_test.parquet"
+    if gsm_pq.exists():
+        tbl = pqmod.read_table(gsm_pq)
+        qs = tbl.column("question").to_pylist()[: args.gsm8k_limit]
+        ans = tbl.column("answer").to_pylist()[: args.gsm8k_limit]
+        correct = 0
+        items = []
+        for idx, (q, a) in enumerate(zip(qs, ans)):
+            gold = normalize_num(extract_gsm8k_answer(a))
+            msgs = [
+                {"role": "system", "content": "Solve concisely in a few short lines and end with `#### <final_number>`."},
+                {"role": "user", "content": q},
+            ]
+            code, resp, lat = chat_complete(url, msgs, max_tokens=320, extra={"reasoning_effort": "none"})
+            text = ""
+            if code == 200 and isinstance(resp, dict):
+                text = resp["choices"][0]["message"].get("content", "")
+            pred = normalize_num(extract_gsm8k_answer(text))
+            ok = (pred is not None and gold is not None and pred == gold)
+            if ok:
+                correct += 1
+            items.append({"idx": idx, "gold": gold, "pred": pred, "ok": ok, "http": code, "lat_s": round(lat, 2), "output": text[:400]})
+            if (idx + 1) % 20 == 0 or idx + 1 == len(qs):
+                print(f"[T2.1 GSM8K] {idx+1}/{len(qs)} acc={correct}/{idx+1} ({100*correct/(idx+1):.1f}%)", flush=True)
+        report["t2_1_gsm8k"] = {"total": len(qs), "correct": correct, "acc_pct": round(100 * correct / max(len(qs), 1), 2)}
+        (res_dir / "t2_1_gsm8k_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        flush_t2()
+
+    # --- T2.2: MMLU-Pro (>= 100 real questions) ---
+    mmlu_pq = ddir / "mmlu_pro_test.parquet"
+    if mmlu_pq.exists():
+        tbl = pqmod.read_table(mmlu_pq)
+        rows = tbl.to_pylist()
+        step = max(1, len(rows) // args.mmlu_limit)
+        sample = rows[::step][: args.mmlu_limit]
+        letters = "ABCDEFGHIJ"
+        correct = 0
+        items = []
+        for idx, row in enumerate(sample):
+            q = row["question"]
+            opts = row["options"]
+            gold = str(row["answer"]).strip().upper()
+            opt_txt = "\n".join(f"{letters[i]}. {o}" for i, o in enumerate(opts) if i < len(letters))
+            msgs = [
+                {"role": "system", "content": "Answer briefly and end with `Answer: <LETTER>` (one uppercase letter A-J)."},
+                {"role": "user", "content": f"{q}\n\n{opt_txt}"},
+            ]
+            code, resp, lat = chat_complete(url, msgs, max_tokens=128, extra={"reasoning_effort": "none"})
+            text = ""
+            if code == 200 and isinstance(resp, dict):
+                text = resp["choices"][0]["message"].get("content", "")
+            cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+            m = re.findall(r"(?:Answer|答案)\s*[:：]?\s*\(?([A-J])\)?", cleaned, flags=re.I)
+            if not m:
+                m = re.findall(r"\b([A-J])\b", cleaned)
+            pred = m[-1].upper() if m else None
+            ok = pred == gold
+            if ok:
+                correct += 1
+            items.append({"idx": idx, "category": row.get("category", ""), "gold": gold, "pred": pred, "ok": ok, "http": code, "lat_s": round(lat, 2)})
+            if (idx + 1) % 20 == 0 or idx + 1 == len(sample):
+                print(f"[T2.2 MMLU-Pro] {idx+1}/{len(sample)} acc={correct}/{idx+1} ({100*correct/(idx+1):.1f}%)", flush=True)
+        report["t2_2_mmlu_pro"] = {"total": len(sample), "correct": correct, "acc_pct": round(100 * correct / max(len(sample), 1), 2)}
+        (res_dir / "t2_2_mmlu_pro_items.json").write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        flush_t2()
+
     print(f"[T2] saved -> {res_dir / 't2_report.json'}", flush=True)
 
 
