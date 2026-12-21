@@ -1798,3 +1798,97 @@ pub(crate) fn grouped_matmul_v4(
         },
     )
 }
+
+pub(crate) fn swi_glu(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.swi_glu, "aclnnSwiGlu")?;
+    let tx = create_tensor(libs, x, "aclnnSwiGlu")?;
+    let tout = create_tensor(libs, out, "aclnnSwiGlu")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnSwiGluGetWorkspaceSize",
+        "aclnnSwiGlu",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(tx.as_const_ptr(), dim, tout.as_const_ptr(), ws_sz, exec)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grouped_matmul_weight_nz(
+    ctx: &DeviceContext,
+    x: &[TensorDesc<'_>],
+    weight_nz: &[TensorDesc<'_>],
+    bias: Option<&[TensorDesc<'_>]>,
+    antiquant_scale: Option<&[TensorDesc<'_>]>,
+    antiquant_offset: Option<&[TensorDesc<'_>]>,
+    group_list: Option<&TensorDesc<'_>>,
+    split_item: i64,
+    group_type: i64,
+    group_list_type: i64,
+    act_type: i64,
+    quant_group_size: i64,
+    out: &[TensorDesc<'_>],
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(
+        libs.aclnn.grouped_matmul_weight_nz,
+        "aclnnGroupedMatmulWeightNz",
+    )?;
+    let lx = create_tensor_list_from_descs(libs, x, "aclnnGroupedMatmulWeightNz")?;
+    let lw = create_tensor_list_from_descs(libs, weight_nz, "aclnnGroupedMatmulWeightNz")?;
+    let lbias = create_opt_tensor_list_from_descs(libs, bias, "aclnnGroupedMatmulWeightNz")?;
+    let las =
+        create_opt_tensor_list_from_descs(libs, antiquant_scale, "aclnnGroupedMatmulWeightNz")?;
+    let lao =
+        create_opt_tensor_list_from_descs(libs, antiquant_offset, "aclnnGroupedMatmulWeightNz")?;
+    let tgroup = create_opt_tensor(libs, group_list, "aclnnGroupedMatmulWeightNz")?;
+    let lout = create_tensor_list_from_descs(libs, out, "aclnnGroupedMatmulWeightNz")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnGroupedMatmulWeightNzGetWorkspaceSize",
+        "aclnnGroupedMatmulWeightNz",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                lx.as_const_ptr(),
+                lw.as_const_ptr(),
+                opt_tensor_list_ptr(&lbias),
+                ptr::null(), // scaleOptional
+                ptr::null(), // offsetOptional
+                opt_tensor_list_ptr(&las),
+                opt_tensor_list_ptr(&lao),
+                ptr::null(), // perTokenScaleOptional
+                opt_tensor_ptr(&tgroup),
+                ptr::null(), // activationInputOptional
+                ptr::null(), // activationQuantScaleOptional
+                ptr::null(), // activationQuantOffsetOptional
+                split_item,
+                group_type,
+                group_list_type,
+                act_type,
+                ptr::null_mut(), // tuningConfigOptional
+                quant_group_size,
+                lout.as_mut_ptr(),
+                ptr::null_mut(), // activationFeatureOutOptional
+                ptr::null_mut(), // dynQuantScaleOutOptional
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}

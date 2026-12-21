@@ -1,7 +1,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::core::backend::{moe_topk_gating_f32_rows, BackendTensor, CpuBuffer, OpBackend};
+use crate::core::backend::{
+    moe_topk_gating_f32_rows, BackendTensor, CpuBuffer, LinearWeight, OpBackend,
+};
 use crate::core::offload::{
     reconstruct_cpu_expert, PackedExpertDesc, PinnedBuffer, PinnedExpertWeights,
     StagedExpertWeights,
@@ -20,6 +22,7 @@ use crate::error::{InferError, InferResult};
 #[derive(Clone)]
 pub struct CpuMockBackend {
     compute_dtype: DType,
+    grouped_linear_enabled: bool,
     /// Double-buffered mock staging slots mirroring `CannBackend`'s dual-stream HBM staging pool.
     staging_slots: Arc<Mutex<[Option<CpuBuffer>; 2]>>,
 }
@@ -28,6 +31,7 @@ impl fmt::Debug for CpuMockBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CpuMockBackend")
             .field("compute_dtype", &self.compute_dtype)
+            .field("grouped_linear_enabled", &self.grouped_linear_enabled)
             .finish()
     }
 }
@@ -42,8 +46,14 @@ impl CpuMockBackend {
     pub fn new(compute_dtype: DType) -> Self {
         Self {
             compute_dtype,
+            grouped_linear_enabled: true,
             staging_slots: Arc::new(Mutex::new([None, None])),
         }
+    }
+
+    pub fn with_grouped_linear(mut self, enabled: bool) -> Self {
+        self.grouped_linear_enabled = enabled;
+        self
     }
 
     fn read_host(&self, t: &BackendTensor) -> InferResult<HostTensor> {
@@ -937,6 +947,75 @@ impl OpBackend for CpuMockBackend {
         let xv = self.read_host(x)?.to_f32_vec()?;
         let out: Vec<f32> = xv.into_iter().map(silu_f32).collect();
         self.write_f32(x.shape().to_vec(), &out, x.dtype())
+    }
+
+    fn swiglu(&self, gate_up: &BackendTensor) -> InferResult<BackendTensor> {
+        let sh = gate_up.shape();
+        if sh.is_empty() {
+            return Err(InferError::Shape("swiglu requires rank >= 1".into()));
+        }
+        let last = *sh.last().unwrap();
+        if last == 0 || !last.is_multiple_of(2) {
+            return Err(InferError::Shape(format!(
+                "swiglu requires positive even last dim, got {sh:?}"
+            )));
+        }
+        let inter = last / 2;
+        let rows = gate_up.num_elems() / last;
+        let (gate, up) = self.split_interleaved_halves(gate_up, rows, inter)?;
+        let act = self.silu(&gate)?;
+        let prod = self.mul(&act, &up)?;
+        let mut out_shape = sh[..sh.len() - 1].to_vec();
+        out_shape.push(inter);
+        self.reshape(&prod, &out_shape)
+    }
+
+    fn grouped_linear_into(
+        &self,
+        xs: &[BackendTensor],
+        weights: &[&LinearWeight],
+        outs: &[BackendTensor],
+    ) -> InferResult<bool> {
+        if xs.len() != weights.len() || xs.len() != outs.len() {
+            return Err(InferError::Shape(format!(
+                "grouped_linear_into list length mismatch: xs={}, weights={}, outs={}",
+                xs.len(),
+                weights.len(),
+                outs.len()
+            )));
+        }
+        if !self.grouped_linear_enabled || xs.is_empty() {
+            return Ok(false);
+        }
+        let all_dense = weights.iter().all(|w| matches!(w, LinearWeight::Dense(_)));
+        let all_w4a16 = weights
+            .iter()
+            .all(|w| matches!(w, LinearWeight::QuantW4A16(_)));
+        if !all_dense && !all_w4a16 {
+            return Ok(false);
+        }
+        for ((x, w), out) in xs.iter().zip(weights.iter()).zip(outs.iter()) {
+            let xsh = x.shape();
+            let osh = out.shape();
+            if xsh.len() != 2 || osh.len() != 2 || xsh[0] != osh[0] {
+                return Err(InferError::Shape(format!(
+                    "grouped_linear_into expects 2D [M, K] -> [M, N], got x={xsh:?}, out={osh:?}"
+                )));
+            }
+            let y = w.forward(self, x)?;
+            if y.shape() != osh || y.dtype() != out.dtype() {
+                return Err(InferError::Shape(format!(
+                    "grouped_linear_into output mismatch: computed {:?}/{:?} vs dst {:?}/{:?}",
+                    y.shape(),
+                    y.dtype(),
+                    osh,
+                    out.dtype()
+                )));
+            }
+            let bytes = y.as_cpu()?.read_bytes();
+            out.as_cpu()?.write_bytes(&bytes)?;
+        }
+        Ok(true)
     }
 
     fn sigmoid(&self, x: &BackendTensor) -> InferResult<BackendTensor> {
@@ -1876,5 +1955,158 @@ mod tests {
             b_f32.linear_nt(&a_i4, &b_i4),
             Err(InferError::DType(_))
         ));
+    }
+
+    #[test]
+    fn swiglu_and_grouped_linear_into_parity_and_fallback() {
+        // 1. `swiglu` matches `split_interleaved_halves + silu + mul` for 2D and 3D inputs (F32 & BF16).
+        for dtype in [DType::F32, DType::BF16] {
+            let b = CpuMockBackend::new(dtype);
+            for shape in [vec![3usize, 12usize], vec![2usize, 3usize, 8usize]] {
+                let n: usize = shape.iter().product();
+                let vals: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.21 - 0.3).sin() * 1.1).collect();
+                let x = b.upload(&HostTensor::from_f32(shape.clone(), &vals, dtype).unwrap()).unwrap();
+                let y = b.swiglu(&x).unwrap();
+                let last = *shape.last().unwrap();
+                let inter = last / 2;
+                let rows = n / last;
+                let (g, u) = b.split_interleaved_halves(&x, rows, inter).unwrap();
+                let ref_prod = b.mul(&b.silu(&g).unwrap(), &u).unwrap();
+                let mut exp_shape = shape[..shape.len() - 1].to_vec();
+                exp_shape.push(inter);
+                let y_ref = b.reshape(&ref_prod, &exp_shape).unwrap();
+                assert_eq!(y.shape(), exp_shape.as_slice());
+                assert_eq!(
+                    b.download(&y).unwrap().to_f32_vec().unwrap(),
+                    b.download(&y_ref).unwrap().to_f32_vec().unwrap()
+                );
+            }
+            // Odd and zero last dims rejected.
+            let x_odd = b.zeros(&[2, 7], dtype).unwrap();
+            assert!(matches!(b.swiglu(&x_odd), Err(InferError::Shape(_))));
+            let x_zero = b.zeros(&[2, 0], dtype).unwrap();
+            assert!(matches!(b.swiglu(&x_zero), Err(InferError::Shape(_))));
+        }
+
+        // 2. `grouped_linear_into` exact parity for Dense & QuantW4A16 batches, plus toggle fallback.
+        let b_on = CpuMockBackend::new(DType::BF16);
+        let b_off = CpuMockBackend::new(DType::BF16).with_grouped_linear(false);
+        let (k, n) = (16usize, 8usize);
+        let x0 = b_on
+            .upload(
+                &HostTensor::from_f32(
+                    vec![2, k],
+                    &(0..2 * k).map(|i| (i as f32) * 0.05 - 0.4).collect::<Vec<_>>(),
+                    DType::BF16,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x1 = b_on
+            .upload(
+                &HostTensor::from_f32(
+                    vec![3, k],
+                    &(0..3 * k).map(|i| ((i as f32) * 0.13).cos() * 0.5).collect::<Vec<_>>(),
+                    DType::BF16,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let w0 = LinearWeight::dense(
+            b_on.upload_weight(
+                &HostTensor::from_f32(
+                    vec![k, n],
+                    &(0..k * n).map(|i| ((i as f32) * 0.17).sin() * 0.3).collect::<Vec<_>>(),
+                    DType::BF16,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            k,
+            n,
+            None,
+        );
+        let w1 = LinearWeight::dense(
+            b_on.upload_weight(
+                &HostTensor::from_f32(
+                    vec![k, n],
+                    &(0..k * n).map(|i| ((i as f32) * 0.29).cos() * 0.3).collect::<Vec<_>>(),
+                    DType::BF16,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            k,
+            n,
+            None,
+        );
+        let o0 = b_on.alloc(&[2, n], DType::BF16).unwrap();
+        let o1 = b_on.alloc(&[3, n], DType::BF16).unwrap();
+
+        let xs = [x0.clone(), x1.clone()];
+        let ws = [&w0, &w1];
+        let outs = [o0.clone(), o1.clone()];
+        assert!(b_on.grouped_linear_into(&xs, &ws, &outs).unwrap());
+        assert_eq!(
+            b_on.download(&o0).unwrap().to_f32_vec().unwrap(),
+            b_on.download(&w0.forward(&b_on, &x0).unwrap()).unwrap().to_f32_vec().unwrap()
+        );
+        assert_eq!(
+            b_on.download(&o1).unwrap().to_f32_vec().unwrap(),
+            b_on.download(&w1.forward(&b_on, &x1).unwrap()).unwrap().to_f32_vec().unwrap()
+        );
+        // Disabled backend returns Ok(false) cleanly.
+        assert!(!b_off.grouped_linear_into(&xs, &ws, &outs).unwrap());
+        // Mismatched lengths return Err(InferError::Shape).
+        assert!(matches!(
+            b_on.grouped_linear_into(&xs[..1], &ws, &outs),
+            Err(InferError::Shape(_))
+        ));
+
+        // Homogeneous QuantW4A16 (I8) batch succeeds; heterogeneous (Dense + QuantW4A16) returns Ok(false).
+        let q_w0 = LinearWeight::QuantW4A16(Box::new(crate::core::backend::QuantLinearData {
+            weight_kn: b_on
+                .upload_weight(
+                    &HostTensor::from_raw(vec![k, n], DType::I8, vec![3u8; k * n]).unwrap(),
+                )
+                .unwrap(),
+            scale: b_on
+                .upload_weight(
+                    &HostTensor::from_f32(vec![1, n], &vec![0.125f32; n], DType::BF16).unwrap(),
+                )
+                .unwrap(),
+            offset: None,
+            group_size: 0,
+            in_features: k,
+            out_features: n,
+            bias: None,
+        }));
+        let q_w1 = LinearWeight::QuantW4A16(Box::new(crate::core::backend::QuantLinearData {
+            weight_kn: b_on
+                .upload_weight(
+                    &HostTensor::from_raw(vec![k, n], DType::I8, vec![254u8; k * n]).unwrap(),
+                )
+                .unwrap(),
+            scale: b_on
+                .upload_weight(
+                    &HostTensor::from_f32(vec![1, n], &vec![0.25f32; n], DType::BF16).unwrap(),
+                )
+                .unwrap(),
+            offset: None,
+            group_size: 0,
+            in_features: k,
+            out_features: n,
+            bias: None,
+        }));
+        assert!(b_on.grouped_linear_into(&xs, &[&q_w0, &q_w1], &outs).unwrap());
+        assert_eq!(
+            b_on.download(&o0).unwrap().to_f32_vec().unwrap(),
+            b_on.download(&q_w0.forward(&b_on, &x0).unwrap()).unwrap().to_f32_vec().unwrap()
+        );
+        assert_eq!(
+            b_on.download(&o1).unwrap().to_f32_vec().unwrap(),
+            b_on.download(&q_w1.forward(&b_on, &x1).unwrap()).unwrap().to_f32_vec().unwrap()
+        );
+        assert!(!b_on.grouped_linear_into(&xs, &[&w0, &q_w1], &outs).unwrap());
     }
 }

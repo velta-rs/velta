@@ -121,6 +121,8 @@ pub(crate) struct AclnnFns {
     pub weight_quant_batch_matmul_nz: Option<AclnnOpPair<AclnnWeightQuantBatchMatmulV2WsFn>>,
     pub moe_gating_top_k_softmax_v2: Option<AclnnOpPair<AclnnMoeGatingTopKSoftmaxV2WsFn>>,
     pub grouped_matmul_v4: Option<AclnnOpPair<AclnnGroupedMatmulV4WsFn>>,
+    pub swi_glu: Option<AclnnOpPair<AclnnSwiGluWsFn>>,
+    pub grouped_matmul_weight_nz: Option<AclnnOpPair<AclnnGroupedMatmulWeightNzWsFn>>,
 }
 
 /// Owns the dynamically loaded CANN shared libraries and resolved symbol tables.
@@ -591,6 +593,12 @@ impl CannLibraries {
                     b"aclnnGroupedMatmulV4GetWorkspaceSize\0",
                     b"aclnnGroupedMatmulV4\0",
                 ),
+                swi_glu: load_op_pair(&opapi, b"aclnnSwiGluGetWorkspaceSize\0", b"aclnnSwiGlu\0"),
+                grouped_matmul_weight_nz: load_op_pair(
+                    &opapi,
+                    b"aclnnGroupedMatmulWeightNzGetWorkspaceSize\0",
+                    b"aclnnGroupedMatmulWeightNz\0",
+                ),
             };
 
             let probe_950 = Probe950Flags {
@@ -635,6 +643,8 @@ impl CannLibraries {
         let has_weight_quant_batch_matmul_nz = self.aclnn.weight_quant_batch_matmul_nz.is_some();
         let has_moe_gating_top_k_softmax_v2 = self.aclnn.moe_gating_top_k_softmax_v2.is_some();
         let has_grouped_matmul_v4 = self.aclnn.grouped_matmul_v4.is_some();
+        let has_swi_glu = self.aclnn.swi_glu.is_some();
+        let has_grouped_matmul_weight_nz = self.aclnn.grouped_matmul_weight_nz.is_some();
 
         SymbolReport {
             acl_graph: self.graph.is_some(),
@@ -643,6 +653,8 @@ impl CannLibraries {
             has_weight_quant_batch_matmul_nz,
             has_moe_gating_top_k_softmax_v2,
             has_grouped_matmul_v4,
+            has_swi_glu,
+            has_grouped_matmul_weight_nz,
             has_dynamic_quant: self.probe_950.has_dynamic_quant,
             has_quant_batch_matmul_v3: self.probe_950.has_quant_batch_matmul_v3,
             has_quant_matmul_v4: self.probe_950.has_quant_matmul_v4,
@@ -719,6 +731,8 @@ impl CannLibraries {
                     has_moe_gating_top_k_softmax_v2,
                 ),
                 ("aclnnGroupedMatmulV4", has_grouped_matmul_v4),
+                ("aclnnSwiGlu", has_swi_glu),
+                ("aclnnGroupedMatmulWeightNz", has_grouped_matmul_weight_nz),
             ],
         }
     }

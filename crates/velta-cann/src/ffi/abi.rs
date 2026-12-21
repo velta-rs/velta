@@ -459,3 +459,39 @@ pub type AclnnGroupedMatmulV4WsFn = unsafe extern "C" fn(
     *mut u64,      // wsSize
     *mut *mut c_void,
 ) -> i32;
+
+// SwiGlu (5 args, verified CANN 9.2.1 `aclnn_swi_glu.h`)
+pub type AclnnSwiGluWsFn = unsafe extern "C" fn(
+    *const c_void, // x
+    i64,           // dim
+    *const c_void, // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// GroupedMatmulWeightNz (23 args, verified CANN 9.2.1 `aclnn_grouped_matmul_weight_nz.h`)
+pub type AclnnGroupedMatmulWeightNzWsFn = unsafe extern "C" fn(
+    *const c_void, // x (aclTensorList*)
+    *const c_void, // weight (aclTensorList*)
+    *const c_void, // biasOptional (aclTensorList*)
+    *const c_void, // scaleOptional (aclTensorList*)
+    *const c_void, // offsetOptional (aclTensorList*)
+    *const c_void, // antiquantScaleOptional (aclTensorList*)
+    *const c_void, // antiquantOffsetOptional (aclTensorList*)
+    *const c_void, // perTokenScaleOptional (aclTensorList*)
+    *const c_void, // groupListOptional (aclTensor*)
+    *const c_void, // activationInputOptional (aclTensorList*)
+    *const c_void, // activationQuantScaleOptional (aclTensorList*)
+    *const c_void, // activationQuantOffsetOptional (aclTensorList*)
+    i64,           // splitItem
+    i64,           // groupType
+    i64,           // groupListType
+    i64,           // actType
+    *mut c_void,   // tuningConfigOptional (aclIntArray*)
+    i64,           // quantGroupSize
+    *mut c_void,   // out (aclTensorList*)
+    *mut c_void,   // activationFeatureOutOptional (aclTensorList*)
+    *mut c_void,   // dynQuantScaleOutOptional (aclTensorList*)
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;

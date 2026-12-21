@@ -533,6 +533,17 @@ pub trait OpBackend: Send + Sync {
     ) -> InferResult<BackendTensor>;
 
     fn silu(&self, x: &BackendTensor) -> InferResult<BackendTensor>;
+    /// Fused SwiGLU activation along last dim: `x [..., 2*I] -> silu(x[..., :I]) * x[..., I:] [..., I]`.
+    fn swiglu(&self, gate_up: &BackendTensor) -> InferResult<BackendTensor>;
+    /// Execute a homogeneous batch of independent 2D linear projections `outs[i] = xs[i] @ weights[i]`
+    /// using a single native grouped NPU kernel (e.g. `aclnnGroupedMatmulWeightNz`).
+    /// Returns `Ok(true)` if executed natively into `outs`, or `Ok(false)` to fall back to per-expert loop.
+    fn grouped_linear_into(
+        &self,
+        xs: &[BackendTensor],
+        weights: &[&LinearWeight],
+        outs: &[BackendTensor],
+    ) -> InferResult<bool>;
     fn sigmoid(&self, x: &BackendTensor) -> InferResult<BackendTensor>;
     fn softplus(&self, x: &BackendTensor, beta: f32, threshold: f32) -> InferResult<BackendTensor>;
     fn exp(&self, x: &BackendTensor) -> InferResult<BackendTensor>;

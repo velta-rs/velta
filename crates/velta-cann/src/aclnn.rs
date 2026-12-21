@@ -1381,6 +1381,66 @@ impl<'a> AclnnOps<'a> {
             stream.raw(),
         )
     }
+
+    /// Fused SwiGLU activation along `dim`: `out = silu(x_left) * x_right` (`aclnnSwiGlu`).
+    pub fn swi_glu(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        let (dx, dout) = validate_swi_glu_args(x, dim, out)?;
+        ffi_aclnn::swi_glu(self.rt.ctx(), &dx, dim, &dout, ws, stream.raw())
+    }
+
+    /// Grouped batched matrix multiply with `Format::FractalNz` weights (`aclnnGroupedMatmulWeightNz`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_matmul_weight_nz(
+        &self,
+        x: &[TensorView],
+        weight_nz: &[TensorView],
+        bias: Option<&[TensorView]>,
+        antiquant_scale: Option<&[TensorView]>,
+        antiquant_offset: Option<&[TensorView]>,
+        group_list: Option<&TensorView>,
+        split_item: i64,
+        group_type: i64,
+        group_list_type: i64,
+        act_type: i64,
+        quant_group_size: i64,
+        out: &[TensorView],
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        let descs = validate_grouped_matmul_weight_nz_args(
+            x,
+            weight_nz,
+            bias,
+            antiquant_scale,
+            antiquant_offset,
+            group_list,
+            out,
+        )?;
+        ffi_aclnn::grouped_matmul_weight_nz(
+            self.rt.ctx(),
+            &descs.x,
+            &descs.weight,
+            descs.bias.as_deref(),
+            descs.antiquant_scale.as_deref(),
+            descs.antiquant_offset.as_deref(),
+            descs.group_list.as_ref(),
+            split_item,
+            group_type,
+            group_list_type,
+            act_type,
+            quant_group_size,
+            &descs.out,
+            ws,
+            stream.raw(),
+        )
+    }
 }
 
 pub(crate) fn validate_incre_flash_attention_v4_paged(
@@ -1568,6 +1628,109 @@ pub(crate) fn validate_grouped_matmul_v4_args<'a>(
     Ok(GroupedMatmulV4Descs {
         x: views_to_descs(x)?,
         weight: views_to_descs(weight)?,
+        bias: bias
+            .filter(|s| !s.is_empty())
+            .map(views_to_descs)
+            .transpose()?,
+        antiquant_scale: antiquant_scale
+            .filter(|s| !s.is_empty())
+            .map(views_to_descs)
+            .transpose()?,
+        antiquant_offset: antiquant_offset
+            .filter(|s| !s.is_empty())
+            .map(views_to_descs)
+            .transpose()?,
+        group_list: group_list.map(TensorView::to_ffi_desc).transpose()?,
+        out: views_to_descs(out)?,
+    })
+}
+
+pub(crate) fn validate_swi_glu_args<'a>(
+    x: &'a TensorView,
+    dim: i64,
+    out: &'a TensorView,
+) -> CannResult<(TensorDesc<'a>, TensorDesc<'a>)> {
+    if x.shape.is_empty() {
+        return Err(CannError::InvalidShape(
+            "swi_glu requires x rank >= 1".into(),
+        ));
+    }
+    let rank = x.shape.len() as i64;
+    let axis_i64 = if dim < 0 { rank + dim } else { dim };
+    if axis_i64 < 0 || axis_i64 >= rank {
+        return Err(CannError::InvalidArgument(format!(
+            "swi_glu dim {dim} out of range for shape {:?}",
+            x.shape
+        )));
+    }
+    let axis = axis_i64 as usize;
+    let split_dim = x.shape[axis];
+    if split_dim <= 0 || split_dim % 2 != 0 {
+        return Err(CannError::InvalidShape(format!(
+            "swi_glu requires positive even dimension along dim={dim}, got shape {:?}",
+            x.shape
+        )));
+    }
+    if x.dtype != out.dtype {
+        return Err(CannError::InvalidArgument(format!(
+            "swi_glu dtype mismatch: x={:?}, out={:?}",
+            x.dtype, out.dtype
+        )));
+    }
+    let mut expected_out = x.shape.clone();
+    expected_out[axis] = split_dim / 2;
+    if out.shape != expected_out {
+        return Err(CannError::InvalidShape(format!(
+            "swi_glu out shape {:?} != expected {expected_out:?} for x={:?}, dim={dim}",
+            out.shape, x.shape
+        )));
+    }
+    Ok((x.to_ffi_desc()?, out.to_ffi_desc()?))
+}
+
+pub(crate) fn validate_grouped_matmul_weight_nz_args<'a>(
+    x: &'a [TensorView],
+    weight_nz: &'a [TensorView],
+    bias: Option<&'a [TensorView]>,
+    antiquant_scale: Option<&'a [TensorView]>,
+    antiquant_offset: Option<&'a [TensorView]>,
+    group_list: Option<&'a TensorView>,
+    out: &'a [TensorView],
+) -> CannResult<GroupedMatmulV4Descs<'a>> {
+    if x.is_empty() {
+        return Err(CannError::InvalidArgument(
+            "grouped_matmul_weight_nz requires non-empty x tensor list".into(),
+        ));
+    }
+    if weight_nz.len() != x.len() || out.len() != x.len() {
+        return Err(CannError::InvalidArgument(format!(
+            "grouped_matmul_weight_nz list length mismatch: x={}, weight_nz={}, out={}",
+            x.len(),
+            weight_nz.len(),
+            out.len()
+        )));
+    }
+    for (name, opt_list) in [
+        ("bias", bias),
+        ("antiquant_scale", antiquant_scale),
+        ("antiquant_offset", antiquant_offset),
+    ] {
+        if let Some(list) = opt_list.filter(|s| !s.is_empty()) {
+            if list.len() != x.len() {
+                return Err(CannError::InvalidArgument(format!(
+                    "grouped_matmul_weight_nz {name} len {} != x len {}",
+                    list.len(),
+                    x.len()
+                )));
+            }
+        }
+    }
+    for w in weight_nz {
+        require_fractal_nz(w, "grouped_matmul_weight_nz", "weight_nz")?;
+    }
+    Ok(GroupedMatmulV4Descs {
+        x: views_to_descs(x)?,
+        weight: views_to_descs(weight_nz)?,
         bias: bias
             .filter(|s| !s.is_empty())
             .map(views_to_descs)

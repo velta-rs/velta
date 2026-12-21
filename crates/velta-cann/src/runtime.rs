@@ -110,6 +110,8 @@ pub struct SymbolReport {
     pub has_weight_quant_batch_matmul_nz: bool,
     pub has_moe_gating_top_k_softmax_v2: bool,
     pub has_grouped_matmul_v4: bool,
+    pub has_swi_glu: bool,
+    pub has_grouped_matmul_weight_nz: bool,
     pub has_dynamic_quant: bool,
     pub has_quant_batch_matmul_v3: bool,
     pub has_quant_matmul_v4: bool,

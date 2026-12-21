@@ -7,7 +7,9 @@ use velta_cann::{
     HardwareProfile, HostPinnedBuf, SocFamily, Stream, TensorView, WeightArena, WorkspaceArena,
 };
 
-use crate::core::backend::{moe_topk_gating_f32_rows, BackendTensor, CapturedGraph, OpBackend};
+use crate::core::backend::{
+    moe_topk_gating_f32_rows, BackendTensor, CapturedGraph, LinearWeight, OpBackend,
+};
 use crate::core::cpu_mock::CpuMockBackend;
 use crate::core::offload::{
     reconstruct_cann_expert, PackedExpertDesc, PinnedBuffer, PinnedExpertWeights,
@@ -25,6 +27,7 @@ const GRAPH_WORKSPACE_MIN_BYTES: usize = 32 * 1024 * 1024; // 32 MiB frozen grap
 const GRAPH_WORKSPACE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB ceiling so prefill/NZ peaks don't bloat graph HBM
 const GRAPH_RSTD_BYTES: usize = 1024 * 1024; // 1 MiB permanent frozen rstd buffer for AclGraph
 const CAUSAL_MASK_DIM: usize = 2048;
+const GROUPED_MATMUL_MAX_LIST: usize = 128; // CANN 9.2.1 aclTensorList max length per call
 
 static WARNED_CONV_UPDATE_FALLBACK: AtomicBool = AtomicBool::new(false);
 static WARNED_GDN_FALLBACK: AtomicBool = AtomicBool::new(false);
@@ -42,6 +45,12 @@ static BIDIR_ATTN_MODE: AtomicU8 = AtomicU8::new(0);
 /// Cached CANN 9.2.1 partial-RoPE strided destination write-back mode:
 /// 0 = unprobed, 1 = single-kernel strided `aclnnInplaceCopy`, 2 = `copy_slice` loop fallback.
 static PARTIAL_ROPE_STRIDED_DST: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 fused `aclnnSwiGlu` mode: 0 = unprobed, 1 = native, 2 = split+silu+mul fallback.
+static SWIGLU_MODE: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 `aclnnGroupedMatmulWeightNz` W4A16/W8A16 NZ mode: 0 = unprobed, 1 = native, 2 = fallback.
+static GROUPED_W4A16_NZ_MODE: AtomicU8 = AtomicU8::new(0);
+/// Cached CANN 9.2.1 `aclnnGroupedMatmulWeightNz` dense NZ mode: 0 = unprobed, 1 = native, 2 = fallback.
+static GROUPED_DENSE_NZ_MODE: AtomicU8 = AtomicU8::new(0);
 
 struct CapturePool {
     arena: WeightArena,
@@ -149,6 +158,8 @@ pub struct CannBackend {
     has_causal_conv_update: bool,
     has_gdn: bool,
     has_moe_gating_top_k_softmax_v2: bool,
+    has_swi_glu: bool,
+    has_grouped_matmul_weight_nz: bool,
     hardware_profile: HardwareProfile,
 }
 
@@ -196,6 +207,8 @@ impl CannBackend {
         let has_gdn = report.has_op("aclnnChunkGatedDeltaRule")
             && report.has_op("aclnnRecurrentGatedDeltaRule");
         let has_moe_gating_top_k_softmax_v2 = report.has_moe_gating_top_k_softmax_v2;
+        let has_swi_glu = report.has_swi_glu;
+        let has_grouped_matmul_weight_nz = report.has_grouped_matmul_weight_nz;
 
         let transfer_stream = rt.create_stream()?;
         let staging_slot_0 = ExpertStagingSlot {
@@ -262,6 +275,8 @@ impl CannBackend {
             has_causal_conv_update,
             has_gdn,
             has_moe_gating_top_k_softmax_v2,
+            has_swi_glu,
+            has_grouped_matmul_weight_nz,
             hardware_profile,
         })
     }
@@ -1652,6 +1667,330 @@ impl OpBackend for CannBackend {
         let ov = out.as_cann()?;
         self.with_ws(|ws| self.rt.ops().silu(xv, ov, ws, self.rt.default_stream()))?;
         Ok(out)
+    }
+
+    fn swiglu(&self, gate_up: &BackendTensor) -> InferResult<BackendTensor> {
+        let sh = gate_up.shape();
+        if sh.len() < 2 {
+            return Err(InferError::Shape(format!(
+                "swiglu requires rank >= 2, got {sh:?}"
+            )));
+        }
+        let last = *sh.last().unwrap();
+        if last == 0 || !last.is_multiple_of(2) {
+            return Err(InferError::Shape(format!(
+                "swiglu requires positive even last dim, got {sh:?}"
+            )));
+        }
+        let xv = gate_up.as_cann()?;
+        if !xv.is_contiguous() {
+            return Err(InferError::Shape(format!(
+                "swiglu requires contiguous gate_up, got shape={:?}, strides={:?}",
+                xv.shape, xv.strides
+            )));
+        }
+        let inter = last / 2;
+        let mut out_shape = sh[..sh.len() - 1].to_vec();
+        out_shape.push(inter);
+
+        let mode = SWIGLU_MODE.load(Ordering::Relaxed);
+        let capturing = self.capturing.load(Ordering::Acquire);
+        if self.has_swi_glu && (mode == 1 || (mode == 0 && !capturing)) {
+            let out = self.alloc_view(&out_shape, gate_up.dtype())?;
+            let ov = out.as_cann()?;
+            let call_res = self.with_ws(|ws| {
+                self.rt
+                    .ops()
+                    .swi_glu(xv, -1, ov, ws, self.rt.default_stream())
+            });
+            let probe_res = if mode == 0 && !capturing {
+                call_res.and_then(|()| self.sync())
+            } else {
+                call_res
+            };
+            match probe_res {
+                Ok(()) => {
+                    if mode == 0 && !capturing {
+                        SWIGLU_MODE.store(1, Ordering::Relaxed);
+                    }
+                    return Ok(out);
+                }
+                Err(e) if mode == 0 && !capturing => {
+                    SWIGLU_MODE.store(2, Ordering::Relaxed);
+                    eprintln!(
+                        "[velta INFO] aclnnSwiGlu unsupported ({e}); falling back to split+silu+mul"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let rows = gate_up.num_elems() / last;
+        let x2d = self.reshape(gate_up, &[rows, last])?;
+        let (gate, up) = self.split_interleaved_halves(&x2d, rows, inter)?;
+        let act = self.silu(&gate)?;
+        let prod = self.mul(&act, &up)?;
+        self.reshape(&prod, &out_shape)
+    }
+
+    fn grouped_linear_into(
+        &self,
+        xs: &[BackendTensor],
+        weights: &[&LinearWeight],
+        outs: &[BackendTensor],
+    ) -> InferResult<bool> {
+        if xs.len() != weights.len() || xs.len() != outs.len() {
+            return Err(InferError::Shape(format!(
+                "grouped_linear_into list length mismatch: xs={}, weights={}, outs={}",
+                xs.len(),
+                weights.len(),
+                outs.len()
+            )));
+        }
+        if !self.has_grouped_matmul_weight_nz
+            || xs.is_empty()
+            || self.capturing.load(Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+
+        match weights[0] {
+            LinearWeight::QuantW4A16(first_q) => {
+                let mode = GROUPED_W4A16_NZ_MODE.load(Ordering::Relaxed);
+                if mode == 2 {
+                    return Ok(false);
+                }
+                let k = first_q.in_features;
+                let group_size = first_q.group_size;
+                let has_offset = first_q.offset.is_some();
+                let has_bias = first_q.bias.is_some();
+                let w_dtype = first_q.weight_kn.dtype();
+                let s_dtype = first_q.scale.dtype();
+
+                for ((x, w), out) in xs.iter().zip(weights.iter()).zip(outs.iter()) {
+                    let LinearWeight::QuantW4A16(q) = w else {
+                        return Ok(false);
+                    };
+                    if q.weight_kn.layout() != Layout::FractalNz
+                        || q.group_size != group_size
+                        || q.offset.is_some() != has_offset
+                        || q.bias.is_some() != has_bias
+                        || q.in_features != k
+                        || q.weight_kn.dtype() != w_dtype
+                        || q.scale.dtype() != s_dtype
+                    {
+                        return Ok(false);
+                    }
+                    let xsh = x.shape();
+                    let osh = out.shape();
+                    if xsh.len() != 2
+                        || osh.len() != 2
+                        || xsh[0] == 0
+                        || xsh[1] != k
+                        || osh[0] != xsh[0]
+                        || osh[1] != q.out_features
+                        || x.dtype() != self.compute_dtype
+                        || out.dtype() != self.compute_dtype
+                    {
+                        return Ok(false);
+                    }
+                    if !x.as_cann()?.is_contiguous() || !out.as_cann()?.is_contiguous() {
+                        return Ok(false);
+                    }
+                }
+
+                let eff_group_size: i64 = if group_size == 0 || group_size >= k {
+                    0
+                } else {
+                    group_size as i64
+                };
+
+                for start in (0..xs.len()).step_by(GROUPED_MATMUL_MAX_LIST) {
+                    let end = (start + GROUPED_MATMUL_MAX_LIST).min(xs.len());
+                    let chunk_len = end - start;
+                    let mut x_views = Vec::with_capacity(chunk_len);
+                    let mut w_views = Vec::with_capacity(chunk_len);
+                    let mut out_views = Vec::with_capacity(chunk_len);
+                    let mut scale_views = Vec::with_capacity(chunk_len);
+                    let mut offset_views = has_offset.then(|| Vec::with_capacity(chunk_len));
+                    let mut bias_views = has_bias.then(|| Vec::with_capacity(chunk_len));
+
+                    for idx in start..end {
+                        let LinearWeight::QuantW4A16(q) = weights[idx] else {
+                            unreachable!("homogeneity pre-checked");
+                        };
+                        x_views.push(xs[idx].as_cann()?.clone());
+                        w_views.push(q.weight_kn.as_cann()?.clone());
+                        out_views.push(outs[idx].as_cann()?.clone());
+
+                        let sv = if eff_group_size == 0
+                            && q.scale.shape().len() == 2
+                            && q.scale.shape()[0] == 1
+                        {
+                            q.scale.as_cann()?.reshape(vec![q.out_features as i64])?
+                        } else {
+                            q.scale.as_cann()?.clone()
+                        };
+                        scale_views.push(sv);
+
+                        if let Some(ref mut ovs) = offset_views {
+                            let o = q.offset.as_ref().expect("has_offset pre-checked");
+                            let ov = if eff_group_size == 0
+                                && o.shape().len() == 2
+                                && o.shape()[0] == 1
+                            {
+                                o.as_cann()?.reshape(vec![q.out_features as i64])?
+                            } else {
+                                o.as_cann()?.clone()
+                            };
+                            ovs.push(ov);
+                        }
+                        if let Some(ref mut bvs) = bias_views {
+                            let b = q.bias.as_ref().expect("has_bias pre-checked");
+                            bvs.push(b.as_cann()?.clone());
+                        }
+                    }
+
+                    let call_res = self.with_ws(|ws| {
+                        self.rt.ops().grouped_matmul_weight_nz(
+                            &x_views,
+                            &w_views,
+                            bias_views.as_deref(),
+                            Some(&scale_views),
+                            offset_views.as_deref(),
+                            None,
+                            0,
+                            -1,
+                            0,
+                            0,
+                            eff_group_size,
+                            &out_views,
+                            ws,
+                            self.rt.default_stream(),
+                        )
+                    });
+                    let probe_res = if mode == 0 {
+                        call_res.and_then(|()| self.sync())
+                    } else {
+                        call_res
+                    };
+                    match probe_res {
+                        Ok(()) => {}
+                        Err(e) if mode == 0 => {
+                            GROUPED_W4A16_NZ_MODE.store(2, Ordering::Relaxed);
+                            eprintln!(
+                                "[velta INFO] aclnnGroupedMatmulWeightNz unsupported ({e}); falling back to per-expert path"
+                            );
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                if mode == 0 && GROUPED_W4A16_NZ_MODE.swap(1, Ordering::Relaxed) == 0 {
+                    eprintln!("[velta] aclnnGroupedMatmulWeightNz active for MoE experts!");
+                }
+                Ok(true)
+            }
+            LinearWeight::Dense(first_d) => {
+                let mode = GROUPED_DENSE_NZ_MODE.load(Ordering::Relaxed);
+                if mode == 2 {
+                    return Ok(false);
+                }
+                let has_bias = first_d.bias.is_some();
+
+                for ((x, w), out) in xs.iter().zip(weights.iter()).zip(outs.iter()) {
+                    let LinearWeight::Dense(d) = w else {
+                        return Ok(false);
+                    };
+                    if d.weight_kn.layout() != Layout::FractalNz
+                        || d.bias.is_some() != has_bias
+                        || d.weight_kn.dtype() != self.compute_dtype
+                    {
+                        return Ok(false);
+                    }
+                    let xsh = x.shape();
+                    let osh = out.shape();
+                    if xsh.len() != 2
+                        || osh.len() != 2
+                        || xsh[0] == 0
+                        || xsh[1] != d.in_features
+                        || osh[0] != xsh[0]
+                        || osh[1] != d.out_features
+                        || x.dtype() != self.compute_dtype
+                        || out.dtype() != self.compute_dtype
+                    {
+                        return Ok(false);
+                    }
+                    if !x.as_cann()?.is_contiguous() || !out.as_cann()?.is_contiguous() {
+                        return Ok(false);
+                    }
+                }
+
+                for start in (0..xs.len()).step_by(GROUPED_MATMUL_MAX_LIST) {
+                    let end = (start + GROUPED_MATMUL_MAX_LIST).min(xs.len());
+                    let chunk_len = end - start;
+                    let mut x_views = Vec::with_capacity(chunk_len);
+                    let mut w_views = Vec::with_capacity(chunk_len);
+                    let mut out_views = Vec::with_capacity(chunk_len);
+                    let mut bias_views = has_bias.then(|| Vec::with_capacity(chunk_len));
+
+                    for idx in start..end {
+                        let LinearWeight::Dense(d) = weights[idx] else {
+                            unreachable!("homogeneity pre-checked");
+                        };
+                        x_views.push(xs[idx].as_cann()?.clone());
+                        w_views.push(d.weight_kn.as_cann()?.clone());
+                        out_views.push(outs[idx].as_cann()?.clone());
+                        if let Some(ref mut bvs) = bias_views {
+                            let b = d.bias.as_ref().expect("has_bias pre-checked");
+                            bvs.push(b.as_cann()?.clone());
+                        }
+                    }
+
+                    let call_res = self.with_ws(|ws| {
+                        self.rt.ops().grouped_matmul_weight_nz(
+                            &x_views,
+                            &w_views,
+                            bias_views.as_deref(),
+                            None,
+                            None,
+                            None,
+                            0,
+                            -1,
+                            0,
+                            0,
+                            0,
+                            &out_views,
+                            ws,
+                            self.rt.default_stream(),
+                        )
+                    });
+                    let probe_res = if mode == 0 {
+                        call_res.and_then(|()| self.sync())
+                    } else {
+                        call_res
+                    };
+                    match probe_res {
+                        Ok(()) => {}
+                        Err(e) if mode == 0 => {
+                            GROUPED_DENSE_NZ_MODE.store(2, Ordering::Relaxed);
+                            eprintln!(
+                                "[velta INFO] aclnnGroupedMatmulWeightNz unsupported ({e}); falling back to per-expert path"
+                            );
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                if mode == 0 && GROUPED_DENSE_NZ_MODE.swap(1, Ordering::Relaxed) == 0 {
+                    eprintln!("[velta] aclnnGroupedMatmulWeightNz active for MoE experts!");
+                }
+                Ok(true)
+            }
+            LinearWeight::Fp8Block(_) | LinearWeight::Mxfp4(_) => Ok(false),
+        }
     }
 
     fn sigmoid(&self, x: &BackendTensor) -> InferResult<BackendTensor> {

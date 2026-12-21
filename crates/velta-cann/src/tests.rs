@@ -2,8 +2,8 @@ use proptest::prelude::*;
 
 use crate::aclnn::{
     prepare_trans_matmul_weight_desc, require_fractal_nz, validate_grouped_matmul_v4_args,
-    validate_incre_flash_attention_v4_paged, validate_matmul_weight_shape,
-    validate_moe_gating_args,
+    validate_grouped_matmul_weight_nz_args, validate_incre_flash_attention_v4_paged,
+    validate_matmul_weight_shape, validate_moe_gating_args, validate_swi_glu_args,
 };
 use crate::arena::{align_up, WEIGHT_ALIGN_BYTES};
 use crate::ffi::abi;
@@ -797,6 +797,8 @@ fn symbol_report_and_candidate_paths() {
         has_weight_quant_batch_matmul_nz: false,
         has_moe_gating_top_k_softmax_v2: true,
         has_grouped_matmul_v4: true,
+        has_swi_glu: true,
+        has_grouped_matmul_weight_nz: true,
         has_dynamic_quant: true,
         has_quant_batch_matmul_v3: false,
         has_quant_matmul_v4: true,
@@ -813,6 +815,8 @@ fn symbol_report_and_candidate_paths() {
             ("aclnnWeightQuantBatchMatmulNz", false),
             ("aclnnMoeGatingTopKSoftmaxV2", true),
             ("aclnnGroupedMatmulV4", true),
+            ("aclnnSwiGlu", true),
+            ("aclnnGroupedMatmulWeightNz", true),
         ],
     };
     assert!(report.has_op("aclnnMm"));
@@ -822,6 +826,8 @@ fn symbol_report_and_candidate_paths() {
     assert!(!report.has_op("aclnnWeightQuantBatchMatmulNz"));
     assert!(report.has_op("aclnnMoeGatingTopKSoftmaxV2"));
     assert!(report.has_op("aclnnGroupedMatmulV4"));
+    assert!(report.has_op("aclnnSwiGlu"));
+    assert!(report.has_op("aclnnGroupedMatmulWeightNz"));
     assert!(!report.has_op("aclnnChunkGatedDeltaRule"));
     assert!(!report.has_op("aclnnNonExistent"));
     assert!(report.has_trans_matmul_weight);
@@ -829,15 +835,17 @@ fn symbol_report_and_candidate_paths() {
     assert!(!report.has_weight_quant_batch_matmul_nz);
     assert!(report.has_moe_gating_top_k_softmax_v2);
     assert!(report.has_grouped_matmul_v4);
+    assert!(report.has_swi_glu);
+    assert!(report.has_grouped_matmul_weight_nz);
     assert_eq!(
         report.missing_ops(),
         vec!["aclnnChunkGatedDeltaRule", "aclnnWeightQuantBatchMatmulNz"]
     );
     // Baseline op counts are unaffected by 950PR optional probes.
-    assert_eq!(report.available_count(), 7);
-    assert_eq!(report.count_available(), 7);
-    assert_eq!(report.total_count(), 9);
-    assert_eq!(report.total_ops(), 9);
+    assert_eq!(report.available_count(), 9);
+    assert_eq!(report.count_available(), 9);
+    assert_eq!(report.total_count(), 11);
+    assert_eq!(report.total_ops(), 11);
 
     let ops_950 = report.probe_950_ops();
     assert_eq!(ops_950.len(), 6);
@@ -855,7 +863,7 @@ fn symbol_report_and_candidate_paths() {
 
     let rendered = report.to_string();
     assert!(rendered.contains("AclGraph=true"));
-    assert!(rendered.contains("7/9"));
+    assert!(rendered.contains("9/11"));
     assert!(rendered.contains("aclnnChunkGatedDeltaRule"));
     assert!(rendered.contains("aclnnWeightQuantBatchMatmulNz"));
     assert!(rendered.contains("950PR optional quant ops: 3/6"));
@@ -946,6 +954,8 @@ fn fp8_e4m3fn_and_hardware_profile_detection() {
         has_weight_quant_batch_matmul_nz: true,
         has_moe_gating_top_k_softmax_v2: true,
         has_grouped_matmul_v4: true,
+        has_swi_glu: true,
+        has_grouped_matmul_weight_nz: true,
         has_dynamic_quant: false,
         has_quant_batch_matmul_v3: false,
         has_quant_matmul_v4: false,
@@ -1285,4 +1295,88 @@ fn device_buffer_is_unique_tracks_clones_and_subslices() {
 
     drop(sub);
     assert!(base.is_unique());
+}
+
+#[test]
+fn swi_glu_and_grouped_matmul_weight_nz_argument_validation() {
+    // 1. `swi_glu` valid shapes (`dim = -1` and explicit positive `dim = 1`).
+    let x_ok = TensorView::contiguous(create_mock_buffer_for_test(4 * 16 * 2), vec![4, 16], DType::BF16).unwrap();
+    let out_ok = TensorView::contiguous(create_mock_buffer_for_test(4 * 8 * 2), vec![4, 8], DType::BF16).unwrap();
+    assert!(validate_swi_glu_args(&x_ok, -1, &out_ok).is_ok());
+    assert!(validate_swi_glu_args(&x_ok, 1, &out_ok).is_ok());
+
+    // Odd split dim rejected.
+    let x_odd = TensorView::contiguous(create_mock_buffer_for_test(4 * 15 * 2), vec![4, 15], DType::BF16).unwrap();
+    assert!(matches!(
+        validate_swi_glu_args(&x_odd, -1, &out_ok),
+        Err(CannError::InvalidShape(_))
+    ));
+    // Mismatched output shape rejected.
+    let out_bad = TensorView::contiguous(create_mock_buffer_for_test(4 * 6 * 2), vec![4, 6], DType::BF16).unwrap();
+    assert!(matches!(
+        validate_swi_glu_args(&x_ok, -1, &out_bad),
+        Err(CannError::InvalidShape(_))
+    ));
+    // Out-of-range dim rejected.
+    assert!(matches!(
+        validate_swi_glu_args(&x_ok, 2, &out_ok),
+        Err(CannError::InvalidArgument(_))
+    ));
+    // Dtype mismatch rejected.
+    let out_f32 = TensorView::contiguous(create_mock_buffer_for_test(4 * 8 * 4), vec![4, 8], DType::F32).unwrap();
+    assert!(matches!(
+        validate_swi_glu_args(&x_ok, -1, &out_f32),
+        Err(CannError::InvalidArgument(_))
+    ));
+
+    // 2. `grouped_matmul_weight_nz` requires `Format::FractalNz` weights & equal list lengths.
+    let xs = vec![
+        TensorView::contiguous(create_mock_buffer_for_test(2 * 16 * 2), vec![2, 16], DType::BF16).unwrap(),
+        TensorView::contiguous(create_mock_buffer_for_test(3 * 16 * 2), vec![3, 16], DType::BF16).unwrap(),
+    ];
+    let ws_nz = vec![
+        TensorView::contiguous(create_mock_buffer_for_test(16 * 32 * 2), vec![16, 32], DType::BF16)
+            .unwrap()
+            .with_format(Format::FractalNz),
+        TensorView::contiguous(create_mock_buffer_for_test(16 * 32 * 2), vec![16, 32], DType::BF16)
+            .unwrap()
+            .with_format(Format::FractalNz),
+    ];
+    let outs = vec![
+        TensorView::contiguous(create_mock_buffer_for_test(2 * 32 * 2), vec![2, 32], DType::BF16).unwrap(),
+        TensorView::contiguous(create_mock_buffer_for_test(3 * 32 * 2), vec![3, 32], DType::BF16).unwrap(),
+    ];
+    let descs = validate_grouped_matmul_weight_nz_args(&xs, &ws_nz, None, None, None, None, &outs).unwrap();
+    assert_eq!(descs.x.len(), 2);
+    assert_eq!(descs.weight.len(), 2);
+    assert_eq!(descs.out.len(), 2);
+
+    // Non-NZ weight rejected.
+    let ws_nd = vec![
+        TensorView::contiguous(create_mock_buffer_for_test(16 * 32 * 2), vec![16, 32], DType::BF16).unwrap(),
+        ws_nz[1].clone(),
+    ];
+    assert!(matches!(
+        validate_grouped_matmul_weight_nz_args(&xs, &ws_nd, None, None, None, None, &outs),
+        Err(CannError::InvalidShape(_))
+    ));
+
+    // Empty or mismatched list lengths rejected.
+    assert!(matches!(
+        validate_grouped_matmul_weight_nz_args(&[], &[], None, None, None, None, &[]),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_grouped_matmul_weight_nz_args(&xs[..1], &ws_nz, None, None, None, None, &outs),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_grouped_matmul_weight_nz_args(&xs, &ws_nz, None, None, None, None, &outs[..1]),
+        Err(CannError::InvalidArgument(_))
+    ));
+    let scale_one = vec![TensorView::contiguous(create_mock_buffer_for_test(32 * 2), vec![32], DType::BF16).unwrap()];
+    assert!(matches!(
+        validate_grouped_matmul_weight_nz_args(&xs, &ws_nz, None, Some(&scale_one), None, None, &outs),
+        Err(CannError::InvalidArgument(_))
+    ));
 }

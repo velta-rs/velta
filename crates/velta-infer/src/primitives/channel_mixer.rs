@@ -73,29 +73,16 @@ impl SwiGluMlp {
                 inter_size,
             } => {
                 let gu = gate_up_proj.forward(backend, x)?;
-                let gu_shape = gu.shape().to_vec();
+                let gu_shape = gu.shape();
                 let two_inter = 2 * *inter_size;
-                if *inter_size == 0
-                    || gu_shape.is_empty()
-                    || *gu_shape.last().unwrap() != two_inter
-                    || !gu.num_elems().is_multiple_of(two_inter)
+                if *inter_size == 0 || gu_shape.is_empty() || *gu_shape.last().unwrap() != two_inter
                 {
                     return Err(InferError::Shape(format!(
                         "SwiGluMlp fused gate_up output shape {gu_shape:?} incompatible with 2*inter_size={two_inter}"
                     )));
                 }
-                let rows = gu.num_elems() / two_inter;
-                let (gate, up) = backend.split_interleaved_halves(&gu, rows, *inter_size)?;
-                let act = backend.silu(&gate)?;
-                let prod = backend.mul(&act, &up)?;
-                if gu_shape.len() > 2 {
-                    let mut prod_shape = gu_shape;
-                    *prod_shape.last_mut().unwrap() = *inter_size;
-                    let prod_nd = backend.reshape(&prod, &prod_shape)?;
-                    self.down_proj.forward(backend, &prod_nd)
-                } else {
-                    self.down_proj.forward(backend, &prod)
-                }
+                let prod = backend.swiglu(&gu)?;
+                self.down_proj.forward(backend, &prod)
             }
         }
     }
@@ -321,7 +308,7 @@ impl SparseMoe {
     /// Execute sparse MoE routing and routed experts from precomputed `router_logits` (`[S, E]`)
     /// and optional precomputed shared-expert output `precomputed_shared_y` (`[S, H]`).
     ///
-    /// On the non-batched path (`S < 8`), seeds `out` directly with `precomputed_shared_y` so
+    /// On the non-batched path (`S == 1`), seeds `out` directly with `precomputed_shared_y` so
     /// routed experts accumulate onto it in-place (saving both `zeros` and a final `inplace_add`).
     pub fn forward_from_pre(
         &self,
@@ -402,11 +389,11 @@ impl SparseMoe {
             }
         }
 
-        // Batched prefill scatter-reduce (`seq_len >= 8`): pack each active expert's batched
-        // output into ONE flat `[S*K, H]` buffer via `copy_slice` (zero per-token launches), then
-        // perform ONE `embedding` (K-major reorder) + ONE `mul` (routing weights) + `K-1`
-        // `inplace_add` reductions instead of `S * K` individual `aclnnInplaceAdd` launches!
-        let use_batched_scatter = seq_len >= 8
+        // Batched scatter-reduce (`seq_len >= 2`, covering MTP verify, continuous batching, and
+        // prefill): write each active expert's batched output into ONE flat `[S*K, H]` buffer,
+        // then perform ONE `embedding` (K-major reorder) + ONE `mul` (routing weights) + `K-1`
+        // `inplace_add` reductions instead of per-token `aclnnInplaceAdd` loops!
+        let use_batched_scatter = seq_len >= 2
             && eff_top_k > 0
             && routing.len() == seq_len
             && routing.iter().all(|r| r.len() == eff_top_k);
@@ -451,49 +438,64 @@ impl SparseMoe {
         }
 
         // 1. Execute all HBM-resident active experts on compute stream.
-        for &exp_id in &resident_active {
-            match &self.experts[exp_id] {
-                ExpertPlacement::Resident(mlp) => {
-                    if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
-                        run_expert_fn_into_flat(
-                            backend,
-                            |b, inp| mlp.forward(b, inp),
-                            x,
-                            flat_y,
-                            offsets[exp_id],
-                            &expert_assignments[exp_id],
-                        )?;
-                    } else {
-                        run_expert_fn_and_accumulate(
-                            backend,
-                            |b, inp| mlp.forward(b, inp),
-                            x,
-                            out.as_ref().expect("allocated"),
-                            &expert_assignments[exp_id],
-                        )?;
+        //    Fast path: 3-kernel grouped execution (`grouped_linear(gate_up) -> swiglu -> grouped_linear(down)`)
+        //    when every active resident expert is a fused SwiGLU with identical `inter_size`.
+        let resident_done = try_run_grouped_resident_experts(
+            backend,
+            &self.experts,
+            &resident_active,
+            &expert_assignments,
+            x,
+            out.as_ref(),
+            flat_scatter
+                .as_ref()
+                .map(|(flat_y, offsets, _, _)| (flat_y, offsets.as_slice())),
+        )?;
+        if !resident_done {
+            for &exp_id in &resident_active {
+                match &self.experts[exp_id] {
+                    ExpertPlacement::Resident(mlp) => {
+                        if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
+                            run_expert_fn_into_flat(
+                                backend,
+                                |b, inp| mlp.forward(b, inp),
+                                x,
+                                flat_y,
+                                offsets[exp_id],
+                                &expert_assignments[exp_id],
+                            )?;
+                        } else {
+                            run_expert_fn_and_accumulate(
+                                backend,
+                                |b, inp| mlp.forward(b, inp),
+                                x,
+                                out.as_ref().expect("allocated"),
+                                &expert_assignments[exp_id],
+                            )?;
+                        }
                     }
-                }
-                ExpertPlacement::ResidentRelu2(mlp) => {
-                    if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
-                        run_expert_fn_into_flat(
-                            backend,
-                            |b, inp| mlp.forward(b, inp),
-                            x,
-                            flat_y,
-                            offsets[exp_id],
-                            &expert_assignments[exp_id],
-                        )?;
-                    } else {
-                        run_expert_fn_and_accumulate(
-                            backend,
-                            |b, inp| mlp.forward(b, inp),
-                            x,
-                            out.as_ref().expect("allocated"),
-                            &expert_assignments[exp_id],
-                        )?;
+                    ExpertPlacement::ResidentRelu2(mlp) => {
+                        if let Some((ref flat_y, ref offsets, _, _)) = flat_scatter {
+                            run_expert_fn_into_flat(
+                                backend,
+                                |b, inp| mlp.forward(b, inp),
+                                x,
+                                flat_y,
+                                offsets[exp_id],
+                                &expert_assignments[exp_id],
+                            )?;
+                        } else {
+                            run_expert_fn_and_accumulate(
+                                backend,
+                                |b, inp| mlp.forward(b, inp),
+                                x,
+                                out.as_ref().expect("allocated"),
+                                &expert_assignments[exp_id],
+                            )?;
+                        }
                     }
+                    ExpertPlacement::Offloaded(_) => {}
                 }
-                ExpertPlacement::Offloaded(_) => {}
             }
         }
 
@@ -596,6 +598,168 @@ impl SparseMoe {
 
         Ok(out)
     }
+}
+
+/// Attempt 3-kernel grouped execution for all active HBM-resident experts:
+/// `grouped_linear_into(gate_up) -> swiglu -> grouped_linear_into(down)`.
+///
+/// Returns `Ok(true)` if all active resident experts were computed and written into `flat_y`
+/// (batched scatter mode) or accumulated into `out` (`S=1` via one `[1, K] @ [K, H]` GEMM or
+/// per-row fallback), or `Ok(false)` to fall back cleanly to the per-expert loop.
+#[allow(clippy::too_many_arguments)]
+fn try_run_grouped_resident_experts(
+    backend: &dyn OpBackend,
+    experts: &[ExpertPlacement],
+    resident_active: &[usize],
+    expert_assignments: &[Vec<(usize, usize, f32)>],
+    x: &BackendTensor,
+    out: Option<&BackendTensor>,
+    flat_scatter: Option<(&BackendTensor, &[usize])>,
+) -> InferResult<bool> {
+    if resident_active.is_empty() {
+        return Ok(false);
+    }
+
+    let mut gu_weights: Vec<&LinearWeight> = Vec::with_capacity(resident_active.len());
+    let mut dn_weights: Vec<&LinearWeight> = Vec::with_capacity(resident_active.len());
+    let mut common_inter: Option<usize> = None;
+    let mut total_res_rows = 0usize;
+
+    for &exp_id in resident_active {
+        match &experts[exp_id] {
+            ExpertPlacement::Resident(mlp) => match &mlp.gate_up {
+                SwiGluGateUp::Fused {
+                    gate_up_proj,
+                    inter_size,
+                } if *inter_size > 0 => {
+                    if let Some(prev_inter) = common_inter {
+                        if prev_inter != *inter_size {
+                            return Ok(false);
+                        }
+                    } else {
+                        common_inter = Some(*inter_size);
+                    }
+                    gu_weights.push(gate_up_proj);
+                    dn_weights.push(&mlp.down_proj);
+                    total_res_rows += expert_assignments[exp_id].len();
+                }
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+    }
+
+    let inter_size = match common_inter {
+        Some(v) if total_res_rows > 0 => v,
+        _ => return Ok(false),
+    };
+    let seq_len = x.shape()[0];
+    let hidden = x.shape()[1];
+    let is_single_tok_uniform = seq_len == 1
+        && total_res_rows == resident_active.len()
+        && resident_active
+            .iter()
+            .all(|&e| expert_assignments[e].len() == 1 && expert_assignments[e][0].0 == 0);
+
+    let x_slices: Vec<BackendTensor> = if is_single_tok_uniform {
+        vec![x.clone(); resident_active.len()]
+    } else {
+        let mut tok_indices = Vec::with_capacity(total_res_rows);
+        for &exp_id in resident_active {
+            for &(tok_idx, _, _) in &expert_assignments[exp_id] {
+                tok_indices.push(tok_idx);
+            }
+        }
+        let x_packed = backend.gather_rows(x, &tok_indices)?;
+        let mut slices = Vec::with_capacity(resident_active.len());
+        let mut off = 0usize;
+        for &exp_id in resident_active {
+            let cnt = expert_assignments[exp_id].len();
+            slices.push(backend.slice_dim0(&x_packed, off, cnt)?);
+            off += cnt;
+        }
+        slices
+    };
+
+    let gu_flat = backend.alloc(&[total_res_rows, 2 * inter_size], x.dtype())?;
+    let mut gu_outs = Vec::with_capacity(resident_active.len());
+    let mut off = 0usize;
+    for &exp_id in resident_active {
+        let cnt = expert_assignments[exp_id].len();
+        gu_outs.push(backend.slice_dim0(&gu_flat, off, cnt)?);
+        off += cnt;
+    }
+
+    if !backend.grouped_linear_into(&x_slices, &gu_weights, &gu_outs)? {
+        return Ok(false);
+    }
+
+    // Single fused SwiGLU kernel across all active resident expert rows.
+    let act_flat = backend.swiglu(&gu_flat)?;
+    drop(gu_outs);
+    drop(gu_flat);
+    drop(x_slices);
+
+    let mut act_slices = Vec::with_capacity(resident_active.len());
+    let mut off = 0usize;
+    for &exp_id in resident_active {
+        let cnt = expert_assignments[exp_id].len();
+        act_slices.push(backend.slice_dim0(&act_flat, off, cnt)?);
+        off += cnt;
+    }
+
+    if let Some((flat_y, offsets)) = flat_scatter {
+        let mut dn_outs = Vec::with_capacity(resident_active.len());
+        for &exp_id in resident_active {
+            let cnt = expert_assignments[exp_id].len();
+            dn_outs.push(backend.slice_dim0(flat_y, offsets[exp_id], cnt)?);
+        }
+        let dn_ok = backend.grouped_linear_into(&act_slices, &dn_weights, &dn_outs)?;
+        return Ok(dn_ok);
+    }
+
+    let res_flat_y = backend.alloc(&[total_res_rows, hidden], x.dtype())?;
+    let mut dn_outs = Vec::with_capacity(resident_active.len());
+    let mut off = 0usize;
+    for &exp_id in resident_active {
+        let cnt = expert_assignments[exp_id].len();
+        dn_outs.push(backend.slice_dim0(&res_flat_y, off, cnt)?);
+        off += cnt;
+    }
+    let dn_ok = backend.grouped_linear_into(&act_slices, &dn_weights, &dn_outs)?;
+    drop(dn_outs);
+    drop(act_slices);
+    drop(act_flat);
+    if !dn_ok {
+        return Ok(false);
+    }
+
+    let out_dst = out.expect("allocated");
+    if is_single_tok_uniform {
+        let weights_1k: Vec<f32> = resident_active
+            .iter()
+            .map(|&e| expert_assignments[e][0].2)
+            .collect();
+        let w_dev = backend.upload(&HostTensor::from_f32(
+            vec![1, total_res_rows],
+            &weights_1k,
+            x.dtype(),
+        )?)?;
+        let routed_y = backend.linear(&w_dev, &res_flat_y, None)?;
+        backend.inplace_add(out_dst, &routed_y)?;
+    } else {
+        let mut row_off = 0usize;
+        for &exp_id in resident_active {
+            for (local_i, &(tok_idx, _, weight)) in expert_assignments[exp_id].iter().enumerate() {
+                let y_row = backend.slice_dim0(&res_flat_y, row_off + local_i, 1)?;
+                let dst_row = backend.slice_dim0(out_dst, tok_idx, 1)?;
+                backend.inplace_add_scaled(&dst_row, &y_row, weight)?;
+            }
+            row_off += expert_assignments[exp_id].len();
+        }
+    }
+
+    Ok(true)
 }
 
 /// Run one expert forward closure on all tokens assigned to it and write the contiguous
@@ -1334,6 +1498,208 @@ mod tests {
                 assert!(
                     err < 1e-6,
                     "forward_from_pre mismatch (with_gate={with_gate}, S={s}): max_abs_err={err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_moe_grouped_fast_path_vs_fallback_bit_exact() {
+        use crate::weights::{quantize_linear_kn, QuantScheme};
+
+        let hidden = 64usize;
+        let inter = 32usize;
+        let shared_inter = 32usize;
+        let num_experts = 8usize;
+        let top_k = 4usize;
+
+        let b_grouped = CpuMockBackend::new(DType::F32).with_grouped_linear(true);
+        let b_fallback = CpuMockBackend::new(DType::F32).with_grouped_linear(false);
+
+        for is_w4a16 in [false, true] {
+            let build_moe = |b: &CpuMockBackend| -> SparseMoe {
+                let router = LinearWeight::dense(
+                    b.upload_weight(&det_host(vec![hidden, num_experts], 910, 0.5))
+                        .unwrap(),
+                    hidden,
+                    num_experts,
+                    None,
+                );
+                let mut experts = Vec::with_capacity(num_experts);
+                for e in 0..num_experts {
+                    let base = 1100 + (e as u64) * 29;
+                    let g_f32 = det_host(vec![hidden, inter], base + 1, 0.25);
+                    let u_f32 = det_host(vec![hidden, inter], base + 2, 0.25);
+                    let d_f32 = det_host(vec![inter, hidden], base + 3, 0.25);
+                    let (gh, uh, dh) = if is_w4a16 {
+                        (
+                            HostLinearWeight::QuantW4A16 {
+                                quant: quantize_linear_kn(
+                                    &g_f32,
+                                    QuantScheme::W4A16Symmetric,
+                                    32,
+                                    DType::F32,
+                                )
+                                .unwrap(),
+                                bias: None,
+                            },
+                            HostLinearWeight::QuantW4A16 {
+                                quant: quantize_linear_kn(
+                                    &u_f32,
+                                    QuantScheme::W4A16Symmetric,
+                                    32,
+                                    DType::F32,
+                                )
+                                .unwrap(),
+                                bias: None,
+                            },
+                            HostLinearWeight::QuantW4A16 {
+                                quant: quantize_linear_kn(
+                                    &d_f32,
+                                    QuantScheme::W4A16Symmetric,
+                                    32,
+                                    DType::F32,
+                                )
+                                .unwrap(),
+                                bias: None,
+                            },
+                        )
+                    } else {
+                        (
+                            HostLinearWeight::Dense {
+                                weight_kn: g_f32,
+                                bias: None,
+                                in_features: hidden,
+                                out_features: inter,
+                            },
+                            HostLinearWeight::Dense {
+                                weight_kn: u_f32,
+                                bias: None,
+                                in_features: hidden,
+                                out_features: inter,
+                            },
+                            HostLinearWeight::Dense {
+                                weight_kn: d_f32,
+                                bias: None,
+                                in_features: inter,
+                                out_features: hidden,
+                            },
+                        )
+                    };
+                    let gu_h = gh.try_fuse_pair_kn(&uh).unwrap().unwrap();
+                    let mlp = SwiGluMlp::new_fused(
+                        gu_h.upload_to_hbm(b).unwrap(),
+                        dh.upload_to_hbm(b).unwrap(),
+                    )
+                    .unwrap();
+                    experts.push(ExpertPlacement::Resident(mlp));
+                }
+
+                let sg_h = HostLinearWeight::Dense {
+                    weight_kn: det_host(vec![hidden, shared_inter], 1501, 0.25),
+                    bias: None,
+                    in_features: hidden,
+                    out_features: shared_inter,
+                };
+                let su_h = HostLinearWeight::Dense {
+                    weight_kn: det_host(vec![hidden, shared_inter], 1502, 0.25),
+                    bias: None,
+                    in_features: hidden,
+                    out_features: shared_inter,
+                };
+                let sd_h = HostLinearWeight::Dense {
+                    weight_kn: det_host(vec![shared_inter, hidden], 1503, 0.25),
+                    bias: None,
+                    in_features: shared_inter,
+                    out_features: hidden,
+                };
+                let sgu_h = sg_h.try_fuse_pair_kn(&su_h).unwrap().unwrap();
+                let shared_mlp = SwiGluMlp::new_fused(
+                    sgu_h.upload_to_hbm(b).unwrap(),
+                    sd_h.upload_to_hbm(b).unwrap(),
+                )
+                .unwrap();
+                let shared_gate = LinearWeight::dense(
+                    b.upload_weight(&det_host(vec![hidden, 1], 1504, 0.6))
+                        .unwrap(),
+                    hidden,
+                    1,
+                    None,
+                );
+
+                SparseMoe {
+                    router,
+                    experts,
+                    shared_expert: Some(Box::new(shared_mlp)),
+                    shared_expert_relu2: None,
+                    shared_expert_gate: Some(shared_gate),
+                    router_bias: None,
+                    top_k,
+                    norm_topk_prob: true,
+                    sync_offload: false,
+                    telemetry: Arc::new(OffloadTelemetry::new()),
+                }
+            };
+
+            let moe_g = build_moe(&b_grouped);
+            let moe_f = build_moe(&b_fallback);
+
+            for &seq_len in &[1usize, 3, 4, 10] {
+                let x_host = det_host(vec![seq_len, hidden], 1700 + seq_len as u64, 0.5);
+                let x_g = b_grouped.upload(&x_host).unwrap();
+                let x_f = b_fallback.upload(&x_host).unwrap();
+
+                // 1. Direct `forward`
+                let yg = b_grouped
+                    .download(&moe_g.forward(&b_grouped, &x_g).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+                let yf = b_fallback
+                    .download(&moe_f.forward(&b_fallback, &x_f).unwrap())
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+                let err_fwd = max_abs_err(&yg, &yf);
+                assert!(
+                    err_fwd < 1e-5,
+                    "grouped vs fallback forward mismatch (w4a16={is_w4a16}, S={seq_len}): err={err_fwd}"
+                );
+
+                // 2. `forward_from_pre` with precomputed `router_logits` + `shared_y`
+                let rl_g = moe_g.router.forward(&b_grouped, &x_g).unwrap();
+                let sy_g = moe_g.forward_shared_only(&b_grouped, &x_g).unwrap();
+                let ygp = b_grouped
+                    .download(
+                        &moe_g
+                            .forward_from_pre(&b_grouped, &x_g, &rl_g, sy_g.as_ref())
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+
+                let rl_f = moe_f.router.forward(&b_fallback, &x_f).unwrap();
+                let sy_f = moe_f.forward_shared_only(&b_fallback, &x_f).unwrap();
+                let yfp = b_fallback
+                    .download(
+                        &moe_f
+                            .forward_from_pre(&b_fallback, &x_f, &rl_f, sy_f.as_ref())
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .to_f32_vec()
+                    .unwrap();
+
+                let err_pre = max_abs_err(&ygp, &yfp);
+                assert!(
+                    err_pre < 1e-5,
+                    "grouped vs fallback forward_from_pre mismatch (w4a16={is_w4a16}, S={seq_len}): err={err_pre}"
+                );
+                let err_self = max_abs_err(&yg, &ygp);
+                assert!(
+                    err_self < 1e-5,
+                    "grouped forward vs forward_from_pre mismatch (w4a16={is_w4a16}, S={seq_len}): err={err_self}"
                 );
             }
         }
