@@ -153,6 +153,9 @@ pub struct CannBackend {
     i32_one_1: TensorView,
     /// Cached L2-norm weight vectors `[1/sqrt(D); D]` keyed by `(D, DType)`.
     l2_norm_weights: Mutex<HashMap<(usize, DType), BackendTensor>>,
+    /// Cached zero-filled antiquant offset tensors keyed by `(shape, DType)` for CANN 9.2.1
+    /// `CheckGroupedMatmulAntiQuant` (which requires non-null `antiquantOffset` for A16W4).
+    zero_antiquant_offsets: Mutex<HashMap<(Vec<i64>, DType), TensorView>>,
     enable_nz: bool,
     has_trans_matmul_weight: bool,
     has_matmul_weight_nz: bool,
@@ -272,6 +275,7 @@ impl CannBackend {
             i32_zero_1,
             i32_one_1,
             l2_norm_weights: Mutex::new(HashMap::new()),
+            zero_antiquant_offsets: Mutex::new(HashMap::new()),
             enable_nz,
             has_trans_matmul_weight,
             has_matmul_weight_nz,
@@ -286,6 +290,35 @@ impl CannBackend {
             has_grouped_matmul_weight_nz,
             hardware_profile,
         })
+    }
+
+    fn get_zero_antiquant_offset(&self, shape: &[i64], dtype: DType) -> InferResult<TensorView> {
+        let key = (shape.to_vec(), dtype);
+        let mut cache = self
+            .zero_antiquant_offsets
+            .lock()
+            .expect("zero_antiquant_offsets mutex poisoned");
+        if let Some(view) = cache.get(&key) {
+            return Ok(view.clone());
+        }
+        let num_elems: usize = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| {
+                usize::try_from(d)
+                    .ok()
+                    .and_then(|u| acc.checked_mul(u))
+            })
+            .ok_or_else(|| {
+                InferError::Shape(format!(
+                    "get_zero_antiquant_offset shape overflow: {shape:?}"
+                ))
+            })?;
+        let bytes = dtype.byte_len(num_elems).max(1);
+        let buf = self.rt.alloc_device(bytes)?;
+        self.rt.memset_zero_async(&buf, self.rt.default_stream())?;
+        let view = TensorView::contiguous(buf, shape.to_vec(), dtype.to_cann())?;
+        cache.insert(key, view.clone());
+        Ok(view)
     }
 
     fn should_pack_nz_shape(&self, shape: &[usize], dtype: DType) -> bool {
@@ -1825,6 +1858,10 @@ impl OpBackend for CannBackend {
                 } else {
                     group_size as i64
                 };
+                // CANN 9.2.1 `CheckGroupedMatmulAntiQuant` requires non-null `antiquantOffset`
+                // for A16W4 (`DType::I4`) even when quantization is symmetric (`offset == None`).
+                // Reuse a single cached zero-filled tensor per `(scale_shape, scale_dtype)` (~192 KiB total).
+                let synth_zero_offset = !has_offset && w_dtype == DType::I4;
 
                 for start in (0..xs.len()).step_by(GROUPED_MATMUL_MAX_LIST) {
                     let end = (start + GROUPED_MATMUL_MAX_LIST).min(xs.len());
@@ -1833,7 +1870,8 @@ impl OpBackend for CannBackend {
                     let mut w_views = Vec::with_capacity(chunk_len);
                     let mut out_views = Vec::with_capacity(chunk_len);
                     let mut scale_views = Vec::with_capacity(chunk_len);
-                    let mut offset_views = has_offset.then(|| Vec::with_capacity(chunk_len));
+                    let mut offset_views =
+                        (has_offset || synth_zero_offset).then(|| Vec::with_capacity(chunk_len));
                     let mut bias_views = has_bias.then(|| Vec::with_capacity(chunk_len));
 
                     for idx in start..end {
@@ -1852,19 +1890,24 @@ impl OpBackend for CannBackend {
                         } else {
                             q.scale.as_cann()?.clone()
                         };
+                        let sv_shape = sv.shape.clone();
                         scale_views.push(sv);
 
                         if let Some(ref mut ovs) = offset_views {
-                            let o = q.offset.as_ref().expect("has_offset pre-checked");
-                            let ov = if eff_group_size == 0
-                                && o.shape().len() == 2
-                                && o.shape()[0] == 1
-                            {
-                                o.as_cann()?.reshape(vec![q.out_features as i64])?
+                            if has_offset {
+                                let o = q.offset.as_ref().expect("has_offset pre-checked");
+                                let ov = if eff_group_size == 0
+                                    && o.shape().len() == 2
+                                    && o.shape()[0] == 1
+                                {
+                                    o.as_cann()?.reshape(vec![q.out_features as i64])?
+                                } else {
+                                    o.as_cann()?.clone()
+                                };
+                                ovs.push(ov);
                             } else {
-                                o.as_cann()?.clone()
-                            };
-                            ovs.push(ov);
+                                ovs.push(self.get_zero_antiquant_offset(&sv_shape, s_dtype)?);
+                            }
                         }
                         if let Some(ref mut bvs) = bias_views {
                             let b = q.bias.as_ref().expect("has_bias pre-checked");
