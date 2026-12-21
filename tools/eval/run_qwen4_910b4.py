@@ -562,7 +562,7 @@ def cmd_t2(args):
                     params["type"] = "object"
                 tools.append({"type": "function", "function": {"name": fn["name"], "description": fn.get("description", ""), "parameters": params}})
                 func_map[fn["name"]] = params
-            code, resp, lat = chat_complete(url, msgs, max_tokens=200, extra={"tools": tools, "tool_choice": "auto", "reasoning_effort": "none"})
+            code, resp, lat = chat_complete(url, msgs, max_tokens=200, extra={"tools": tools, "tool_choice": "required", "reasoning_effort": "none"})
             j_ok = False
             s_ok = False
             tc_parsed = None
@@ -613,7 +613,7 @@ def cmd_t2(args):
         "Four people (A, B, C, D) must cross a bridge at night with one torch in at most 17 minutes. Crossing times are 1, 2, 5, 10 minutes; at most two cross together at the slower pace. Prove the exact minimum schedule.",
         "Compute the last two digits of 7^2026 + 3^2026 using Euler's totient theorem and modular arithmetic step by step.",
     ]
-    tier_max_tokens = {"none": 256, "low": 512, "medium": 1400, "high": 2400}
+    tier_max_tokens = {"none": 256, "low": 448, "medium": 1280, "high": 2048}
     re_summary = {}
     for effort in ["none", "low", "medium", "high"]:
         tier_rows = []
@@ -653,6 +653,8 @@ def cmd_t2(args):
             "items": tier_rows,
         }
         print(f"[T2.4 reasoning_effort={effort}] avg_comp_toks={avg_tok:.1f} avg_think_chars={avg_think:.1f} all_closed={all_closed}", flush=True)
+        report["t2_4_reasoning_effort"] = re_summary
+        flush_t2()
     report["t2_4_reasoning_effort"] = re_summary
     flush_t2()
 
@@ -729,36 +731,40 @@ def cmd_t2(args):
 def cmd_t3_bench(args):
     res_dir = Path(args.results_dir)
     res_dir.mkdir(parents=True, exist_ok=True)
-    results = {}
-    for plen in [4096, 16384, 32768, 65536]:
-        cmd = [
-            args.velta, "bench", "--model", args.model_dir, "--backend", "cann",
-            "--ple-mode", "disk", "--paged-kv", "--prefill-chunk-size", "2048", "--nz",
-            "--prompt-len", str(plen), "--gen-len", "32",
-        ]
-        print(f"[T3.1 bench] prompt_len={plen}", flush=True)
-        stop_ev = threading.Event()
-        peak_hbm = {"mb": 0}
-        def poll_hbm():
-            while not stop_ev.is_set():
-                u, _, _ = npu_hbm_mb()
-                if u is not None and u > peak_hbm["mb"]:
-                    peak_hbm["mb"] = u
-                stop_ev.wait(1.0)
-        th = threading.Thread(target=poll_hbm, daemon=True)
-        th.start()
-        try:
-            rc, stdout, stderr, dur = run_cmd(cmd, timeout=1800)
-        finally:
-            stop_ev.set()
-            th.join(timeout=3)
-        qsa_sparse_activated = "QSA sparse selection activated" in stderr
-        results[str(plen)] = {
-            "rc": rc, "stdout": stdout, "stderr": stderr, "wall_s": round(dur, 2),
-            "peak_npu_smi_hbm_mb": peak_hbm["mb"], "qsa_sparse_activated": qsa_sparse_activated,
-        }
-        print(f"  rc={rc} wall={dur:.1f}s peak_hbm={peak_hbm['mb']}MB qsa_sparse={qsa_sparse_activated}\n{stdout.strip()}", flush=True)
-        (res_dir / "t3_1_bench.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Single-load multi-length sweep via `--prompt-lens` saves 3x redundant 4.3-min cold loads!
+    cmd = [
+        args.velta, "bench", "--model", args.model_dir, "--backend", "cann",
+        "--ple-mode", "disk", "--paged-kv", "--prefill-chunk-size", "2048", "--nz",
+        "--prompt-lens", "4096,16384,32768,65536", "--gen-len", "32",
+    ]
+    print("[T3.1 bench] single-load sweep prompt_lens=4096,16384,32768,65536", flush=True)
+    stop_ev = threading.Event()
+    hbm_trace: list[tuple[float, int]] = []
+    t0 = time.monotonic()
+    def poll_hbm():
+        while not stop_ev.is_set():
+            u, _, _ = npu_hbm_mb()
+            if u is not None:
+                hbm_trace.append((round(time.monotonic() - t0, 1), u))
+            stop_ev.wait(2.0)
+    th = threading.Thread(target=poll_hbm, daemon=True)
+    th.start()
+    try:
+        rc, stdout, stderr, dur = run_cmd(cmd, timeout=3600)
+    finally:
+        stop_ev.set()
+        th.join(timeout=3)
+    qsa_sparse_activated = "QSA sparse selection activated" in stderr
+    peak_mb = max((u for _, u in hbm_trace), default=0)
+    results = {
+        "rc": rc, "wall_s": round(dur, 2),
+        "peak_npu_smi_hbm_mb": peak_mb,
+        "qsa_sparse_activated": qsa_sparse_activated,
+        "stdout": stdout, "stderr": stderr[-4000:],
+        "hbm_samples": len(hbm_trace),
+    }
+    print(f"  rc={rc} wall={dur:.1f}s peak_hbm={peak_mb}MB qsa_sparse={qsa_sparse_activated}\n{stdout.strip()}", flush=True)
+    (res_dir / "t3_1_bench.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def cmd_t3_long(args):

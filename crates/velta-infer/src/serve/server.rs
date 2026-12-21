@@ -811,21 +811,46 @@ fn admit_job<'a>(
     if !is_qwen4 {
         apply_reasoning_effort_to_messages(&mut job.chat_messages, job.reasoning_effort);
     }
+    // Parse OpenAI `tool_choice` (`"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":...}}`).
+    let tool_choice_mode = parse_tool_choice(job.req.tool_choice.as_ref());
+    let effective_tools: Option<&[Value]> = match tool_choice_mode {
+        ToolChoiceMode::None => None,
+        _ => job.req.tools.as_deref().filter(|t| !t.is_empty()),
+    };
+    let forced_tool_prefix: Option<String> = if effective_tools.is_some()
+        && is_qwen4
+        && job.reasoning_effort == Some(ReasoningEffort::None)
+    {
+        match &tool_choice_mode {
+            ToolChoiceMode::Required => Some("<tool_call>\n".to_string()),
+            ToolChoiceMode::Named(fname) => Some(format!("<tool_call>\n<function={fname}>\n")),
+            ToolChoiceMode::Auto | ToolChoiceMode::None => None,
+        }
+    } else {
+        None
+    };
+
     let format_prompt = |msgs: &[ChatMessage], add_gen: bool| -> String {
         if is_qwen4 {
             let effort_label = job
                 .reasoning_effort
                 .map_or("high", ReasoningEffort::qwen4_label);
             let prefill_empty_think = job.reasoning_effort == Some(ReasoningEffort::None);
-            format_chatml_qwen4(
+            let mut rendered = format_chatml_qwen4(
                 msgs,
-                job.req.tools.as_deref(),
+                effective_tools,
                 effort_label,
                 prefill_empty_think,
                 add_gen,
-            )
+            );
+            if add_gen {
+                if let Some(ref pfx) = forced_tool_prefix {
+                    rendered.push_str(pfx);
+                }
+            }
+            rendered
         } else {
-            format_chatml_with_tools(msgs, job.req.tools.as_deref(), add_gen)
+            format_chatml_with_tools(msgs, effective_tools, add_gen)
         }
     };
     let prompt_text = format_prompt(&job.chat_messages, true);
@@ -1032,6 +1057,13 @@ fn admit_job<'a>(
     let mut decoder = engine.tokenizer.stream_decoder(true);
     let mut thinking_tracker = job.reasoning_effort.map(ThinkingBudgetTracker::from_effort);
 
+    if let Some(ref pfx) = forced_tool_prefix {
+        if job.event_tx.send(GenEvent::Delta(pfx.clone())).is_err() {
+            release_state_and_refresh_hbm(engine, state, hbm_cache);
+            return None;
+        }
+    }
+
     let first_tok = sampler.sample(&logits_f32, &history);
     if eos_ids.contains(&first_tok) {
         release_state_and_refresh_hbm(engine, state, hbm_cache);
@@ -1229,6 +1261,42 @@ pub struct ToolCall {
     pub function: ToolCallFunction,
 }
 
+/// Parsed OpenAI `tool_choice` directive (`none` / `auto` / `required` / named function).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolChoiceMode {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+fn parse_tool_choice(val: Option<&Value>) -> ToolChoiceMode {
+    let Some(v) = val else {
+        return ToolChoiceMode::Auto;
+    };
+    match v {
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "none" => ToolChoiceMode::None,
+            "required" => ToolChoiceMode::Required,
+            _ => ToolChoiceMode::Auto,
+        },
+        Value::Object(map) => {
+            if let Some(fname) = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ToolChoiceMode::Named(fname.to_string())
+            } else {
+                ToolChoiceMode::Auto
+            }
+        }
+        _ => ToolChoiceMode::Auto,
+    }
+}
+
 /// Parse Qwen4 native XML `<function=NAME><parameter=KEY>VAL</parameter></function>` blocks
 /// inside `<tool_call>...</tool_call>` into OpenAI-compliant [`ToolCall`] entries.
 fn parse_qwen4_xml_tool_calls(inner: &str, start_id: usize) -> Vec<ToolCall> {
@@ -1362,6 +1430,42 @@ pub fn parse_tool_calls(text: &str) -> (Option<String>, Vec<ToolCall>) {
     }
 
     if calls.is_empty() {
+        // Fallback: some models occasionally emit a bare JSON array `[{"name":..., "arguments":...}]`
+        // or single JSON object `{"name":..., "arguments":...}` without `<tool_call>` tags.
+        let trimmed = text.trim();
+        if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let items: Vec<&Value> = match &val {
+                    Value::Array(arr) => arr.iter().collect(),
+                    Value::Object(_) => vec![&val],
+                    _ => Vec::new(),
+                };
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        let arguments = match item.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => {
+                                serde_json::to_string(other).unwrap_or_else(|_| "{}".into())
+                            }
+                            None => "{}".into(),
+                        };
+                        calls.push(ToolCall {
+                            id: format!("call_velta_{}", calls.len()),
+                            kind: "function".to_string(),
+                            function: ToolCallFunction {
+                                name: name.to_string(),
+                                arguments,
+                            },
+                        });
+                    }
+                }
+                if !calls.is_empty() {
+                    return (None, calls);
+                }
+            }
+        }
         return (Some(text.to_string()), Vec::new());
     }
     outside.push_str(&text[cursor..]);
@@ -2687,6 +2791,19 @@ mod tests {
         assert!(rem.is_none());
         assert_eq!(scalls.len(), 1);
         assert_eq!(scalls[0].function.name, "calculate_triangle_area");
+
+        // Bare JSON array fallback & OpenAI `tool_choice` parsing
+        let raw_bare = r#"[{"name": "calculate_final_temperature", "arguments": {"mass1": 20, "mass2": 15}}]"#;
+        let (cb, tcb) = parse_tool_calls(raw_bare);
+        assert!(cb.is_none());
+        assert_eq!(tcb.len(), 1);
+        assert_eq!(tcb[0].function.name, "calculate_final_temperature");
+        assert_eq!(parse_tool_choice(Some(&serde_json::json!("none"))), ToolChoiceMode::None);
+        assert_eq!(parse_tool_choice(Some(&serde_json::json!("required"))), ToolChoiceMode::Required);
+        assert_eq!(
+            parse_tool_choice(Some(&serde_json::json!({"type": "function", "function": {"name": "get_weather"}}))),
+            ToolChoiceMode::Named("get_weather".into())
+        );
         assert_eq!(tc2[1].function.arguments, r#"{"city":"Tokyo"}"#);
 
         let (c3, tc3) = parse_tool_calls("It is sunny today.");

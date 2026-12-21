@@ -230,6 +230,10 @@ pub enum Command {
         model: PathBuf,
         #[arg(long, default_value_t = 128)]
         prompt_len: usize,
+        /// Optional comma-separated list of prompt lengths (e.g. `4096,16384,32768,65536`)
+        /// benchmarked sequentially on a single model load.
+        #[arg(long)]
+        prompt_lens: Option<String>,
         #[arg(long, default_value_t = 64)]
         gen_len: usize,
         #[arg(long, value_enum, default_value_t = QuantArg::None)]
@@ -559,6 +563,7 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
         Command::Bench {
             model,
             prompt_len,
+            prompt_lens,
             gen_len,
             quant,
             group_size,
@@ -575,29 +580,32 @@ pub fn run_cli(cli: Cli) -> InferResult<()> {
             mtp,
             mtp_steps,
             key_env,
-        } => cmd_bench(
-            &model,
-            prompt_len,
-            gen_len,
-            quant,
-            group_size,
-            backend,
-            device,
-            build_load_options(
+        } => {
+            let lens = parse_prompt_lens(prompt_len, prompt_lens.as_deref())?;
+            cmd_bench(
                 &model,
-                acl_graph,
-                paged_kv,
-                kv_dtype.to_kv_dtype(),
-                prefill_chunk_size,
-                max_hbm_gib,
-                sync_offload,
-                ple_mode.to_ple_mode(),
-                mtp,
-                key_env.as_deref(),
-            )?,
-            nz,
-            mtp_steps,
-        ),
+                &lens,
+                gen_len,
+                quant,
+                group_size,
+                backend,
+                device,
+                build_load_options(
+                    &model,
+                    acl_graph,
+                    paged_kv,
+                    kv_dtype.to_kv_dtype(),
+                    prefill_chunk_size,
+                    max_hbm_gib,
+                    sync_offload,
+                    ple_mode.to_ple_mode(),
+                    mtp,
+                    key_env.as_deref(),
+                )?,
+                nz,
+                mtp_steps,
+            )
+        }
         Command::Verify {
             model,
             golden,
@@ -1292,10 +1300,34 @@ fn cmd_run(
     Ok(())
 }
 
+fn parse_prompt_lens(default_len: usize, raw: Option<&str>) -> InferResult<Vec<usize>> {
+    let Some(s) = raw else {
+        return Ok(vec![default_len.max(1)]);
+    };
+    let mut lens = Vec::new();
+    for part in s.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: usize = trimmed.parse().map_err(|e| {
+            InferError::Config(format!("invalid --prompt-lens entry '{trimmed}': {e}"))
+        })?;
+        if v == 0 {
+            return Err(InferError::Config("--prompt-lens entries must be > 0".into()));
+        }
+        lens.push(v);
+    }
+    if lens.is_empty() {
+        return Err(InferError::Config("--prompt-lens must contain at least one positive length".into()));
+    }
+    Ok(lens)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_bench(
     model_dir: &Path,
-    prompt_len: usize,
+    prompt_lens: &[usize],
     gen_len: usize,
     quant: QuantArg,
     group_size: usize,
@@ -1307,7 +1339,8 @@ fn cmd_bench(
 ) -> InferResult<()> {
     let backend = create_backend(backend_arg, device, nz)?;
     let quant_cfg = build_quant_config(model_dir, quant, group_size, load_opts.decryptor.is_some());
-    let max_seq_len = (prompt_len + gen_len + mtp_steps + 16).max(256);
+    let max_prompt = prompt_lens.iter().copied().max().unwrap_or(128);
+    let max_seq_len = (max_prompt + gen_len + mtp_steps + 16).max(256);
 
     let t_load = Instant::now();
     let model = LoadedModel::load_with_options(
@@ -1321,116 +1354,124 @@ fn cmd_bench(
     let load_s = t_load.elapsed().as_secs_f64();
 
     let vocab = model.config().vocab_size.max(16);
-    let prompt_ids: Vec<u32> = (0..prompt_len)
-        .map(|i| ((i * 131 + 17) % vocab) as u32)
-        .collect();
-    let mut state = model.new_state(backend.as_ref(), max_seq_len)?;
     let use_mtp = load_opts.enable_mtp && mtp_steps > 0 && model.has_draft_head();
 
-    let t_pre = Instant::now();
-    let (mut logits, mut last_hidden) =
-        model.prefill_with_hidden(backend.as_ref(), &prompt_ids, &mut state)?;
-    let mut next_tok = backend.argmax_last_token(&logits)?;
-    backend.sync()?;
-    let prefill_s = t_pre.elapsed().as_secs_f64();
+    for &prompt_len in prompt_lens {
+        let seq_cap = (prompt_len + gen_len + mtp_steps + 16).max(256);
+        let prompt_ids: Vec<u32> = (0..prompt_len)
+            .map(|i| ((i * 131 + 17) % vocab) as u32)
+            .collect();
+        let mut state = model.new_state(backend.as_ref(), seq_cap)?;
 
-    let t_dec = Instant::now();
-    let mut generated = 0usize;
-    let mut mtp_acc = 0usize;
-    let mut mtp_prop = 0usize;
-    if use_mtp {
-        let mut q4_mtp_state = model.new_mtp_qsa_state(backend.as_ref(), max_seq_len)?;
-        let mut std_mtp_kv = model.new_mtp_kv_cache(backend.as_ref(), max_seq_len)?;
-        while generated < gen_len {
-            let k = mtp_steps.min(gen_len - generated);
-            let (outcome, next_h) = if let Some(ref mut qs) = q4_mtp_state {
-                model.decode_step_qwen4_mtp(
-                    backend.as_ref(),
-                    next_tok,
-                    &last_hidden,
-                    k,
-                    &mut state,
-                    qs,
-                )?
-            } else if let Some(ref mut kv) = std_mtp_kv {
-                model.decode_step_mtp(
-                    backend.as_ref(),
-                    next_tok,
-                    &last_hidden,
-                    k,
-                    &mut state,
-                    kv,
-                )?
-            } else {
-                break;
-            };
-            mtp_acc += outcome.num_draft_accepted;
-            mtp_prop += outcome.num_draft_proposed;
-            last_hidden = next_h;
-            generated += outcome.accepted_tokens.len();
-            if let Some(&last_t) = outcome.accepted_tokens.last() {
-                next_tok = last_t;
+        let t_pre = Instant::now();
+        let (mut logits, mut last_hidden) =
+            model.prefill_with_hidden(backend.as_ref(), &prompt_ids, &mut state)?;
+        let mut next_tok = backend.argmax_last_token(&logits)?;
+        backend.sync()?;
+        let prefill_s = t_pre.elapsed().as_secs_f64();
+
+        let t_dec = Instant::now();
+        let mut generated = 0usize;
+        let mut mtp_acc = 0usize;
+        let mut mtp_prop = 0usize;
+        if use_mtp {
+            let mut q4_mtp_state = model.new_mtp_qsa_state(backend.as_ref(), seq_cap)?;
+            let mut std_mtp_kv = model.new_mtp_kv_cache(backend.as_ref(), seq_cap)?;
+            while generated < gen_len {
+                let k = mtp_steps.min(gen_len - generated);
+                let (outcome, next_h) = if let Some(ref mut qs) = q4_mtp_state {
+                    model.decode_step_qwen4_mtp(
+                        backend.as_ref(),
+                        next_tok,
+                        &last_hidden,
+                        k,
+                        &mut state,
+                        qs,
+                    )?
+                } else if let Some(ref mut kv) = std_mtp_kv {
+                    model.decode_step_mtp(
+                        backend.as_ref(),
+                        next_tok,
+                        &last_hidden,
+                        k,
+                        &mut state,
+                        kv,
+                    )?
+                } else {
+                    break;
+                };
+                mtp_acc += outcome.num_draft_accepted;
+                mtp_prop += outcome.num_draft_proposed;
+                last_hidden = next_h;
+                generated += outcome.accepted_tokens.len();
+                if let Some(&last_t) = outcome.accepted_tokens.last() {
+                    next_tok = last_t;
+                }
+            }
+        } else {
+            for _ in 0..gen_len {
+                logits = model.decode_step(backend.as_ref(), next_tok, &mut state)?;
+                next_tok = backend.argmax_last_token(&logits)?;
+                generated += 1;
             }
         }
-    } else {
-        for _ in 0..gen_len {
-            logits = model.decode_step(backend.as_ref(), next_tok, &mut state)?;
-            next_tok = backend.argmax_last_token(&logits)?;
-            generated += 1;
-        }
-    }
-    backend.sync()?;
-    let decode_s = t_dec.elapsed().as_secs_f64();
+        backend.sync()?;
+        let decode_s = t_dec.elapsed().as_secs_f64();
 
-    let (free_b, total_b) = backend.mem_info().unwrap_or((0, 0));
-    let used_gb = total_b.saturating_sub(free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
-    let total_gb = total_b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let (free_b, total_b) = backend.mem_info().unwrap_or((0, 0));
+        let used_gb = total_b.saturating_sub(free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
+        let total_gb = total_b as f64 / (1024.0 * 1024.0 * 1024.0);
 
-    println!("=== Velta Benchmark ===");
-    println!("Device       : {}", backend.device_name());
-    println!(
-        "WeightLayout : {}",
-        if backend.prefer_nz_weights() {
-            "FractalNZ"
-        } else {
-            "ND"
-        }
-    );
-    println!("AclGraph     : {}", model.acl_graph_stats());
-    println!(
-        "KV Cache     : {}",
-        if load_opts.kv_dtype != KvCacheDType::Compute {
-            format!(
-                "QuantizedPaged (dtype={:?}, block_size={})",
-                load_opts.kv_dtype, load_opts.kv_block_size
-            )
-        } else if load_opts.paged_kv {
-            format!("Paged (block_size={})", load_opts.kv_block_size)
-        } else {
-            "Contiguous BNSD".into()
-        }
-    );
-    println!("Load time    : {load_s:.2} s");
-    println!(
-        "Prefill      : {prompt_len} tok in {:.2} ms ({:.2} tok/s)",
-        prefill_s * 1000.0,
-        (prompt_len as f64) / prefill_s.max(1e-9)
-    );
-    println!(
-        "Decode       : {generated} tok in {:.2} ms ({:.2} tok/s, {:.2} ms/tok)",
-        decode_s * 1000.0,
-        (generated as f64) / decode_s.max(1e-9),
-        (decode_s * 1000.0) / (generated.max(1) as f64)
-    );
-    if use_mtp && mtp_prop > 0 {
+        println!("=== Velta Benchmark ===");
+        println!("Device       : {}", backend.device_name());
         println!(
-            "MTP Draft    : accepted={mtp_acc}/{mtp_prop} ({:.1}%)",
-            100.0 * (mtp_acc as f64) / (mtp_prop as f64)
+            "WeightLayout : {}",
+            if backend.prefer_nz_weights() {
+                "FractalNZ"
+            } else {
+                "ND"
+            }
         );
-    }
-    println!("HBM Used     : {used_gb:.2} GiB / {total_gb:.2} GiB");
-    if let Some(offload) = model.offload_stats() {
-        println!("MoE Offload  : {offload}");
+        println!("AclGraph     : {}", model.acl_graph_stats());
+        println!(
+            "KV Cache     : {}",
+            if load_opts.kv_dtype != KvCacheDType::Compute {
+                format!(
+                    "QuantizedPaged (dtype={:?}, block_size={})",
+                    load_opts.kv_dtype, load_opts.kv_block_size
+                )
+            } else if load_opts.paged_kv {
+                format!("Paged (block_size={})", load_opts.kv_block_size)
+            } else {
+                "Contiguous BNSD".into()
+            }
+        );
+        println!("Load time    : {load_s:.2} s");
+        println!(
+            "Prefill      : {prompt_len} tok in {:.2} ms ({:.2} tok/s)",
+            prefill_s * 1000.0,
+            (prompt_len as f64) / prefill_s.max(1e-9)
+        );
+        println!(
+            "Decode       : {generated} tok in {:.2} ms ({:.2} tok/s, {:.2} ms/tok)",
+            decode_s * 1000.0,
+            (generated as f64) / decode_s.max(1e-9),
+            (decode_s * 1000.0) / (generated.max(1) as f64)
+        );
+        if use_mtp && mtp_prop > 0 {
+            println!(
+                "MTP Draft    : accepted={mtp_acc}/{mtp_prop} ({:.1}%)",
+                100.0 * (mtp_acc as f64) / (mtp_prop as f64)
+            );
+        }
+        println!("HBM Used     : {used_gb:.2} GiB / {total_gb:.2} GiB");
+        if let Some(offload) = model.offload_stats() {
+            println!("MoE Offload  : {offload}");
+        }
+        drop(logits);
+        drop(last_hidden);
+        drop(state);
+        backend.sync()?;
     }
     Ok(())
 }
