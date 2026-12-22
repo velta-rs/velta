@@ -176,4 +176,17 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
   - `pub fn moe_gating_top_k_softmax_v2(&self, x: &TensorView, k: i64, renorm: i64, y_out: &TensorView, expert_idx_out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
   - `pub fn grouped_matmul_v4(&self, x: &[TensorView], weight: &[TensorView], bias: Option<&[TensorView]>, antiquant_scale: Option<&[TensorView]>, antiquant_offset: Option<&[TensorView]>, group_list: Option<&TensorView>, split_item: i64, group_type: i64, group_list_type: i64, act_type: i64, out: &[TensorView], ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
   - `pub fn incre_flash_attention_v4_paged(&self, q: &TensorView, k_pool: &TensorView, v_pool: &TensorView, block_table: &TensorView, block_size: i64, kv_len: i64, num_heads: i64, num_kv_heads: i64, scale: f64, input_layout: &str, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
-- On `SymbolReport`: `36/36` verified CANN 9.2.1 ops including `has_trans_matmul_weight`, `has_matmul_weight_nz`, `has_weight_quant_batch_matmul_nz`, `has_moe_gating_top_k_softmax_v2`, `has_grouped_matmul_v4`.
+- On `SymbolReport`: `38/38` verified CANN 9.2.1 ops including `has_trans_matmul_weight`, `has_matmul_weight_nz`, `has_weight_quant_batch_matmul_nz`, `has_moe_gating_top_k_softmax_v2`, `has_grouped_matmul_v4`, `has_swi_glu`, `has_grouped_matmul_weight_nz`.
+
+## 8. Limit-Push MoE & Fused Activation Contract (`dbd7297`, verified on 910B4 CANN 9.2.1)
+
+### Additional Verified CANN 9.2.1 Prototypes (`aclnn_swi_glu.h`, `aclnn_grouped_matmul_weight_nz.h`)
+- `aclnnSwiGluGetWorkspaceSize(const aclTensor* x, int64_t dim, aclTensor* out, uint64_t* wsSize, aclOpExecutor** exec) -> i32` + `aclnnSwiGlu(...)` (`silu(left) * right` along `dim = -1`, active natively on 910B4).
+- `aclnnGroupedMatmulWeightNzGetWorkspaceSize(xList, weightNzList, biasOpt, scaleOpt, offsetOpt, antiquantScaleOpt, antiquantOffsetOpt, perTokenScaleOpt, groupListOpt, actInOpt, actQScaleOpt, actQOffOpt, splitItem: i64, groupType: i64, groupListType: i64, actType: i64, tuningConfigOpt, quantGroupSize: i64, outList, actFeatOutOpt, dynQScaleOutOpt, wsSize, exec) -> i32` + `aclnnGroupedMatmulWeightNz(...)`.
+
+### Verified CANN 9.2.1 Real-Silicon Constraints
+- **`aclnnGroupedMatmulV4` A16W4 (`DType::I4`, `Layout::Dense` ND, `splitItem = 0, groupType = -1`)**: CANN 9.2.1 `CheckGroupedMatmulAntiQuant` requires **non-null `antiquantOffset`** even for symmetric `I4` weights (`offset == None`); passing a shared zero-filled `[num_groups, N]` `BF16` tensor (`~192 KiB` total cached in `CannBackend`) satisfies the check and activates native multi-expert Cube execution (`128` max `aclTensorList` length per call).
+- **Partial RoPE (`rotary_dim < head_dim`)**: Single-kernel strided-destination `aclnnInplaceCopy` verified natively on 910B4 (replacing per-head `d2d_async` copy loops).
+- **Locked `AclnnOps<'_>` methods added**:
+  - `pub fn swi_glu(&self, x: &TensorView, dim: i64, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
+  - `pub fn grouped_matmul_weight_nz(&self, x: &[TensorView], weight_nz: &[TensorView], bias: Option<&[TensorView]>, antiquant_scale: Option<&[TensorView]>, antiquant_offset: Option<&[TensorView]>, group_list: Option<&TensorView>, split_item: i64, group_type: i64, group_list_type: i64, act_type: i64, quant_group_size: i64, out: &[TensorView], ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`

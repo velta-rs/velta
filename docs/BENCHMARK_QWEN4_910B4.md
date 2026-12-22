@@ -10,11 +10,11 @@
 | 项目 | 实测值 |
 | :--- | :--- |
 | **硬件环境** | GitCode Notebook `NPU basic · 1 * NPU 910B (910B4, 32GB HBM, 可用 29.49 GiB) · 16v CPU (aarch64) · 64GB RAM · 100G 盘` |
-| **系统与 CANN** | `ubuntu22-cann9.2.1-python3.11-jupyter:v1.1.0-notebook` · `CANN 9.2.1` · `velta doctor` **`36/36` ACLNN 算子 PASS** |
+| **系统与 CANN** | `ubuntu22-cann9.2.1-python3.11-jupyter:v1.1.0-notebook` · `CANN 9.2.1` · `velta doctor` **`38/38` ACLNN 算子 PASS**（含 `aclnnSwiGlu` 与 `aclnnGroupedMatmulV4/WeightNz`） |
 | **验收权重** | `Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE`（34 `.safetensors` 分片，`42.61 GiB`，40 层 3:1 GDN + QSA，256 路由专家 top-8，128 分片 FP8 PLE） |
-| **实测代码基线** | `velta` Git `main`（T1 测于 `101f9e4`，T4 测于 `1bb7edb` NPU ViT，T5.1/4K-16K NIAH 测于 `790a15b`，T5.2/32K-64K NIAH/LongBench 测于 `c5b3651` 批量 MoE Prefill，T2/T3.1/T5.3/T5.4 测于 `5050c15`） |
-| **ARM64 发布体积** | `velta` = **`4.6 MiB`**（`< 5 MiB`）；`libvelta_capi.so` = **`3.2 MiB`**（`< 4 MiB`） |
-| **G0 静态检查与单测** | `cargo clippy --workspace --all-targets -- -D warnings` **`0` 警告**；`cargo test --workspace` **`142/142` 通过**；`crates/velta-infer` 保持 `#![forbid(unsafe_code)]`；`secret_audit.py` **`[AUDIT PASSED]`** |
+| **实测代码基线** | 全量 T1–T5 验收基线 `836a532`（T1–T5 覆盖 `101f9e4..5050c15`）；910B4 极限性能推进实测覆盖 `18049fe`（融合 `gate_up_proj` + `81/81` `AclGraph` + NPU QSA 打分 + 真 `B>1` 批解码）、`caa68ff` / `519df70`（单核 `aclnnSwiGlu` + `S>=2` 批量规约）与 **`dbd7297`**（`aclnnGroupedMatmulV4` W4A16 ND 三核 MoE） |
+| **ARM64 发布体积** | `velta` = **`4.8 MiB`**（`< 5 MiB`）；`libvelta_capi.so` = **`3.4 MiB`**（`< 4 MiB`） |
+| **G0 静态检查与单测** | `cargo clippy --workspace --all-targets -- -D warnings` **`0` 警告**；`cargo test --workspace` **`159/159` 通过**；`crates/velta-infer` 保持 `#![forbid(unsafe_code)]`；`secret_audit.py` **`[AUDIT PASSED]`** |
 | **G1 逐层黄金校准** | 对照官方 `modeling_qwen4_moe.py` 独立导出 `f64` 参考（`S=14 > budget=8`，含段中 EOS 与 3 种 PLE 模式）：CPU FP32 全 7 层余弦 **`1.000000`**（`MaxAbsErr <= 1e-6`，Top-1 `28 == 28`）；**910B4 真机 CANN BF16** `velta verify`：`embed 0.999999`、`layer.0 0.999966`、`layer.1 0.999900`、`layer.2 0.999802`、`layer.3 0.999590`、`final_norm 0.999597`、`logits 0.999552`，Top-1 **`28 == 28` MATCH**（**PASS**） |
 | **G2 独立双审** | 2 名独立只读审稿人两轮复核官方源码一致性与边界安全：**`0 P0 / 0 P1` PASS** |
 
@@ -145,7 +145,46 @@
 
 ---
 
-## 4. 待 `Ascend 950PR (128GB)` 到卡复测项
+## 4. 910B4 单卡极限性能推进实测（`18049fe` -> `caa68ff` / `519df70` -> `dbd7297`）
+
+在完成 T1–T5 完整验收基线（`836a532`）后，针对 910B4 单卡的 5 项核心瓶颈逐项拆解优化并全部通过独立双审（`0 P0 / 0 P1`）与真机实测验证：
+1. **融合 `gate_up_proj` + 单核 `aclnnSwiGlu`**：全部 `10,240` 个常驻 W4A16 专家、共享专家与稠密 MLP 在加载期零额外显存横向拼接 `[K, I] + [K, I] -> [K, 2*I]`，并用单核 `aclnnSwiGlu` 替代 `split + silu + mul`；
+2. **Qwen4 四流超连接 `81/81` `AclGraph` 全捕获**：将每层 `attn_hc + project_pre`（40 图）、`project_post + attn_hc.combine + mlp_hc + router + shared_expert`（40 图）与 `final_hc + lm_head`（1 图）收拢为 `81/81` 静态解码图；
+3. **零拷贝 `S=1` 切分、单核带步长 Partial RoPE 与 NPU 侧 `linear_nt` QSA 索引打分**：消除 64K QSA CPU 端 8,390 万次点积循环与 Prefill 逐头 RoPE 拷贝循环；
+4. **真 `B > 1` 连续批解码（`UnifiedModel::decode_batch` -> `velta serve`）**：合并所有并发请求的高权重投影与 `lm_head` 访存，仅对无权重的逐槽位状态核心（GDN / QSA / KV / PLE）做切分；
+5. **`aclnnGroupedMatmulV4 (W4A16 ND)` 三核分组 MoE 快路径**：通过缓存 `192 KiB` 全零 `antiquantOffset` 满足 CANN 9.2.1 `CheckGroupedMatmulAntiQuant` 要求，将每层 `8~102` 个激活专家压缩为 `grouped gate_up` + `aclnnSwiGlu` + `grouped down` 3 次 NPU 发射，并配合 `S=1` `[1, K] @ [K, H]` 单 GEMM 规约与 `S>=2` K-major 规约。
+
+### 4.1 单路 Prefill / Decode 与显存演进对照（`velta bench`，`--ple-mode disk --paged-kv --prefill-chunk-size 2048 --nz --acl-graph`）
+
+| 指标 / 上下文 | 验收基线 (`836a532`) | 图捕获 + QSA + 融合 (`18049fe`) | + `aclnnSwiGlu` (`519df70`) | + `GroupedMatmulV4` (`dbd7297`) | 相对基线提升 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`AclGraph` 静态解码图** | `1/1` (`head=1/1`) | **`81/81`** | **`81/81`** | **`81/81`** | 覆盖全 40 层前后半段 |
+| **Prefill `256`** | — | `210.17 tok/s` | `219.55 tok/s` | **`457.48 tok/s`** (`559.6 ms`) | **`2.18×`** *(vs `18049fe`)* |
+| **Prefill `4K`** | `306.02 tok/s` | `363.48 tok/s` | `331.07` *(同配置 `caa68ff` `462.35`)* | **`767.65 tok/s`** (`5.34 s`) | **`2.51×`** *(较早期 42 tok/s 达 `18.3×`)* |
+| **Prefill `16K / 32K / 64K`** | `287.0 / 238.0 / 171.2` | `316.0 / 257.6 / 185.7` | **`320.3 / 277.9 / 195.7`** | *(`dbd7297` 未单独重跑 16K–64K 梯度)* | **`+14.3%`** *(@64K 实测)* |
+| **Decode `256`** | `6.76 tok/s` (`148.0 ms`) | `10.17 tok/s` (`98.4 ms`) | `10.40 tok/s` (`96.2 ms`) | **`17.03 tok/s`** (**`58.73 ms/tok`**) | **`2.52×`** |
+| **Decode `4K` (QSA 稀疏)** | `6.29 tok/s` (`158.9 ms`) | `9.80 tok/s` (`102.0 ms`) | `9.37 tok/s` (`106.7 ms`) | **`15.60 tok/s`** (**`64.11 ms/tok`**) | **`2.48×`** |
+| **Decode `16K / 32K / 64K`** | `5.01 / 3.95 / 2.77` | **`9.71 / 9.35 / 9.05`** | `9.54 / 8.58 / 8.86` | *(`dbd7297` 未单独重跑 16K–64K 梯度)* | **`3.27×`** *(@64K 实测)* |
+| **HBM 占用 (`256 / 4K / 64K`)** | `26.23 / 25.78 / 26.74 GiB` | `25.36 / 25.73 / 27.01 GiB` | `25.36 / 25.84 / 27.02 GiB` | **`25.34 / 25.79 GiB`** | 零回归且更省显存 |
+
+### 4.2 并发连续批解码吞吐对照（`velta serve --max-concurrency 16`，`t5-serve` 16 题 × 64 max_tokens）
+
+| 并发数 | 基线 (`836a532`, 串行轮询) | `519df70` (批解码 + SwiGlu) | **`dbd7297`** (+ `GroupedMatmulV4`) | TTFT P50 (`dbd7297`) | TPOT Mean (`dbd7297`) | 相对基线提升 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1`** | `6.07 tok/s` | `8.68 tok/s` | **`14.44 tok/s`** | **`0.559 s`** | **`62.09 ms`** | **`2.38×`** |
+| **`4`** | `6.04 tok/s` | `14.78 tok/s` | **`16.59 tok/s`** | **`1.229 s`** | `223.73 ms` | **`2.75×`** |
+| **`8`** | `6.05 tok/s` | `17.92 tok/s` | **`21.43 tok/s`** | `2.610 s` | `339.32 ms` | **`3.54×`** |
+| **`16`** | *(未批处理 ~`6.05`)* | `20.81 tok/s` *(`caa68ff` `21.62`)* | **`25.97 tok/s`** | `4.174 s` | `555.34 ms` | **`4.29×`** |
+
+- **稳定性与零精度退化复核（`dbd7297` 同进程 133 请求 `0` 错误、`0` 取消，累计生成 `9,983` tokens）**：
+  - **显存与内存**：HBM 基线 `28,637 -> 峰值 30,754 -> 结束 28,383 MiB`（漂移 **`-0.89%`**，`stable`）；Host `VmRSS` 在 `conc=16` 一次性状态缓冲分配后稳定于 `2,328.9 MiB`（`2.34 GiB`）；
+  - **16 路并发确定性数学**：**`16 / 16`（`100.0%`）**（`5.56 s` 全部精确，零跨槽位串扰）；
+  - **`GSM8K` 回归抽检**：**`19 / 20`（`95.0%`）**；**`BFCL` 回归抽检**：**`20 / 20`（`100.0%`）**；`tool_choice`（`required` / `none` / 指定函数）**`3 / 3` PASS**；`reasoning_effort`（`none 0.0 -> low 604.4` 思考字符）严格单调；
+  - **长上下文 NIAH（`18049fe`）**：`4K / 16K / 32K / 64K` 仍保持 **`12 / 12`（`100.0%`）** 全深度命中（64K 单题由 `383–391s` 降至 `345–351s`）。
+
+---
+
+## 5. 待 `Ascend 950PR (128GB)` 到卡复测项
 
 以下项目依赖尚未到卡的 `Ascend 950PR (128GB)`，当前明确保持 **`[待到卡实测]`**：
 - 官方 `Qwen/Qwen4-35B-A3B-FP8`（60.17 GB）与全量 `BF16`（113.65 GB）单卡全常驻（含 `--ple-mode hbm`）与精度对照；

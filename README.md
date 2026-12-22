@@ -4,20 +4,20 @@
 
 ## 架构概览
 
-- **`crates/velta-cann`**：独立可复用的安全昇腾 CANN 9.2.1 运行时封装，运行时动态加载 `libascendcl.so` / `libnnopbase.so` / `libopapi.so`（编译期零 NPU 依赖），严格将 `unsafe` 隔离在 `src/ffi/` 内，提供 RAII 设备/流/事件、异步锁页 DMA、双代硬件能力探测（`910B4` / `950PR`）、256B 对齐 `WeightArena`、零分配 `WorkspaceArena`、`36` 个实测 ACLNN 算子与 `AclGraph`。
-- **`crates/velta-infer`**：全 Crate `#![forbid(unsafe_code)]`，基于 7 模块通用 `UnifiedModel` 底座（`TokenMixer` / `ChannelMixer` / `ExternalLookup` / `PosEmb` / `LayerState` / `DraftHead` / `OpBackend`）+ 纯 Rust 100% NPU 双向注意力 `vision/` ViT 编码器；覆盖 6 套跨家族模型（`qwen3` `140` 行、`llama` `142` 行、`qwen3_5` `178` 行、`nemotron_h` `220` 行、`qwen3_moe` `247` 行、完整 `qwen4` `487` 行）；提供 64 路并发 OpenAI HTTP/SSE（原生 XML/JSON Tool Calling 与 `tool_choice`、`reasoning_effort`、多模态 `image_url`、`PrefixCache`、`GET /metrics`）、`velta microbench`、`velta eval-ppl` 与 `ChaCha20-Poly1305` 流式加密。
-- **`crates/velta-capi` & `include/velta.h`**：严格隔离的 C99/C++ 动态库（ARM64 `libvelta_capi.so` **`3.2 MiB`**），全入口 `catch_unwind`，支持 C / C++ / Go / Python `ctypes` 进程内多线程嵌入调用。
+- **`crates/velta-cann`**：独立可复用的安全昇腾 CANN 9.2.1 运行时封装，运行时动态加载 `libascendcl.so` / `libnnopbase.so` / `libopapi.so`（编译期零 NPU 依赖），严格将 `unsafe` 隔离在 `src/ffi/` 内，提供 RAII 设备/流/事件、异步锁页 DMA、双代硬件能力探测（`910B4` / `950PR`）、256B 对齐 `WeightArena`、零分配 `WorkspaceArena`、`38` 个实测 ACLNN 算子（含 `aclnnSwiGlu` 与 `aclnnGroupedMatmulV4/WeightNz`）与 `AclGraph`。
+- **`crates/velta-infer`**：全 Crate `#![forbid(unsafe_code)]`，基于 7 模块通用 `UnifiedModel` 底座（`TokenMixer` / `ChannelMixer` / `ExternalLookup` / `PosEmb` / `LayerState` / `DraftHead` / `OpBackend`）+ 纯 Rust 100% NPU 双向注意力 `vision/` ViT 编码器；覆盖 6 套跨家族模型（`qwen3` `140` 行、`llama` `142` 行、`qwen3_5` `178` 行、`nemotron_h` `220` 行、`qwen3_moe` `247` 行、完整 `qwen4` `487` 行）；提供真 `B > 1` 连续批解码与 64 路并发 OpenAI HTTP/SSE（原生 XML/JSON Tool Calling 与 `tool_choice`、`reasoning_effort`、多模态 `image_url`、`PrefixCache`、`GET /metrics`）、`velta microbench`、`velta eval-ppl` 与 `ChaCha20-Poly1305` 流式加密。
+- **`crates/velta-capi` & `include/velta.h`**：严格隔离的 C99/C++ 动态库（ARM64 `libvelta_capi.so` **`3.4 MiB`**），全入口 `catch_unwind`，支持 C / C++ / Go / Python `ctypes` 进程内多线程嵌入调用。
 - **`tools/`**：PyTorch 黄金张量导出（`golden-diff/`）、零依赖 T1–T5 权威评测与 SLA 压测套件（`eval/run_t1_t5_suite.py`、`eval/run_qwen4_910b4.py`）、C-ABI `ctypes` 测试（`test_capi.py`）与 950PR 到卡一键采集/回归脚本（`probe_950_abi.sh`、`verify_950pr.sh`）。
 
 ## 昇腾 910B4 真机实测亮点（CANN 9.2.1）
 
-单二进制 `velta` 体积 **`4.6 MiB`**，`libvelta_capi.so` **`3.2 MiB`**（`aarch64`），单卡 `Ascend 910B4`（`29.49 GiB` 可用 HBM）全量实测通过：
+单二进制 `velta` 体积 **`4.8 MiB`**，`libvelta_capi.so` **`3.4 MiB`**（`aarch64`），单卡 `Ascend 910B4`（`29.49 GiB` 可用 HBM）全量实测通过：
 
 - **硬件天花板标定（`velta microbench`）**：HBM D2D **`650.02 GB/s`** · BF16 GEMM **`240.83 TFLOPS`** · W4A16 Decode **`287.81 GB/s`** · AclGraph 重放 **`8.54 us/graph`**。
 
 | 模型 | 架构与配置 | AclGraph | Prefill | Decode | HBM / 29.49 GiB | 实测亮点 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Qwen4-35B-A3B-W4A16-FP8PLE`** (45.72 GB) | 4 路超连接 + 128 分片 `DiskMapped` FP8 PLE + 3:1 GDN/QSA + 10,240 W4A16 专家 + 27 层 ViT + MTP | `1/1` | **`306.0 tok/s`** (@4K) / **`171.2`** (@64K) | **`6.76 tok/s`** (MTP `7.09`) | **`25.78~26.74 GiB`** | **RSS 仅 `1.44 GiB`**（省 `19.07 GiB`）；GSM8K **`96.0%`** · MMLU-Pro **`67.0%`** · BFCL **`100.0%`** · 4K–64K NIAH **`12/12`** · OCRBench **`86.7%`** · PrefixCache **`-98.9%`** · 600s 混沌 `0` 错误 · 全量 AEAD & C-ABI 通过 |
+| **`Qwen4-35B-A3B-W4A16-FP8PLE`** (45.72 GB) | 4 路超连接 + 128 分片 `DiskMapped` FP8 PLE + 3:1 GDN/QSA + 10,240 融合 W4A16 专家 (`aclnnGroupedMatmulV4` + `aclnnSwiGlu`) + 27 层 ViT + MTP | **`81/81`** | **`767.7 tok/s`** (@4K) / **`195.7`** (@64K) | **`17.03 tok/s`** (`9.05` @64K) · **`25.97 tok/s`** (@16并发) | **`25.34~27.02 GiB`** | **RSS `1.44~2.34 GiB`**（省 `19 GiB`）；GSM8K **`96.0%`** · MMLU-Pro **`67.0%`** · BFCL **`100.0%`** · 4K–64K NIAH **`12/12`** · OCRBench **`86.7%`** · PrefixCache **`-98.9%`** · 600s 混沌 `0` 错误 · 16 路并发数学 **`16/16`** · 全量 AEAD & C-ABI 通过 |
 | **`SmolLM2-360M-Instruct`** | **跨家族 `LlamaForCausalLM`** BF16 + Graph + NZ + PagedKV | `65/65` | **`725.20 tok/s`** | **`142.39 tok/s`** | **`1.67 GiB`** | 142 行适配 0 改引擎核心；ARM64 `libvelta_capi.so` 真机 NPU `ctypes` 实测通过 |
 | **`Qwen3-0.6B`** | `Qwen3` BF16 + AclGraph | `28/28` | `147.07 tok/s` | `96.60 tok/s` | `2.44 GiB` | Golden `0.999889`（Top-1 匹配） |
 | **`Qwen3.5-0.8B`** | 混合 DeltaNet + Graph + NZ + 分块 Prefill + VLM | `49/49` | **`5,004 tok/s`** (@32K) / **`4,172`** (@64K) | **`77.19 tok/s`** (`45.0` @64K) | `3.93~5.04 GiB` | **64K 上下文**；16K/32K NIAH 全召回；120s 混沌压测 286 请求 0 错误；PNG VLM HTTP 200 |

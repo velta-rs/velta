@@ -137,7 +137,8 @@ flowchart LR
 
 - **已完成代码与 910B4 真机验证**：
   1. [x] 独立 C-ABI 动态库 `crates/velta-capi`（**`3.10 MiB` `libvelta_capi.so`**，100% 实现 `include/velta.h`），910B4 真机实测 Python `ctypes` 直连 NPU 加载 `SmolLM2` 完成同步生成、流式回调及提前取消（`VELTA_ERR_CANCELLED = 9`）。
-  2. [x] `GET /metrics` 完整输出 Prometheus `0.0.4` 指标（请求计数、TTFT/TPOT 直方图、前缀缓存命中、实时 HBM 字节），且零未绑定线程 CANN 调用风险；二进制体积 **`4.33 MiB`**（满足 `< 5 MiB`）；`velta-cann v0.1` 通过 `cargo package --list` 打包清单检查。
+  2. [x] `GET /metrics` 完整输出 Prometheus `0.0.4` 指标（请求计数、TTFT/TPOT 直方图、前缀缓存命中、实时 HBM 字节），且零未绑定线程 CANN 调用风险；二进制体积 **`4.8 MiB`**（满足 `< 5 MiB`）；`velta-cann v0.1` 通过 `cargo package --list` 打包清单检查。
+  3. [x] **910B4 单卡极限性能推进实测通过（`dbd7297`）**：融合 `gate_up_proj` + 单核 `aclnnSwiGlu` + 四流超连接 `81/81` `AclGraph` + NPU 端 `linear_nt` QSA 打分 + 单核带步长 Partial RoPE + 真 `B > 1` 连续批解码 + `aclnnGroupedMatmulV4 (W4A16 ND)` 三核 MoE，使 `Qwen4-35B-A3B` 单路 Decode 升至 **`17.03 tok/s`**（`2.52×`）、64K Decode 升至 **`9.05 tok/s`**（`3.27×`）、4K Prefill 升至 **`767.65 tok/s`**（`2.51×`）、16 路并发总吞吐升至 **`25.97 tok/s`**（`4.29×`，`16/16` 数学一致、`GSM8K 19/20`、`BFCL 20/20`、`0` 报错，详情见 [docs/BENCHMARK_QWEN4_910B4.md](BENCHMARK_QWEN4_910B4.md) 第 4 节）。
 - **待 950PR 到卡执行**：
   - [ ] 在 HiDevLab 950PR 上运行 `tools/verify_950pr.sh` 完成 3 小时持久化混沌拷机、编程 Agent（OpenCode / Cline）端到端实战与最终公开榜数据冻结发版。
 
