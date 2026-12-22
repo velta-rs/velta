@@ -362,10 +362,40 @@ pub fn reduce_ext_dim_with_indices(
     Ok((values, indices))
 }
 
-/// General matmul routing: 2D -> `mm`, 3D (matching batch) -> `bmm`, otherwise `matmul`.
+/// Computes the output shape for matrix multiplication, left-padding lower-rank operands with `1`s.
+pub(crate) fn matmul_output_shape(lhs: &Shape, rhs: &Shape) -> CannResult<Shape> {
+    let l_rank = lhs.num_dims();
+    let r_rank = rhs.num_dims();
+    if l_rank < 2 || r_rank < 2 {
+        return Err(CannError::InvalidShape(format!(
+            "matmul requires rank >= 2, got left={l_rank}, right={r_rank}"
+        )));
+    }
+    let max_rank = l_rank.max(r_rank);
+    let lhs_pad = left_pad_shape(lhs, max_rank);
+    let rhs_pad = left_pad_shape(rhs, max_rank);
+    burn_backend::calculate_matmul_output(&lhs_pad, &rhs_pad)
+        .map_err(|e| CannError::InvalidShape(format!("{e:?}")))
+}
+
+fn left_pad_shape(shape: &Shape, target_rank: usize) -> Shape {
+    let rank = shape.num_dims();
+    if rank >= target_rank {
+        return shape.clone();
+    }
+    let mut dims = vec![1usize; target_rank - rank];
+    dims.extend_from_slice(shape);
+    Shape::from(dims)
+}
+
+fn view_with_shape(tensor: &CannTensor, shape: &[i64]) -> CannResult<TensorView> {
+    TensorView::contiguous(tensor.buf.clone(), shape.to_vec(), tensor.cann_dtype()?)
+}
+
+/// General matmul routing: 2D -> `mm`, ND×2D -> flattened `mm`, 3D (matching batch) -> `bmm`,
+/// otherwise rank-aligned `matmul`.
 pub fn matmul_float(lhs: CannTensor, rhs: CannTensor) -> CannResult<CannTensor> {
-    let out_shape = burn_backend::calculate_matmul_output(&lhs.shape, &rhs.shape)
-        .map_err(|e| CannError::InvalidShape(format!("{e:?}")))?;
+    let out_shape = matmul_output_shape(&lhs.shape, &rhs.shape)?;
     let out = alloc_tensor(out_shape, lhs.dtype, &lhs.device)?;
     if out.is_empty() {
         return Ok(out);
@@ -383,10 +413,23 @@ pub fn matmul_float(lhs: CannTensor, rhs: CannTensor) -> CannResult<CannTensor> 
         let st = rt.default_stream();
         if a_rank == 2 && b_rank == 2 {
             ops.mm(&a.to_view()?, &b.to_view()?, &out.to_view()?, 0, ws, st)
+        } else if a_rank >= 3 && b_rank == 2 {
+            let m_total = a.shape[..a_rank - 1]
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| CannError::InvalidShape("matmul flattened M overflow".into()))?;
+            let k = a.shape[a_rank - 1];
+            let n = b.shape[1];
+            let a_2d = view_with_shape(&a, &[m_total as i64, k as i64])?;
+            let out_2d = view_with_shape(&out, &[m_total as i64, n as i64])?;
+            ops.mm(&a_2d, &b.to_view()?, &out_2d, 0, ws, st)
         } else if a_rank == 3 && b_rank == 3 && a.shape[0] == b.shape[0] {
             ops.bmm(&a.to_view()?, &b.to_view()?, &out.to_view()?, 0, ws, st)
         } else {
-            ops.matmul(&a.to_view()?, &b.to_view()?, &out.to_view()?, 0, ws, st)
+            let max_rank = a_rank.max(b_rank);
+            let a_view = view_with_shape(&a, &shape_to_i64(&left_pad_shape(&a.shape, max_rank)))?;
+            let b_view = view_with_shape(&b, &shape_to_i64(&left_pad_shape(&b.shape, max_rank)))?;
+            ops.matmul(&a_view, &b_view, &out.to_view()?, 0, ws, st)
         }
     })?;
     Ok(out)
@@ -632,4 +675,35 @@ pub fn bool_const_tensor(
     let bdtype = check_bool_dtype(dtype)?;
     let _ = bool_dtype_to_burn(dtype);
     full_tensor(shape, bdtype, Scalar::Bool(value), device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matmul_output_shape_handles_broadcast_and_errors() {
+        assert_eq!(
+            matmul_output_shape(&Shape::from([2usize, 3]), &Shape::from([3usize, 4])).unwrap(),
+            Shape::from([2usize, 4])
+        );
+        assert_eq!(
+            matmul_output_shape(&Shape::from([2usize, 3, 4]), &Shape::from([4usize, 3])).unwrap(),
+            Shape::from([2usize, 3, 3])
+        );
+        assert_eq!(
+            matmul_output_shape(&Shape::from([3usize, 4]), &Shape::from([2usize, 4, 5])).unwrap(),
+            Shape::from([2usize, 3, 5])
+        );
+        assert_eq!(
+            matmul_output_shape(
+                &Shape::from([2usize, 1, 3, 4]),
+                &Shape::from([5usize, 4, 6])
+            )
+            .unwrap(),
+            Shape::from([2usize, 5, 3, 6])
+        );
+        assert!(matmul_output_shape(&Shape::from([2usize, 3]), &Shape::from([4usize, 5])).is_err());
+        assert!(matmul_output_shape(&Shape::from([3usize]), &Shape::from([3usize, 4])).is_err());
+    }
 }

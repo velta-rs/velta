@@ -328,11 +328,20 @@ fn check_core_ops(suite: &mut Suite, cdev: &CannDevice, ndev: &NdArrayDevice) {
             return Err("argmin mismatch".into());
         }
         let b2c = f32_tensor::<CannBackend>(bv.clone(), [4, 3], cdev);
-        let b2n = f32_tensor::<NdArray>(bv, [4, 3], ndev);
-        let mc = read_f32::<CannBackend>(CannBackend::float_matmul(ac, b2c));
-        let mn = read_f32::<NdArray>(NdArray::float_matmul(an, b2n));
+        // burn-ndarray 0.22.1 low-level FloatTensorOps::float_matmul expects equal ranks.
+        let b2n = f32_tensor::<NdArray>(bv, [1, 4, 3], ndev);
+        let mc = read_f32::<CannBackend>(CannBackend::float_matmul(ac.clone(), b2c));
+        let mn = read_f32::<NdArray>(NdArray::float_matmul(an.clone(), b2n));
         if cosine(&mc, &mn) < 0.9999 {
-            return Err(format!("matmul cosine {}", cosine(&mc, &mn)));
+            return Err(format!("matmul 3dx2d cosine {}", cosine(&mc, &mn)));
+        }
+        let b3v = det_vec(24, 23, 1.0);
+        let b3c = f32_tensor::<CannBackend>(b3v.clone(), [2, 4, 3], cdev);
+        let b3n = f32_tensor::<NdArray>(b3v, [2, 4, 3], ndev);
+        let mc3 = read_f32::<CannBackend>(CannBackend::float_matmul(ac, b3c));
+        let mn3 = read_f32::<NdArray>(NdArray::float_matmul(an, b3n));
+        if cosine(&mc3, &mn3) < 0.9999 {
+            return Err(format!("matmul 3dx3d cosine {}", cosine(&mc3, &mn3)));
         }
         Ok(())
     });
