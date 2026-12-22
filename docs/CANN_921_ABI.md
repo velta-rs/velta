@@ -163,7 +163,7 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
 - On `DType`: added `F8E4M3FN` (`ACL_FLOAT8_E4M3FN = 36`), `F8E8M0` (`ACL_FLOAT8_E8M0 = 37`), and `F4E2M1` (`ACL_FLOAT4_E2M1 = 40`, packed 2 values/byte) for FP8/MXFP4 hardware probing & Ascend 950+ readiness.
 - On `runtime`: added `SocFamily { Ascend910B, Ascend950, Ascend310P, Unknown }`, `classify_soc_family`, `HardwareProfile`, optional `aclrtGetSocName` lookup, and `CannRuntime::hardware_profile(&self) -> HardwareProfile` (gating `has_fp8_quant_ops` / `has_mxfp4_quant_ops` / `supports_fp32_gdn_default` strictly on `SocFamily::Ascend950`).
 - On `DeviceBuffer`: added `pub fn is_unique(&self) -> bool` (`Arc::strong_count(&self.slab) == 1`) enabling safe async buffer lifetime tracking across intermediate stream synchronizations.
-- On `SymbolReport`: `36/36` verified CANN 9.2.1 baseline ops + `probe_950_ops(&self)` informational `dlsym`-only probes (`aclnnDynamicQuant`, `aclnnQuantBatchMatmulV3`, `aclnnQuantMatmulV4`, `aclnnAddRmsNormDynamicMxQuant`, `aclnnSwigluMxQuant`, `aclnnGroupedMatmulMxQuant` — zero unverified execution prototypes).
+- On `SymbolReport`: `38/38` verified CANN 9.2.1 baseline ops + `probe_950_ops(&self)` informational `dlsym`-only probes (`aclnnDynamicQuant`, `aclnnQuantBatchMatmulV3`, `aclnnQuantMatmulV4`, `aclnnAddRmsNormDynamicMxQuant`, `aclnnSwigluMxQuant`, `aclnnGroupedMatmulMxQuant` — zero unverified execution prototypes).
 - On `CannRuntime`:
   - `pub fn h2d_pinned_async(&self, dst: &DeviceBuffer, src: &HostPinnedBuf, byte_len: usize, stream: &Stream) -> CannResult<()>`
   - `pub fn h2d_pinned_at_async(&self, dst: &DeviceBuffer, dst_offset: usize, src: &HostPinnedBuf, src_offset: usize, byte_len: usize, stream: &Stream) -> CannResult<()>`
@@ -190,3 +190,9 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
 - **Locked `AclnnOps<'_>` methods added**:
   - `pub fn swi_glu(&self, x: &TensorView, dim: i64, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
   - `pub fn grouped_matmul_weight_nz(&self, x: &[TensorView], weight_nz: &[TensorView], bias: Option<&[TensorView]>, antiquant_scale: Option<&[TensorView]>, antiquant_offset: Option<&[TensorView]>, group_list: Option<&TensorView>, split_item: i64, group_type: i64, group_list_type: i64, act_type: i64, quant_group_size: i64, out: &[TensorView], ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()>`
+
+## 9. Route C Phase 1A Additions (Offline Verified, Pending 910B4 Clean-Env Probe)
+- On `DType`: extended with `I16` (`ACL_INT16 = 6`), `U32` (`ACL_UINT32 = 8`), and `F64` (`ACL_DOUBLE = 11`) — total 15 variants (910B4 per-operator dtype support pending Phase 1B probe).
+- Added `pub enum Scalar` (`F32`, `F64`, `F16Bits`, `BF16Bits`, `I8`, `I16`, `I32`, `I64`, `U8`, `U32`, `Bool`) with typed `aclCreateScalar` helper in `ffi/aclnn.rs` (zero new unverified ACLNN operator prototypes).
+- Added `pub struct LoadedLibraries { ascendcl, nnopbase, opapi, cann_root }` and `CannRuntime::loaded_libraries(&self)` backed by zero-`set_env.sh` root/library auto-discovery in `ffi/loader.rs` (excludes `stub/`, populates unset `ASCEND_HOME_PATH` / `ASCEND_OPP_PATH` / `ASCEND_AICPU_PATH`).
+- Added standalone `#[forbid(unsafe_code)]` CLI binary `velta-doctor` (`crates/velta-cann/src/bin/velta-doctor.rs`, zero extra runtime dependencies, `475.4 KiB` ARM64).

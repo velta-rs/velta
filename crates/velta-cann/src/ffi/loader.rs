@@ -2,13 +2,14 @@
 
 use std::ffi::{c_void, OsStr};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use libloading::Library;
 
 use crate::error::{CannError, CannResult};
 use crate::ffi::abi::*;
-use crate::runtime::SymbolReport;
+use crate::runtime::{LoadedLibraries, SymbolReport};
 
 const LIB_ASCENDCL: &str = "libascendcl.so";
 const LIB_NNOPBASE: &str = "libnnopbase.so";
@@ -135,6 +136,7 @@ pub(crate) struct CannLibraries {
     pub meta: MetaFns,
     pub aclnn: AclnnFns,
     pub probe_950: Probe950Flags,
+    pub loaded_libraries: LoadedLibraries,
     _opapi: Library,
     _nnopbase: Library,
     _ascendcl: Library,
@@ -164,58 +166,265 @@ unsafe fn open_library_raw(path: &str) -> Result<Library, libloading::Error> {
     Library::new(path)
 }
 
-pub(crate) fn candidate_library_paths(soname: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InferredCannEnv {
+    pub cann_root: PathBuf,
+    pub opp_path: Option<PathBuf>,
+    pub aicpu_path: Option<PathBuf>,
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.as_os_str().is_empty() && !out.iter().any(|existing| existing == &path) {
+        out.push(path);
+    }
+}
+
+fn push_unique_string(out: &mut Vec<String>, path: String) {
+    if !path.is_empty() && !out.iter().any(|existing| existing == &path) {
+        out.push(path);
+    }
+}
+
+fn parse_version_key(name: &str) -> (Vec<u64>, &str) {
+    let ver = name.strip_prefix("cann-").unwrap_or(name);
+    let mut nums = Vec::new();
+    for part in ver.split('.') {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            nums.push(n);
+        } else {
+            break;
+        }
+    }
+    (nums, name)
+}
+
+fn join_slash(root: &Path, suffix: &str) -> String {
+    let base = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if base.is_empty() {
+        format!("/{suffix}")
+    } else {
+        format!("{base}/{suffix}")
+    }
+}
+
+/// Discovers candidate Ascend CANN installation roots in priority order without requiring `set_env.sh`.
+pub(crate) fn discover_cann_roots_with(env_roots: &[String], scan_bases: &[&Path]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+
+    for raw in env_roots {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            push_unique_path(&mut roots, PathBuf::from(trimmed));
+        }
+    }
+
+    for &base in scan_bases {
+        for latest_rel in ["cann/latest", "ascend-toolkit/latest", "nnrt/latest"] {
+            let candidate = base.join(latest_rel);
+            if candidate.is_dir() {
+                push_unique_path(&mut roots, candidate);
+            }
+        }
+
+        let mut versioned: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("cann-") {
+                    let (nums, _) = parse_version_key(&name);
+                    versioned.push((nums, name, path));
+                }
+            }
+        }
+        let toolkit_dir = base.join("ascend-toolkit");
+        if let Ok(entries) = std::fs::read_dir(&toolkit_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "latest" {
+                    continue;
+                }
+                let (nums, _) = parse_version_key(&name);
+                if !nums.is_empty() {
+                    versioned.push((nums, name, path));
+                }
+            }
+        }
+        versioned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, path) in versioned {
+            push_unique_path(&mut roots, path);
+        }
+    }
+
+    push_unique_path(&mut roots, PathBuf::from("/usr/local/Ascend/cann-9.2.1"));
+    push_unique_path(
+        &mut roots,
+        PathBuf::from("/usr/local/Ascend/ascend-toolkit/latest"),
+    );
+    roots
+}
+
+fn discover_cann_roots() -> Vec<PathBuf> {
+    let mut env_roots = Vec::new();
+    for key in [
+        "ASCEND_HOME_PATH",
+        "ASCEND_TOOLKIT_HOME",
+        "ASCEND_AICPU_PATH",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                env_roots.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(opp) = std::env::var("ASCEND_OPP_PATH") {
+        let p = Path::new(opp.trim());
+        if p.file_name() == Some(OsStr::new("opp")) {
+            if let Some(parent) = p.parent() {
+                let parent_str = parent.to_string_lossy().into_owned();
+                if !parent_str.is_empty() {
+                    env_roots.push(parent_str);
+                }
+            }
+        }
+    }
+    let scan_bases = [Path::new("/usr/local/Ascend")];
+    discover_cann_roots_with(&env_roots, &scan_bases)
+}
+
+/// Builds deduplicated shared library candidate paths (never including `stub/`).
+pub(crate) fn candidate_library_paths_with(
+    soname: &str,
+    arch_dir: &str,
+    opp_arch: &str,
+    roots: &[PathBuf],
+) -> Vec<String> {
     let mut paths = vec![soname.to_string()];
+    for root in roots {
+        push_unique_string(&mut paths, join_slash(root, &format!("{arch_dir}/lib64/{soname}")));
+        if arch_dir != "aarch64-linux" {
+            push_unique_string(
+                &mut paths,
+                join_slash(root, &format!("aarch64-linux/lib64/{soname}")),
+            );
+        }
+        push_unique_string(&mut paths, join_slash(root, &format!("lib64/{soname}")));
+        push_unique_string(
+            &mut paths,
+            join_slash(root, &format!("runtime/lib64/{soname}")),
+        );
+        if soname == LIB_OPAPI {
+            push_unique_string(
+                &mut paths,
+                join_slash(
+                    root,
+                    &format!("opp/built-in/op_impl/ai_core/tbe/op_api/lib/linux/{opp_arch}/{soname}"),
+                ),
+            );
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+pub(crate) fn candidate_library_paths(soname: &str) -> Vec<String> {
     let arch_dir = if cfg!(target_arch = "x86_64") {
         "x86_64-linux"
     } else {
         "aarch64-linux"
     };
+    let opp_arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    let roots = discover_cann_roots();
+    candidate_library_paths_with(soname, arch_dir, opp_arch, &roots)
+}
 
-    if let Ok(home) = std::env::var("ASCEND_HOME_PATH") {
-        let trimmed = home.trim_end_matches('/');
-        if !trimmed.is_empty() {
-            paths.push(format!("{trimmed}/{arch_dir}/lib64/{soname}"));
-            if arch_dir != "aarch64-linux" {
-                paths.push(format!("{trimmed}/aarch64-linux/lib64/{soname}"));
+/// Infers `ASCEND_HOME_PATH`, `ASCEND_OPP_PATH`, and `ASCEND_AICPU_PATH` from loaded `.so` paths
+/// or discovered installation roots.
+pub(crate) fn infer_cann_env(loaded_paths: &[&str], roots: &[PathBuf]) -> Option<InferredCannEnv> {
+    let mut root_found: Option<PathBuf> = None;
+
+    for raw in loaded_paths {
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            continue;
+        }
+        for ancestor in path.ancestors() {
+            if ancestor.join("opp").is_dir() {
+                root_found = Some(ancestor.to_path_buf());
+                break;
             }
-            paths.push(format!("{trimmed}/lib64/{soname}"));
+        }
+        if root_found.is_some() {
+            break;
         }
     }
 
-    paths.push(format!(
-        "/usr/local/Ascend/cann-9.2.1/{arch_dir}/lib64/{soname}"
-    ));
-    if arch_dir != "aarch64-linux" {
-        paths.push(format!(
-            "/usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/{soname}"
-        ));
+    if root_found.is_none() {
+        for root in roots {
+            if root.join("opp").is_dir()
+                || root.join("aarch64-linux").join("lib64").is_dir()
+                || root.join("x86_64-linux").join("lib64").is_dir()
+                || root.join("lib64").is_dir()
+            {
+                root_found = Some(root.clone());
+                break;
+            }
+        }
     }
 
-    if soname == LIB_OPAPI {
-        let opp_arch = if cfg!(target_arch = "x86_64") {
-            "x86_64"
-        } else {
-            "aarch64"
-        };
-        paths.push(format!(
-            "/usr/local/Ascend/cann-9.2.1/opp/built-in/op_impl/ai_core/tbe/op_api/lib/linux/{opp_arch}/{soname}"
-        ));
-    }
-
-    paths.push(format!(
-        "/usr/local/Ascend/ascend-toolkit/latest/{arch_dir}/lib64/{soname}"
-    ));
-
-    paths
+    let cann_root = root_found?;
+    let opp_path = Some(cann_root.join("opp")).filter(|p| p.is_dir());
+    let has_aicpu = cann_root.join("opp/built-in/op_impl/aicpu").is_dir()
+        || cann_root
+            .join("opp/built-in/op_impl/aicpu/aicpu_kernel")
+            .is_dir();
+    let aicpu_path = has_aicpu.then(|| cann_root.clone());
+    Some(InferredCannEnv {
+        cann_root,
+        opp_path,
+        aicpu_path,
+    })
 }
 
-unsafe fn load_library(soname: &str) -> CannResult<Library> {
-    let candidates = candidate_library_paths(soname);
+fn set_env_if_unset(key: &str, value: &Path) {
+    if std::env::var_os(key).is_none_or(|v| v.is_empty()) && value.is_dir() {
+        std::env::set_var(key, value);
+    }
+}
+
+unsafe fn load_library(soname: &str, roots: &[PathBuf]) -> CannResult<(Library, String)> {
+    let arch_dir = if cfg!(target_arch = "x86_64") {
+        "x86_64-linux"
+    } else {
+        "aarch64-linux"
+    };
+    let opp_arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    let candidates = candidate_library_paths_with(soname, arch_dir, opp_arch, roots);
     let mut last_err = String::new();
     for path in &candidates {
         match open_library_raw(path) {
-            Ok(lib) => return Ok(lib),
+            Ok(lib) => return Ok((lib, path.clone())),
             Err(err) => last_err = err.to_string(),
         }
     }
@@ -269,10 +478,38 @@ impl CannLibraries {
         // SAFETY: Libraries are loaded in exact dependency order (`libascendcl` -> `libnnopbase` ->
         // `libopapi`) with `RTLD_NOW | RTLD_GLOBAL` on Unix, and kept alive for the entire lifetime
         // of all extracted function pointers inside `Self`.
+        let roots = discover_cann_roots();
         unsafe {
-            let ascendcl = load_library(LIB_ASCENDCL)?;
-            let nnopbase = load_library(LIB_NNOPBASE)?;
-            let opapi = load_library(LIB_OPAPI)?;
+            let (ascendcl, ascendcl_path) = load_library(LIB_ASCENDCL, &roots)?;
+            let (nnopbase, nnopbase_path) = load_library(LIB_NNOPBASE, &roots)?;
+            let (opapi, opapi_path) = load_library(LIB_OPAPI, &roots)?;
+
+            let inferred = infer_cann_env(
+                &[
+                    ascendcl_path.as_str(),
+                    nnopbase_path.as_str(),
+                    opapi_path.as_str(),
+                ],
+                &roots,
+            );
+            let cann_root = if let Some(ref env_info) = inferred {
+                set_env_if_unset("ASCEND_HOME_PATH", &env_info.cann_root);
+                if let Some(ref opp) = env_info.opp_path {
+                    set_env_if_unset("ASCEND_OPP_PATH", opp);
+                }
+                if let Some(ref aicpu) = env_info.aicpu_path {
+                    set_env_if_unset("ASCEND_AICPU_PATH", aicpu);
+                }
+                Some(env_info.cann_root.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            let loaded_libraries = LoadedLibraries {
+                ascendcl: ascendcl_path,
+                nnopbase: nnopbase_path,
+                opapi: opapi_path,
+                cann_root,
+            };
 
             let runtime = RuntimeFns {
                 acl_init: load_required(&ascendcl, LIB_ASCENDCL, b"aclInit\0", "aclInit")?,
@@ -628,6 +865,7 @@ impl CannLibraries {
                 meta,
                 aclnn,
                 probe_950,
+                loaded_libraries,
                 _opapi: opapi,
                 _nnopbase: nnopbase,
                 _ascendcl: ascendcl,

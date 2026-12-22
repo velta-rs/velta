@@ -9,6 +9,7 @@ use crate::error::{CannError, CannResult};
 use crate::ffi::abi::{self, AclnnExecFn};
 use crate::ffi::handles::{check_status, DeviceContext, RawDeviceSlab, RawStream};
 use crate::ffi::loader::{AclnnOpPair, CannLibraries};
+use crate::runtime::Scalar;
 
 const LIB_OPAPI: &str = "libopapi.so";
 
@@ -195,10 +196,43 @@ fn opt_tensor_ptr(t: &Option<AclTensorGuard>) -> *const c_void {
     t.as_ref().map_or(ptr::null(), AclTensorGuard::as_const_ptr)
 }
 
-fn create_scalar_f32(libs: &Arc<CannLibraries>, mut value: f32) -> CannResult<AclScalarGuard> {
-    // SAFETY: `value` is a valid `f32` matching `ACL_FLOAT = 0`; CANN copies scalar value.
+fn create_scalar(libs: &Arc<CannLibraries>, value: Scalar) -> CannResult<AclScalarGuard> {
+    let dtype_acl = value.dtype().to_acl();
+    // SAFETY: Pointer targets a live stack local whose type matches `dtype_acl`; CANN copies the value.
     let raw = unsafe {
-        (libs.meta.acl_create_scalar)((&mut value as *mut f32).cast::<c_void>(), abi::ACL_FLOAT)
+        match value {
+            Scalar::F32(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut f32).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::F64(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut f64).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::F16Bits(mut v) | Scalar::BF16Bits(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut u16).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::I8(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut i8).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::I16(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut i16).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::I32(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut i32).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::I64(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut i64).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::U8(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut u8).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::U32(mut v) => {
+                (libs.meta.acl_create_scalar)((&mut v as *mut u32).cast::<c_void>(), dtype_acl)
+            }
+            Scalar::Bool(b) => {
+                let mut v = u8::from(b);
+                (libs.meta.acl_create_scalar)((&mut v as *mut u8).cast::<c_void>(), dtype_acl)
+            }
+        }
     };
     if raw.is_null() {
         return Err(CannError::NullHandle {
@@ -209,6 +243,10 @@ fn create_scalar_f32(libs: &Arc<CannLibraries>, mut value: f32) -> CannResult<Ac
         libs: Arc::clone(libs),
         raw,
     })
+}
+
+fn create_scalar_f32(libs: &Arc<CannLibraries>, value: f32) -> CannResult<AclScalarGuard> {
+    create_scalar(libs, Scalar::F32(value))
 }
 
 fn create_int_array(libs: &Arc<CannLibraries>, values: &[i64]) -> CannResult<AclIntArrayGuard> {

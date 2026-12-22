@@ -114,6 +114,9 @@ impl DType {
             velta_cann::DType::F8E8M0 => Ok(DType::F8E8M0),
             velta_cann::DType::F4E2M1 => Ok(DType::F4E2M1),
             velta_cann::DType::F8E4M3FN => Ok(DType::F8E4M3FN),
+            velta_cann::DType::I16 | velta_cann::DType::U32 | velta_cann::DType::F64 => Err(
+                InferError::DType(format!("unsupported velta-cann dtype in velta-infer: {dt:?}")),
+            ),
         }
     }
 

@@ -18,9 +18,11 @@ pub enum DType {
     F16,
     BF16,
     I8,
+    I16,
     I32,
     I64,
     U8,
+    U32,
     Bool,
     I4,
     /// Microscaling (MX) 8-bit unsigned exponent scale (`ACL_FLOAT8_E8M0 = 37`).
@@ -29,6 +31,7 @@ pub enum DType {
     F4E2M1,
     /// IEEE/OCP 8-bit floating point E4M3FN (`ACL_FLOAT8_E4M3FN = 36`, 1 byte per element).
     F8E4M3FN,
+    F64,
 }
 
 impl DType {
@@ -37,10 +40,10 @@ impl DType {
     /// For packed 4-bit types (`DType::I4`, `DType::F4E2M1`), two elements share one byte (`div_ceil(2)`).
     pub fn byte_len(self, num_elems: usize) -> usize {
         match self {
-            DType::F32 | DType::I32 => num_elems * 4,
-            DType::F16 | DType::BF16 => num_elems * 2,
+            DType::F32 | DType::I32 | DType::U32 => num_elems * 4,
+            DType::F16 | DType::BF16 | DType::I16 => num_elems * 2,
             DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => num_elems,
-            DType::I64 => num_elems * 8,
+            DType::I64 | DType::F64 => num_elems * 8,
             DType::I4 | DType::F4E2M1 => num_elems.div_ceil(2),
         }
     }
@@ -48,12 +51,12 @@ impl DType {
     /// Overflow-checked variant of [`DType::byte_len`].
     pub fn checked_byte_len(self, num_elems: usize) -> Option<usize> {
         match self {
-            DType::F32 | DType::I32 => num_elems.checked_mul(4),
-            DType::F16 | DType::BF16 => num_elems.checked_mul(2),
+            DType::F32 | DType::I32 | DType::U32 => num_elems.checked_mul(4),
+            DType::F16 | DType::BF16 | DType::I16 => num_elems.checked_mul(2),
             DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => {
                 Some(num_elems)
             }
-            DType::I64 => num_elems.checked_mul(8),
+            DType::I64 | DType::F64 => num_elems.checked_mul(8),
             DType::I4 | DType::F4E2M1 => Some(num_elems.div_ceil(2)),
         }
     }
@@ -65,15 +68,95 @@ impl DType {
             DType::F16 => abi::ACL_FLOAT16,
             DType::BF16 => abi::ACL_BF16,
             DType::I8 => abi::ACL_INT8,
+            DType::I16 => abi::ACL_INT16,
             DType::I32 => abi::ACL_INT32,
             DType::I64 => abi::ACL_INT64,
             DType::U8 => abi::ACL_UINT8,
+            DType::U32 => abi::ACL_UINT32,
             DType::Bool => abi::ACL_BOOL,
             DType::I4 => abi::ACL_INT4,
             DType::F8E8M0 => abi::ACL_FLOAT8_E8M0,
             DType::F4E2M1 => abi::ACL_FLOAT4_E2M1,
             DType::F8E4M3FN => abi::ACL_FLOAT8_E4M3FN,
+            DType::F64 => abi::ACL_DOUBLE,
         }
+    }
+}
+
+/// Typed host scalar value accepted by `aclCreateScalar` in ACLNN operators.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scalar {
+    F32(f32),
+    F64(f64),
+    F16Bits(u16),
+    BF16Bits(u16),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    U8(u8),
+    U32(u32),
+    Bool(bool),
+}
+
+impl Scalar {
+    /// Returns the matching [`DType`] for this scalar value.
+    pub fn dtype(self) -> DType {
+        match self {
+            Scalar::F32(_) => DType::F32,
+            Scalar::F64(_) => DType::F64,
+            Scalar::F16Bits(_) => DType::F16,
+            Scalar::BF16Bits(_) => DType::BF16,
+            Scalar::I8(_) => DType::I8,
+            Scalar::I16(_) => DType::I16,
+            Scalar::I32(_) => DType::I32,
+            Scalar::I64(_) => DType::I64,
+            Scalar::U8(_) => DType::U8,
+            Scalar::U32(_) => DType::U32,
+            Scalar::Bool(_) => DType::Bool,
+        }
+    }
+}
+
+macro_rules! impl_scalar_from {
+    ($ty:ty, $variant:ident) => {
+        impl From<$ty> for Scalar {
+            fn from(value: $ty) -> Self {
+                Scalar::$variant(value)
+            }
+        }
+    };
+}
+
+impl_scalar_from!(f32, F32);
+impl_scalar_from!(f64, F64);
+impl_scalar_from!(i8, I8);
+impl_scalar_from!(i16, I16);
+impl_scalar_from!(i32, I32);
+impl_scalar_from!(i64, I64);
+impl_scalar_from!(u8, U8);
+impl_scalar_from!(u32, U32);
+impl_scalar_from!(bool, Bool);
+
+/// Resolved shared library paths and inferred CANN installation root used at runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedLibraries {
+    pub ascendcl: String,
+    pub nnopbase: String,
+    pub opapi: String,
+    pub cann_root: Option<String>,
+}
+
+impl fmt::Display for LoadedLibraries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "root={} ascendcl={} nnopbase={} opapi={}",
+            self.cann_root.as_deref().unwrap_or("unknown"),
+            self.ascendcl,
+            self.nnopbase,
+            self.opapi
+        )
     }
 }
 
@@ -766,6 +849,11 @@ impl CannRuntime {
     /// Reports which optional AclGraph and ACLNN symbols are available in the loaded libraries.
     pub fn probe_symbols(&self) -> SymbolReport {
         self.ctx.probe_symbols()
+    }
+
+    /// Returns the resolved paths of the dynamically loaded CANN shared libraries.
+    pub fn loaded_libraries(&self) -> LoadedLibraries {
+        self.ctx.loaded_libraries()
     }
 
     /// Queries the SoC model name via optional `aclrtGetSocName()` if exported by `libascendcl.so`.

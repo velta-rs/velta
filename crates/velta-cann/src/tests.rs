@@ -7,12 +7,16 @@ use crate::aclnn::{
 };
 use crate::arena::{align_up, WEIGHT_ALIGN_BYTES};
 use crate::ffi::abi;
-use crate::ffi::loader::candidate_library_paths;
+use crate::ffi::loader::{
+    candidate_library_paths, candidate_library_paths_with, discover_cann_roots_with,
+    infer_cann_env,
+};
 use crate::runtime::validate_pinned_copy_bounds;
 use crate::{
     classify_soc_family, create_mock_buffer_for_test, AclGraph, CannError, CannRuntime,
-    CaptureMode, DType, DeviceBuffer, Event, Format, HardwareProfile, HostPinnedBuf, MemInfo,
-    SocFamily, Stream, SymbolReport, TensorView, WeightArena, WorkspaceArena,
+    CaptureMode, DType, DeviceBuffer, Event, Format, HardwareProfile, HostPinnedBuf,
+    LoadedLibraries, MemInfo, Scalar, SocFamily, Stream, SymbolReport, TensorView, WeightArena,
+    WorkspaceArena,
 };
 
 #[test]
@@ -31,6 +35,8 @@ fn types_are_send_and_sync() {
     assert_send_sync::<SymbolReport>();
     assert_send_sync::<SocFamily>();
     assert_send_sync::<HardwareProfile>();
+    assert_send_sync::<Scalar>();
+    assert_send_sync::<LoadedLibraries>();
 }
 
 #[test]
@@ -38,9 +44,12 @@ fn verified_cann_921_enum_values() {
     assert_eq!(DType::F32.to_acl(), 0);
     assert_eq!(DType::F16.to_acl(), 1);
     assert_eq!(DType::I8.to_acl(), 2);
+    assert_eq!(DType::I16.to_acl(), 6);
     assert_eq!(DType::I32.to_acl(), 3);
     assert_eq!(DType::U8.to_acl(), 4);
+    assert_eq!(DType::U32.to_acl(), 8);
     assert_eq!(DType::I64.to_acl(), 9);
+    assert_eq!(DType::F64.to_acl(), 11);
     assert_eq!(DType::Bool.to_acl(), 12);
     assert_eq!(DType::BF16.to_acl(), 27);
     assert_eq!(DType::I4.to_acl(), 29);
@@ -78,9 +87,12 @@ fn dtype_byte_len_exact_including_i4() {
     assert_eq!(DType::F16.byte_len(10), 20);
     assert_eq!(DType::BF16.byte_len(10), 20);
     assert_eq!(DType::I8.byte_len(10), 10);
+    assert_eq!(DType::I16.byte_len(10), 20);
     assert_eq!(DType::I32.byte_len(10), 40);
     assert_eq!(DType::I64.byte_len(10), 80);
     assert_eq!(DType::U8.byte_len(10), 10);
+    assert_eq!(DType::U32.byte_len(10), 40);
+    assert_eq!(DType::F64.byte_len(10), 80);
     assert_eq!(DType::Bool.byte_len(10), 10);
 
     // Packed INT4 (2 elements per byte, ceiling division)
@@ -1379,4 +1391,118 @@ fn swi_glu_and_grouped_matmul_weight_nz_argument_validation() {
         validate_grouped_matmul_weight_nz_args(&xs, &ws_nz, None, Some(&scale_one), None, None, &outs),
         Err(CannError::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn scalar_dtype_and_from_impls() {
+    assert_eq!(Scalar::from(1.5f32).dtype(), DType::F32);
+    assert_eq!(Scalar::from(2.5f64).dtype(), DType::F64);
+    assert_eq!(Scalar::F16Bits(0x3c00).dtype(), DType::F16);
+    assert_eq!(Scalar::BF16Bits(0x3f80).dtype(), DType::BF16);
+    assert_eq!(Scalar::from(-3i8).dtype(), DType::I8);
+    assert_eq!(Scalar::from(-16i16).dtype(), DType::I16);
+    assert_eq!(Scalar::from(-32i32).dtype(), DType::I32);
+    assert_eq!(Scalar::from(-64i64).dtype(), DType::I64);
+    assert_eq!(Scalar::from(7u8).dtype(), DType::U8);
+    assert_eq!(Scalar::from(9u32).dtype(), DType::U32);
+    assert_eq!(Scalar::from(true).dtype(), DType::Bool);
+
+    // Confirm NZ and byte capacity handle I16, U32, and F64 cleanly.
+    let buf_f64 = create_mock_buffer_for_test(16 * 8 * 8);
+    let tv_f64 = TensorView::contiguous(buf_f64, vec![16, 8], DType::F64)
+        .unwrap()
+        .with_format(Format::FractalNz);
+    assert_eq!(tv_f64.to_ffi_desc().unwrap().storage_dims, vec![2, 1, 16, 4]);
+
+    let buf_u32 = create_mock_buffer_for_test(16 * 8 * 4);
+    let tv_u32 = TensorView::contiguous(buf_u32, vec![16, 8], DType::U32)
+        .unwrap()
+        .with_format(Format::FractalNz);
+    assert_eq!(tv_u32.to_ffi_desc().unwrap().storage_dims, vec![1, 1, 16, 8]);
+
+    let buf_i16 = create_mock_buffer_for_test(16 * 16 * 2);
+    let tv_i16 = TensorView::contiguous(buf_i16, vec![16, 16], DType::I16)
+        .unwrap()
+        .with_format(Format::FractalNz);
+    assert_eq!(tv_i16.to_ffi_desc().unwrap().storage_dims, vec![1, 1, 16, 16]);
+}
+
+#[test]
+fn auto_discovery_roots_paths_and_env_inference() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_base = std::env::temp_dir().join(format!("velta_cann_discovery_test_{nonce}"));
+    let env_dir = tmp_base.join("custom_env_root");
+    let v_850 = tmp_base.join("cann-8.5.0");
+    let v_921 = tmp_base.join("cann-9.2.1");
+    let v_910 = tmp_base.join("cann-9.10.0");
+    let latest_tk = tmp_base.join("ascend-toolkit").join("latest");
+    let tk_930 = tmp_base.join("ascend-toolkit").join("9.3.0");
+    let lib_dir = v_921.join("aarch64-linux").join("lib64");
+    let opp_aicpu = v_921.join("opp").join("built-in").join("op_impl").join("aicpu");
+
+    for dir in [&env_dir, &v_850, &v_910, &latest_tk, &tk_930, &lib_dir, &opp_aicpu] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let env_roots = vec![env_dir.to_string_lossy().into_owned(), v_921.to_string_lossy().into_owned()];
+    let roots = discover_cann_roots_with(&env_roots, &[tmp_base.as_path()]);
+
+    // Priority: explicit env roots first -> latest symlinks/dirs -> descending numeric versions -> dedup.
+    assert_eq!(roots[0], env_dir);
+    assert_eq!(roots[1], v_921);
+    assert_eq!(roots[2], latest_tk);
+    assert_eq!(roots[3], v_910);
+    assert_eq!(roots[4], tk_930);
+    assert_eq!(roots[5], v_850);
+    assert_eq!(
+        roots.iter().filter(|p| **p == v_921).count(),
+        1,
+        "duplicate roots must be removed"
+    );
+
+    // Candidate paths always start with bare soname, exclude stub/, and include opp path for libopapi.so.
+    let sample_roots = vec![PathBuf::from("/opt/ascend/cann-9.2.1")];
+    let opapi_paths = candidate_library_paths_with("libopapi.so", "aarch64-linux", "aarch64", &sample_roots);
+    assert_eq!(opapi_paths[0], "libopapi.so");
+    assert!(opapi_paths.iter().all(|p| !p.contains("/stub/")));
+    assert!(opapi_paths
+        .iter()
+        .any(|p| p == "/opt/ascend/cann-9.2.1/aarch64-linux/lib64/libopapi.so"));
+    assert!(opapi_paths
+        .iter()
+        .any(|p| p == "/opt/ascend/cann-9.2.1/runtime/lib64/libopapi.so"));
+    assert!(opapi_paths.iter().any(|p| {
+        p == "/opt/ascend/cann-9.2.1/opp/built-in/op_impl/ai_core/tbe/op_api/lib/linux/aarch64/libopapi.so"
+    }));
+
+    // infer_cann_env finds root, opp_path, and aicpu_path from a loaded library path.
+    let fake_so = lib_dir.join("libopapi.so");
+    let fake_so_str = fake_so.to_string_lossy().into_owned();
+    let inferred = infer_cann_env(&[fake_so_str.as_str()], &[]).unwrap();
+    assert_eq!(inferred.cann_root, v_921);
+    assert_eq!(inferred.opp_path, Some(v_921.join("opp")));
+    assert_eq!(inferred.aicpu_path, Some(v_921.clone()));
+
+    // Clean bare soname falls back to discovered roots.
+    let inferred_fallback = infer_cann_env(&["libopapi.so"], std::slice::from_ref(&v_921)).unwrap();
+    assert_eq!(inferred_fallback.cann_root, v_921);
+
+    // LoadedLibraries Display formats all fields cleanly.
+    let ll = LoadedLibraries {
+        ascendcl: "/a/libascendcl.so".into(),
+        nnopbase: "/a/libnnopbase.so".into(),
+        opapi: "/a/libopapi.so".into(),
+        cann_root: Some("/a".into()),
+    };
+    let disp = ll.to_string();
+    assert!(disp.contains("root=/a") && disp.contains("opapi=/a/libopapi.so"));
+
+    let _ = fs::remove_dir_all(&tmp_base);
 }

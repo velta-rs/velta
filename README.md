@@ -1,17 +1,27 @@
 # Velta
 
-> 面向华为昇腾单卡优先、兼容多架构多模型的纯 Rust、零 Python、单二进制推理引擎与安全 CANN 运行时库（`velta-cann` + `velta-infer` + `velta-capi`）：统一 7 模块底座覆盖 6 套跨家族模型、原生 BF16 / AWQ / GPTQ / ModelSlim / FP8 / MXFP4、`FractalNZ` + `AclGraph`、稀疏 MoE 双流锁页异步卸载、64K 分块 Prefill + Paged KV + PrefixCache、纯 Rust 多模态 ViT、原生 MTP 投机解码、`ChaCha20-Poly1305` 流式加密、Prometheus `/metrics` 与 C-ABI `libvelta_capi.so`。
+> **路线 C 战略定位**：以 **`crates/velta-cann`**（运行时 `dlopen`、编译期零 Ascend SDK 依赖 + 独立诊断 CLI `velta-doctor`）作为 Rust AI 生态的华为昇腾 CANN 公共基础库（独立发 Crates.io），按顺序接入 **`huggingface/candle` → `EricLBuehler/mistral.rs` → `tracel-ai/burn`（外置 `burn-cann`）** 三大上游框架；仓库内 **`crates/velta-infer`** 与 **`crates/velta-capi`** 收敛为“政企断网密态权重加载（磁盘密文、仅内存解密）+ `< 4 MiB` 嵌入式 C-ABI `.so`”差异化交付组件。
 
-## 架构概览
+## 架构概览与模块边界
 
-- **`crates/velta-cann`**：独立可复用的安全昇腾 CANN 9.2.1 运行时封装，运行时动态加载 `libascendcl.so` / `libnnopbase.so` / `libopapi.so`（编译期零 NPU 依赖），严格将 `unsafe` 隔离在 `src/ffi/` 内，提供 RAII 设备/流/事件、异步锁页 DMA、双代硬件能力探测（`910B4` / `950PR`）、256B 对齐 `WeightArena`、零分配 `WorkspaceArena`、`38` 个实测 ACLNN 算子（含 `aclnnSwiGlu` 与 `aclnnGroupedMatmulV4/WeightNz`）与 `AclGraph`。
-- **`crates/velta-infer`**：全 Crate `#![forbid(unsafe_code)]`，基于 7 模块通用 `UnifiedModel` 底座（`TokenMixer` / `ChannelMixer` / `ExternalLookup` / `PosEmb` / `LayerState` / `DraftHead` / `OpBackend`）+ 纯 Rust 100% NPU 双向注意力 `vision/` ViT 编码器；覆盖 6 套跨家族模型（`qwen3` `140` 行、`llama` `142` 行、`qwen3_5` `178` 行、`nemotron_h` `220` 行、`qwen3_moe` `247` 行、完整 `qwen4` `487` 行）；提供真 `B > 1` 连续批解码与 64 路并发 OpenAI HTTP/SSE（原生 XML/JSON Tool Calling 与 `tool_choice`、`reasoning_effort`、多模态 `image_url`、`PrefixCache`、`GET /metrics`）、`velta microbench`、`velta eval-ppl` 与 `ChaCha20-Poly1305` 流式加密。
-- **`crates/velta-capi` & `include/velta.h`**：严格隔离的 C99/C++ 动态库（ARM64 `libvelta_capi.so` **`3.4 MiB`**），全入口 `catch_unwind`，支持 C / C++ / Go / Python `ctypes` 进程内多线程嵌入调用。
+- **`crates/velta-cann`（对外开源主干，目标 Crates.io）**：独立可复用的安全昇腾 CANN 9.2.1 运行时封装，运行时动态加载 `libascendcl.so` / `libnnopbase.so` / `libopapi.so`（编译期零 NPU 依赖），`unsafe` 严格隔离在 `src/ffi/` 内，提供 RAII 设备/流/事件、异步锁页 DMA、双代硬件能力探测（`910B` / `310P` / `950PR`）、256B 对齐 `WeightArena`、稳态零分配 `WorkspaceArena`、`38` 个实测 ACLNN 算子（含 `aclnnSwiGlu` 与 `aclnnGroupedMatmulV4/WeightNz`）与 `AclGraph`。Phase 1 将补齐 Tier-1 通用张量算子、免 `set_env.sh` 自动寻库与独立 `velta-doctor` CLI。
+- **`crates/velta-infer`（收敛边界：差异化参考引擎）**：全 Crate `#![forbid(unsafe_code)]`，不再追逐冷门新模型，保留已验通 6 套跨家族主干（`qwen3`、`llama`、`qwen3_5`、`nemotron_h`、`qwen3_moe`、`qwen4`）与 64 路并发 OpenAI HTTP/SSE、`velta microbench`、`velta eval-ppl`，聚焦 **`ChaCha20-Poly1305` 磁盘密文流式内存解密**。
+- **`crates/velta-capi` & `include/velta.h`（收敛边界：嵌入式 C-ABI）**：严格隔离的 C99/C++ 动态库（ARM64 `libvelta_capi.so` **`3.4 MiB`** `< 4 MiB`），全入口 `catch_unwind`，支持 C / C++ / Go / Python `ctypes` 进程内多线程嵌入调用。
 - **`tools/`**：PyTorch 黄金张量导出（`golden-diff/`）、零依赖 T1–T5 权威评测与 SLA 压测套件（`eval/run_t1_t5_suite.py`、`eval/run_qwen4_910b4.py`）、C-ABI `ctypes` 测试（`test_capi.py`）与 950PR 到卡一键采集/回归脚本（`probe_950_abi.sh`、`verify_950pr.sh`）。
 
-## 昇腾 910B4 真机实测亮点（CANN 9.2.1）
+## 上游生态接入路线（路线 C）
 
-单二进制 `velta` 体积 **`4.8 MiB`**，`libvelta_capi.so` **`3.4 MiB`**（`aarch64`），单卡 `Ascend 910B4`（`29.49 GiB` 可用 HBM）全量实测通过：
+| 阶段 | 目标 | 当前状态 |
+| :--- | :--- | :---: |
+| **Phase 0** | 核对上游 `huggingface/candle` 源码契约，锁定算子缺口表与文档边界（零云机消耗） | 已完成 |
+| **Phase 1** | `velta-cann` 通用张量层补齐 + 免 `set_env.sh` 自动寻库 + 独立 `velta-doctor`，910B4 精度对齐并发 Crates.io | Phase 1A 离线完成（待 910B4 探针） |
+| **Phase 2** | `huggingface/candle` 原生 Ascend/CANN 后端（文本生成 + Embedding + Whisper，上游 PR + `[patch.crates-io]`） | 规划中 |
+| **Phase 3** | `EricLBuehler/mistral.rs` 集成（复用 candle 底座 + Tier-2 W4A16/MoE/Paged FA/`AclGraph` + OpenAI 服务 PR） | 规划中 |
+| **Phase 4** | `tracel-ai/burn` 独立外置 `burn-cann`（直发 Crates.io，推理 + Autodiff 反向训练精度对齐） | 规划中 |
+
+## 昇腾 910B4 基线实测亮点（`2d401c2` · CANN 9.2.1）
+
+离线检查：`clippy` `0` 警告、`164/164` 单测通过（含 Phase 1A `velta-doctor` `475.4 KiB` ARM64 独立诊断工具）。单二进制 `velta` 体积 **`4.8 MiB`**，`libvelta_capi.so` **`3.4 MiB`**（`aarch64`），单卡 `Ascend 910B4`（`29.49 GiB` 可用 HBM）全量基线实测通过：
 
 - **硬件天花板标定（`velta microbench`）**：HBM D2D **`650.02 GB/s`** · BF16 GEMM **`240.83 TFLOPS`** · W4A16 Decode **`287.81 GB/s`** · AclGraph 重放 **`8.54 us/graph`**。
 
@@ -51,10 +61,11 @@ cargo zigbuild --release --workspace --target aarch64-unknown-linux-gnu.2.28
 
 ## 文档索引
 
-- 架构基线与演进规格：[docs/SPEC.md](docs/SPEC.md)
-- 单卡极限演进计划与权威评测标准（Stage A–F）：[docs/ROADMAP.md](docs/ROADMAP.md)
+- 路线 C 架构基线与模块边界：[docs/SPEC.md](docs/SPEC.md)
+- 路线 C 演进路线图与书面验收标准（Phase 0–4）：[docs/ROADMAP.md](docs/ROADMAP.md)
+- Candle CANN 后端算子缺口与符号核验清单：[docs/CANDLE_BACKEND_GAP.md](docs/CANDLE_BACKEND_GAP.md)
+- CANN 9.2.1 实测 ABI 与 Crate 契约：[docs/CANN_921_ABI.md](docs/CANN_921_ABI.md)
 - `Qwen4-35B-A3B` 最终完整验收方案：[docs/ACCEPTANCE_QWEN4.md](docs/ACCEPTANCE_QWEN4.md)
 - `Qwen4-35B-A3B` 昇腾 910B4 真机验收报告：[docs/BENCHMARK_QWEN4_910B4.md](docs/BENCHMARK_QWEN4_910B4.md)
-- CANN 9.2.1 实测 ABI 与 Crate 契约：[docs/CANN_921_ABI.md](docs/CANN_921_ABI.md)
 - 昇腾 910B4 多模型基座验收报告：[docs/BENCHMARK_910B4.md](docs/BENCHMARK_910B4.md)
 - 开源协议：[LICENSE](LICENSE)（Apache-2.0）

@@ -106,9 +106,9 @@ fn fractal_nz_storage_dims(shape: &[i64], dtype: DType) -> CannResult<Vec<i64>> 
     let c0: i64 = match dtype {
         DType::I4 | DType::F4E2M1 => 64,
         DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => 32,
-        DType::F16 | DType::BF16 => 16,
-        DType::F32 | DType::I32 => 8,
-        DType::I64 => 4,
+        DType::F16 | DType::BF16 | DType::I16 => 16,
+        DType::F32 | DType::I32 | DType::U32 => 8,
+        DType::I64 | DType::F64 => 4,
     };
     let rank = shape.len();
     let m = shape[rank - 2];
@@ -165,10 +165,10 @@ fn nz_physical_base_shape(shape: &[i64], strides: &[i64]) -> CannResult<Vec<i64>
 
 fn capacity_elems_for_bytes(byte_len: usize, dtype: DType) -> CannResult<usize> {
     match dtype {
-        DType::F32 | DType::I32 => Ok(byte_len / 4),
-        DType::F16 | DType::BF16 => Ok(byte_len / 2),
+        DType::F32 | DType::I32 | DType::U32 => Ok(byte_len / 4),
+        DType::F16 | DType::BF16 | DType::I16 => Ok(byte_len / 2),
         DType::I8 | DType::U8 | DType::Bool | DType::F8E8M0 | DType::F8E4M3FN => Ok(byte_len),
-        DType::I64 => Ok(byte_len / 8),
+        DType::I64 | DType::F64 => Ok(byte_len / 8),
         DType::I4 | DType::F4E2M1 => byte_len.checked_mul(2).ok_or_else(|| {
             CannError::InvalidShape(format!(
                 "4-bit packed element capacity overflow for {byte_len} bytes"

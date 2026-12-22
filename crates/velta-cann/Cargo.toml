@@ -9,6 +9,10 @@ description = "Safe Rust runtime, dual-arena allocator, verified ACLNN operator 
 keywords = ["ascend", "cann", "npu", "ffi", "inference"]
 categories = ["hardware-support", "api-bindings", "science"]
 
+[[bin]]
+name = "velta-doctor"
+path = "src/bin/velta-doctor.rs"
+
 [dependencies]
 libloading = "0.8"
 thiserror = "2"

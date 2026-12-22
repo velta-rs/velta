@@ -26,7 +26,8 @@ pub use error::{CannError, CannResult};
 pub use graph::{AclGraph, CaptureMode};
 pub use runtime::{
     classify_soc_family, create_mock_buffer_for_test, CannRuntime, DType, DeviceBuffer, Event,
-    Format, HardwareProfile, HostPinnedBuf, MemInfo, SocFamily, Stream, SymbolReport,
+    Format, HardwareProfile, HostPinnedBuf, LoadedLibraries, MemInfo, Scalar, SocFamily, Stream,
+    SymbolReport,
 };
 
 #[cfg(test)]

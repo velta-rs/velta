@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::{CannError, CannResult};
 use crate::ffi::abi;
 use crate::ffi::loader::{CannLibraries, GraphFns};
-use crate::runtime::SymbolReport;
+use crate::runtime::{LoadedLibraries, SymbolReport};
 
 pub(crate) fn check_status(api: &'static str, code: i32) -> CannResult<()> {
     if code == 0 {
@@ -148,6 +148,10 @@ impl DeviceContext {
 
     pub(crate) fn probe_symbols(&self) -> SymbolReport {
         self.libs.probe_symbols()
+    }
+
+    pub(crate) fn loaded_libraries(&self) -> LoadedLibraries {
+        self.libs.loaded_libraries.clone()
     }
 
     pub(crate) fn soc_name(&self) -> Option<String> {
