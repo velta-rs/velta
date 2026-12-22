@@ -13,7 +13,7 @@
 
 ## 2. Verified C Enum Values
 - `aclDataType` (`i32`): `ACL_FLOAT=0`, `ACL_FLOAT16=1`, `ACL_INT8=2`, `ACL_INT32=3`, `ACL_UINT8=4`, `ACL_INT16=6`, `ACL_UINT16=7`, `ACL_UINT32=8`, `ACL_INT64=9`, `ACL_UINT64=10`, `ACL_DOUBLE=11`, `ACL_BOOL=12`, `ACL_BF16=27`, `ACL_INT4=29`, `ACL_FLOAT8_E4M3FN=36`, `ACL_FLOAT8_E8M0=37`, `ACL_FLOAT4_E2M1=40`
-- `aclFormat` (`i32`): `ACL_FORMAT_ND=2`, `ACL_FORMAT_FRACTAL_NZ=29`
+- `aclFormat` (`i32`): `ACL_FORMAT_NCHW=0`, `ACL_FORMAT_ND=2`, `ACL_FORMAT_FRACTAL_NZ=29`, `ACL_FORMAT_NCL=47`
 - `aclrtMemcpyKind` (`i32`): `H2H=0`, `H2D=1`, `D2H=2`, `D2D=3`, `DEFAULT=4`
 - `aclrtMemMallocPolicy` (`i32`): `HUGE_FIRST=0`, `HUGE_ONLY=1`, `NORMAL_ONLY=2`
 - `aclrtMemAttr` (`i32`): `ACL_DDR_MEM=0`, `ACL_HBM_MEM=1`
@@ -41,9 +41,11 @@
 - `aclrtFreeHost(void* hostPtr) -> i32`
 - `aclrtMemcpy(void* dst, size_t destMax, const void* src, size_t count, aclrtMemcpyKind kind) -> i32`
 - `aclrtMemcpyAsync(void* dst, size_t destMax, const void* src, size_t count, aclrtMemcpyKind kind, aclrtStream stream) -> i32`
+- `aclrtMemcpy2dAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, aclrtMemcpyKind kind, aclrtStream stream) -> i32`
 - `aclrtMemset(void* devPtr, size_t maxCount, int32_t value, size_t count) -> i32`
 - `aclrtMemsetAsync(void* devPtr, size_t maxCount, int32_t value, size_t count, aclrtStream stream) -> i32`
 - `aclrtGetMemInfo(aclrtMemAttr attr, size_t* free, size_t* total) -> i32`
+- `aclGetRecentErrMsg() -> const char*` (optional diagnostic detail attached to `CannError::AclStatus`)
 - `aclmdlRICaptureBegin(aclrtStream stream, aclmdlRICaptureMode mode) -> i32`
 - `aclmdlRICaptureEnd(aclrtStream stream, aclmdlRI* modelRI) -> i32`
 - `aclmdlRIExecuteAsync(aclmdlRI modelRI, aclrtStream stream) -> i32`
@@ -199,7 +201,7 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
 
 ## 10. Route C Phase 1B Verified Tier-1 Prototypes (Harvested 910B4 CANN 9.2.1, `2026-12-22`)
 
-Harvested directly from live Ascend 910B4 (`libopapi.so` `2,705` exported `aclnn*` symbols, `/usr/local/Ascend/cann-9.2.1/include/aclnnop/*.h`). Total verified symbols in `SymbolReport::ops`: **`87/87`** (`38` baseline + `49` Tier-1).
+Harvested directly from live Ascend 910B4 (`libopapi.so` `2,705` exported `aclnn*` symbols, `/usr/local/Ascend/cann-9.2.1/include/aclnnop/*.h`). Total verified symbols in `SymbolReport::ops`: **`88/88`** (`38` baseline + `50` Tier-1).
 
 ### Runtime (`libascendcl.so`)
 - `aclrtMemcpy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, aclrtMemcpyKind kind) -> i32`
@@ -208,9 +210,9 @@ Harvested directly from live Ascend 910B4 (`libopapi.so` `2,705` exported `aclnn
 ### Absent on 910B4 CANN 9.2.1 (`NO/NO` — NOT Bound)
 - `aclnnInplaceScatterAdd` (use out-of-place `aclnnScatterAdd`)
 - `aclnnInplaceIndexAdd` (use out-of-place `aclnnIndexAdd`)
-- `aclnnMaxPool2d` (pending symbol discovery in later phase)
+- `aclnnMaxPool2d` (use `aclnnMaxPool2dWithIndices`)
 
-### Bound Tier-1 ACLNN Prototypes (`49` ops in `libopapi.so`)
+### Bound Tier-1 ACLNN Prototypes (`50` ops in `libopapi.so`)
 - **Unary `(self, out, wsSize, exec)` (`17`)**: `aclnnLog`, `aclnnSin`, `aclnnCos`, `aclnnAbs`, `aclnnNeg`, `aclnnReciprocal`, `aclnnSqrt`, `aclnnGelu`, `aclnnErf`, `aclnnRelu`, `aclnnTanh`, `aclnnFloor`, `aclnnCeil`, `aclnnRound`, `aclnnSign`, `aclnnMin`, `aclnnMax`.
 - **Binary / Cmp `(self, other, out, wsSize, exec)` (`8`)**: `aclnnMaximum`, `aclnnMinimum`, `aclnnEqTensor`, `aclnnNeTensor`, `aclnnLeTensor`, `aclnnGeTensor`, `aclnnLtTensor`, `aclnnGtTensor`.
 - **Reductions (`6`)**:
@@ -233,12 +235,20 @@ Harvested directly from live Ascend 910B4 (`libopapi.so` `2,705` exported `aclnn
   - `aclnnScatterGetWorkspaceSize(self, dim: i64, index, src, reduce: i64, out, wsSize, exec)`
   - `aclnnScatterAddGetWorkspaceSize(self, dim: i64, index, src, out, wsSize, exec)`
   - `aclnnIndexAddGetWorkspaceSize(self, dim: i64, index, source, alpha: aclScalar*, out, wsSize, exec)`
-- **Conv / Pool / Upsample (`5`)**:
+- **Conv / Pool / Upsample (`6`)**:
   - `aclnnConvolutionGetWorkspaceSize(input, weight, biasOpt, stride, padding, dilation, transposed: bool, outputPadding, groups: i64, output, cubeMathType: i8, wsSize, exec)`
   - `aclnnAvgPool2dGetWorkspaceSize(self, kernelSize, strides, paddings, ceilMode: bool, countIncludePad: bool, divisorOverride: i64, cubeMathType: i8, out, wsSize, exec)`
+  - `aclnnMaxPool2dWithIndicesGetWorkspaceSize(self, kernelSize, stride, padding, dilation, ceilMode: bool, out, indices, wsSize, exec)`
   - `aclnnUpsampleNearest1dGetWorkspaceSize(self, outputSize, out, wsSize, exec)`
   - `aclnnUpsampleNearest2dGetWorkspaceSize(self, outputSize, out, wsSize, exec)`
   - `aclnnUpsampleBilinear2dGetWorkspaceSize(self, outputSize, alignCorners: bool, scalesH: f64, scalesW: f64, out, wsSize, exec)`
 - **RNG (`2` — note parameter type difference)**:
   - `aclnnInplaceUniformGetWorkspaceSize(selfRef, from: f64, to: f64, seed: u64, offset: u64, wsSize, exec)`
   - `aclnnInplaceNormalGetWorkspaceSize(selfRef, mean: f32, std: f32, seed: i64, offset: i64, wsSize, exec)`
+
+### Live 910B4 Verification Record (`2026-12-22`)
+- **Standard container env** (`velta-doctor --probe-950 --selftest-tier1 --json`): `status=PASS`, `soc_name=Ascend910B4`, `acl_graph=true`, **`88/88`** symbols loaded, `bf16_mm_selftest` PASS (`cosine=0.999999`, `max_abs_err=0.000488`, `996.60 ms`), `tier1_selftest` **`52/52` PASS** (all 50 new Tier-1 ops including `max_pool2d_with_indices` values + exact `I32` indices `[5, 7, 13, 15]`, plus `d2d_2d_async` and `argmax`/`argmin` `I64 -> U32` checks).
+- **Observed `aclnnGelu` mode**: `tanh` (`err_tanh=2.38e-7` vs `err_erf=4.66e-4`).
+- **Observed spatial format constraint**: `convolution_1d` and `upsample_nearest_1d` require `ACL_FORMAT_NCL` (`47`); `avg_pool2d`, `max_pool2d_with_indices`, `upsample_nearest_2d`, and `upsample_bilinear_2d` require `ACL_FORMAT_NCHW` (`0`). `velta-cann` promotes `Format::Nd` descriptors automatically inside `ffi::aclnn` (leaving 1D `bias` as `ND`).
+- **Observed MXFP4 probe on 910B4**: `supported=false` (`161002` `EZ1001`: `DT_FLOAT4_E2M1` not in `[DT_INT8, DT_INT4]`), expected since native MXFP4 requires Ascend 950+.
+- **Clean `env -i` test status**: Pure-Rust ELF64 `DT_NEEDED` preloader plus `libruntime_v100.so` plugin preload loaded `libascendcl.so` / `libnnopbase.so` / `libopapi.so` and passed `aclInit()` with `LD_LIBRARY_PATH` unset (`ASCEND_HOME_PATH` and `ASCEND_OPP_PATH` populated automatically). `aclrtSetDevice(0)` returned `507033` (`EL0003`) because `env -i` also stripped container NPU visibility variables (e.g. `ASCEND_RT_VISIBLE_DEVICES`); targeted `env -u LD_LIBRARY_PATH -u ASCEND_HOME_PATH -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH -u ASCEND_TOOLKIT_HOME` verification is scheduled with Phase 2's first 910B4 session.

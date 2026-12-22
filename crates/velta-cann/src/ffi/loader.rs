@@ -1,7 +1,9 @@
 //! Runtime `dlopen` loader for `libascendcl.so`, `libnnopbase.so`, and `libopapi.so`.
 
+use std::collections::HashSet;
 use std::ffi::{c_void, OsStr};
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +52,7 @@ pub(crate) struct RuntimeFns {
     pub aclrt_memset_async: AclrtMemsetAsyncFn,
     pub aclrt_get_mem_info: AclrtGetMemInfoFn,
     pub aclrt_get_soc_name: Option<AclrtGetSocNameFn>,
+    pub acl_get_recent_err_msg: Option<AclGetRecentErrMsgFn>,
 }
 
 /// Optional Ascend 950PR quant operator availability probed via `dlsym` only.
@@ -170,6 +173,7 @@ pub(crate) struct AclnnFns {
     pub index_add: Option<AclnnOpPair<AclnnIndexAddWsFn>>,
     pub convolution: Option<AclnnOpPair<AclnnConvolutionWsFn>>,
     pub avg_pool2d: Option<AclnnOpPair<AclnnAvgPool2dWsFn>>,
+    pub max_pool2d_with_indices: Option<AclnnOpPair<AclnnMaxPool2dWithIndicesWsFn>>,
     pub upsample_nearest_1d: Option<AclnnOpPair<AclnnUpsampleNearestWsFn>>,
     pub upsample_nearest_2d: Option<AclnnOpPair<AclnnUpsampleNearestWsFn>>,
     pub upsample_bilinear_2d: Option<AclnnOpPair<AclnnUpsampleBilinear2dWsFn>>,
@@ -191,6 +195,8 @@ pub(crate) struct CannLibraries {
     _opapi: Library,
     _nnopbase: Library,
     _ascendcl: Library,
+    // Keep preloaded DT_NEEDED dependencies alive strictly longer than the three core libraries.
+    _preloaded_deps: Vec<Library>,
 }
 
 impl fmt::Debug for CannLibraries {
@@ -215,6 +221,263 @@ unsafe fn open_library_raw(path: &str) -> Result<Library, libloading::Error> {
 #[cfg(not(unix))]
 unsafe fn open_library_raw(path: &str) -> Result<Library, libloading::Error> {
     Library::new(path)
+}
+
+#[cfg(unix)]
+unsafe fn open_library_lazy_global(path: &str) -> Result<Library, libloading::Error> {
+    let flags = libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL;
+    libloading::os::unix::Library::open(Some(path), flags).map(Into::into)
+}
+
+#[cfg(not(unix))]
+unsafe fn open_library_lazy_global(path: &str) -> Result<Library, libloading::Error> {
+    Library::new(path)
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+/// Pure-Rust ELF64 (little-endian) `DT_NEEDED` parser used to preload transitive CANN/driver
+/// dependencies when `LD_LIBRARY_PATH` is unset (`env -i` zero-`set_env.sh` mode).
+pub(crate) fn parse_elf64_dt_needed_from_reader<R: Read + Seek>(r: &mut R) -> Vec<String> {
+    const MAX_PHNUM: usize = 128;
+    const MAX_SECTION_BYTES: u64 = 4 * 1024 * 1024;
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const DT_NULL: i64 = 0;
+    const DT_NEEDED: i64 = 1;
+    const DT_STRTAB: i64 = 5;
+    const DT_STRSZ: i64 = 10;
+
+    if r.seek(SeekFrom::Start(0)).is_err() {
+        return Vec::new();
+    }
+    let mut ehdr = [0u8; 64];
+    if r.read_exact(&mut ehdr).is_err() {
+        return Vec::new();
+    }
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Vec::new();
+    }
+    let e_phoff = read_u64_le(&ehdr, 32);
+    let e_phentsize = read_u16_le(&ehdr, 54) as usize;
+    let e_phnum = read_u16_le(&ehdr, 56) as usize;
+    if e_phentsize < 56 || e_phnum == 0 || e_phnum > MAX_PHNUM {
+        return Vec::new();
+    }
+
+    let mut load_segs: Vec<(u64, u64, u64)> = Vec::new();
+    let mut dyn_seg: Option<(u64, u64)> = None;
+    let mut phdr = [0u8; 56];
+    for i in 0..e_phnum {
+        let Some(off) = e_phoff.checked_add((i * e_phentsize) as u64) else {
+            return Vec::new();
+        };
+        if r.seek(SeekFrom::Start(off)).is_err() || r.read_exact(&mut phdr).is_err() {
+            return Vec::new();
+        }
+        let p_type = read_u32_le(&phdr, 0);
+        let p_offset = read_u64_le(&phdr, 8);
+        let p_vaddr = read_u64_le(&phdr, 16);
+        let p_filesz = read_u64_le(&phdr, 32);
+        if p_type == PT_LOAD {
+            load_segs.push((p_vaddr, p_offset, p_filesz));
+        } else if p_type == PT_DYNAMIC {
+            dyn_seg = Some((p_offset, p_filesz));
+        }
+    }
+
+    let Some((dyn_off, dyn_sz)) = dyn_seg else {
+        return Vec::new();
+    };
+    if dyn_sz == 0 || dyn_sz > MAX_SECTION_BYTES {
+        return Vec::new();
+    }
+    let mut dyn_buf = vec![0u8; dyn_sz as usize];
+    if r.seek(SeekFrom::Start(dyn_off)).is_err() || r.read_exact(&mut dyn_buf).is_err() {
+        return Vec::new();
+    }
+
+    let mut needed_offsets = Vec::new();
+    let mut strtab_vaddr: Option<u64> = None;
+    let mut strsz: Option<u64> = None;
+    for chunk in dyn_buf.as_chunks::<16>().0 {
+        let d_tag = read_i64_le(chunk, 0);
+        let d_val = read_u64_le(chunk, 8);
+        match d_tag {
+            DT_NULL => break,
+            DT_NEEDED => needed_offsets.push(d_val),
+            DT_STRTAB => strtab_vaddr = Some(d_val),
+            DT_STRSZ => strsz = Some(d_val),
+            _ => {}
+        }
+    }
+
+    let (Some(vaddr_target), Some(str_len)) = (strtab_vaddr, strsz) else {
+        return Vec::new();
+    };
+    if str_len == 0 || str_len > MAX_SECTION_BYTES {
+        return Vec::new();
+    }
+    let Some(strtab_off) = load_segs.iter().find_map(|&(vaddr, off, filesz)| {
+        if vaddr_target >= vaddr && vaddr_target < vaddr.saturating_add(filesz) {
+            off.checked_add(vaddr_target - vaddr)
+        } else {
+            None
+        }
+    }) else {
+        return Vec::new();
+    };
+
+    let mut strtab = vec![0u8; str_len as usize];
+    if r.seek(SeekFrom::Start(strtab_off)).is_err() || r.read_exact(&mut strtab).is_err() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for off in needed_offsets {
+        let Ok(start) = usize::try_from(off) else {
+            continue;
+        };
+        if start >= strtab.len() {
+            continue;
+        }
+        let rel_end = strtab[start..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(strtab.len() - start);
+        if rel_end == 0 {
+            continue;
+        }
+        if let Ok(name) = std::str::from_utf8(&strtab[start..start + rel_end]) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn parse_elf64_dt_needed(path: &Path) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    parse_elf64_dt_needed_from_reader(&mut file)
+}
+
+fn dependency_search_dirs(roots: &[PathBuf], arch_dir: &str, opp_arch: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for root in roots {
+        push_unique_path(&mut dirs, root.join(arch_dir).join("lib64"));
+        if arch_dir != "aarch64-linux" {
+            push_unique_path(&mut dirs, root.join("aarch64-linux").join("lib64"));
+        }
+        push_unique_path(&mut dirs, root.join("lib64"));
+        push_unique_path(&mut dirs, root.join("runtime").join("lib64"));
+        push_unique_path(
+            &mut dirs,
+            root.join("opp/built-in/op_impl/ai_core/tbe/op_api/lib/linux")
+                .join(opp_arch),
+        );
+        push_unique_path(&mut dirs, root.join("toolkit").join("lib64"));
+        push_unique_path(&mut dirs, root.join("compiler").join("lib64"));
+    }
+    push_unique_path(&mut dirs, PathBuf::from("/usr/local/Ascend/driver/lib64"));
+    push_unique_path(
+        &mut dirs,
+        PathBuf::from("/usr/local/Ascend/driver/lib64/common"),
+    );
+    push_unique_path(
+        &mut dirs,
+        PathBuf::from("/usr/local/Ascend/driver/lib64/driver"),
+    );
+    dirs
+}
+
+unsafe fn preload_elf_dependencies(
+    path: &Path,
+    search_dirs: &[PathBuf],
+    visited: &mut HashSet<String>,
+    preloaded: &mut Vec<Library>,
+) {
+    for soname in parse_elf64_dt_needed(path) {
+        if soname.is_empty() || soname.contains('/') || soname.contains('\\') {
+            continue;
+        }
+        if visited.contains(&soname) {
+            continue;
+        }
+        let Some(dep_path) = search_dirs
+            .iter()
+            .map(|dir| dir.join(&soname))
+            .find(|candidate| candidate.is_file())
+        else {
+            continue;
+        };
+        visited.insert(soname);
+        preload_elf_dependencies(&dep_path, search_dirs, visited, preloaded);
+        if let Some(dep_str) = dep_path.to_str() {
+            if let Ok(lib) = open_library_lazy_global(dep_str) {
+                preloaded.push(lib);
+            }
+        }
+    }
+}
+
+unsafe fn preload_named_sonames(
+    sonames: &[&str],
+    search_dirs: &[PathBuf],
+    visited: &mut HashSet<String>,
+    preloaded: &mut Vec<Library>,
+) {
+    for &soname in sonames {
+        if visited.contains(soname) {
+            continue;
+        }
+        let Some(dep_path) = search_dirs
+            .iter()
+            .map(|dir| dir.join(soname))
+            .find(|candidate| candidate.is_file())
+        else {
+            continue;
+        };
+        visited.insert(soname.to_string());
+        preload_elf_dependencies(&dep_path, search_dirs, visited, preloaded);
+        if let Some(dep_str) = dep_path.to_str() {
+            if let Ok(lib) = open_library_lazy_global(dep_str) {
+                preloaded.push(lib);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,28 +723,45 @@ fn set_env_if_unset(key: &str, value: &Path) {
     }
 }
 
-unsafe fn load_library(soname: &str, roots: &[PathBuf]) -> CannResult<(Library, String)> {
-    let arch_dir = if cfg!(target_arch = "x86_64") {
-        "x86_64-linux"
-    } else {
-        "aarch64-linux"
-    };
-    let opp_arch = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else {
-        "aarch64"
-    };
+unsafe fn load_library(
+    soname: &str,
+    roots: &[PathBuf],
+    arch_dir: &str,
+    opp_arch: &str,
+    search_dirs: &[PathBuf],
+    visited: &mut HashSet<String>,
+    preloaded: &mut Vec<Library>,
+) -> CannResult<(Library, String)> {
     let candidates = candidate_library_paths_with(soname, arch_dir, opp_arch, roots);
+    let mut first_existing_err: Option<String> = None;
     let mut last_err = String::new();
     for path in &candidates {
         match open_library_raw(path) {
             Ok(lib) => return Ok((lib, path.clone())),
-            Err(err) => last_err = err.to_string(),
+            Err(err) => {
+                let candidate_path = Path::new(path);
+                if candidate_path.is_file() {
+                    preload_elf_dependencies(candidate_path, search_dirs, visited, preloaded);
+                    match open_library_raw(path) {
+                        Ok(lib) => return Ok((lib, path.clone())),
+                        Err(retry_err) => {
+                            let msg = format!("{path}: {retry_err}");
+                            if first_existing_err.is_none() {
+                                first_existing_err = Some(msg.clone());
+                            }
+                            last_err = msg;
+                        }
+                    }
+                } else {
+                    last_err = err.to_string();
+                }
+            }
         }
     }
+    let message = first_existing_err.unwrap_or(last_err);
     Err(CannError::LibraryLoad {
         lib: soname.to_string(),
-        message: format!("{last_err} (tried: {})", candidates.join(", ")),
+        message: format!("{message} (tried: {})", candidates.join(", ")),
     })
 }
 
@@ -530,10 +810,74 @@ impl CannLibraries {
         // `libopapi`) with `RTLD_NOW | RTLD_GLOBAL` on Unix, and kept alive for the entire lifetime
         // of all extracted function pointers inside `Self`.
         let roots = discover_cann_roots();
+        let arch_dir = if cfg!(target_arch = "x86_64") {
+            "x86_64-linux"
+        } else {
+            "aarch64-linux"
+        };
+        let opp_arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        if let Some(env_info) = infer_cann_env(&[], &roots) {
+            set_env_if_unset("ASCEND_HOME_PATH", &env_info.cann_root);
+            set_env_if_unset("ASCEND_TOOLKIT_HOME", &env_info.cann_root);
+            if let Some(ref opp) = env_info.opp_path {
+                set_env_if_unset("ASCEND_OPP_PATH", opp);
+            }
+            if let Some(ref aicpu) = env_info.aicpu_path {
+                set_env_if_unset("ASCEND_AICPU_PATH", aicpu);
+            }
+        }
+        let search_dirs = dependency_search_dirs(&roots, arch_dir, opp_arch);
+        let mut visited_deps = HashSet::new();
+        let mut preloaded_deps = Vec::new();
         unsafe {
-            let (ascendcl, ascendcl_path) = load_library(LIB_ASCENDCL, &roots)?;
-            let (nnopbase, nnopbase_path) = load_library(LIB_NNOPBASE, &roots)?;
-            let (opapi, opapi_path) = load_library(LIB_OPAPI, &roots)?;
+            let (ascendcl, ascendcl_path) = load_library(
+                LIB_ASCENDCL,
+                &roots,
+                arch_dir,
+                opp_arch,
+                &search_dirs,
+                &mut visited_deps,
+                &mut preloaded_deps,
+            )?;
+            let (nnopbase, nnopbase_path) = load_library(
+                LIB_NNOPBASE,
+                &roots,
+                arch_dir,
+                opp_arch,
+                &search_dirs,
+                &mut visited_deps,
+                &mut preloaded_deps,
+            )?;
+            let (opapi, opapi_path) = load_library(
+                LIB_OPAPI,
+                &roots,
+                arch_dir,
+                opp_arch,
+                &search_dirs,
+                &mut visited_deps,
+                &mut preloaded_deps,
+            )?;
+
+            // When LD_LIBRARY_PATH is empty (`env -i` zero-set_env.sh mode), aclInit dlopens
+            // runtime backend plugins that are not listed in DT_NEEDED.
+            if !preloaded_deps.is_empty() {
+                preload_named_sonames(
+                    &[
+                        "libruntime_v100.so",
+                        "libruntime_v200.so",
+                        "libruntime_v300.so",
+                        "libruntime.so",
+                        "libascend_hal.so",
+                    ],
+                    &search_dirs,
+                    &mut visited_deps,
+                    &mut preloaded_deps,
+                );
+            }
 
             let inferred = infer_cann_env(
                 &[
@@ -545,6 +889,7 @@ impl CannLibraries {
             );
             let cann_root = if let Some(ref env_info) = inferred {
                 set_env_if_unset("ASCEND_HOME_PATH", &env_info.cann_root);
+                set_env_if_unset("ASCEND_TOOLKIT_HOME", &env_info.cann_root);
                 if let Some(ref opp) = env_info.opp_path {
                     set_env_if_unset("ASCEND_OPP_PATH", opp);
                 }
@@ -693,6 +1038,7 @@ impl CannLibraries {
                     "aclrtGetMemInfo",
                 )?,
                 aclrt_get_soc_name: load_optional(&ascendcl, b"aclrtGetSocName\0"),
+                acl_get_recent_err_msg: load_optional(&ascendcl, b"aclGetRecentErrMsg\0"),
             };
 
             let graph = (|| {
@@ -1008,6 +1354,11 @@ impl CannLibraries {
                     b"aclnnAvgPool2dGetWorkspaceSize\0",
                     b"aclnnAvgPool2d\0",
                 ),
+                max_pool2d_with_indices: load_op_pair(
+                    &opapi,
+                    b"aclnnMaxPool2dWithIndicesGetWorkspaceSize\0",
+                    b"aclnnMaxPool2dWithIndices\0",
+                ),
                 upsample_nearest_1d: load_op_pair(
                     &opapi,
                     b"aclnnUpsampleNearest1dGetWorkspaceSize\0",
@@ -1066,6 +1417,7 @@ impl CannLibraries {
                 _opapi: opapi,
                 _nnopbase: nnopbase,
                 _ascendcl: ascendcl,
+                _preloaded_deps: preloaded_deps,
             }))
         }
     }
@@ -1218,6 +1570,10 @@ impl CannLibraries {
                 ("aclnnIndexAdd", self.aclnn.index_add.is_some()),
                 ("aclnnConvolution", self.aclnn.convolution.is_some()),
                 ("aclnnAvgPool2d", self.aclnn.avg_pool2d.is_some()),
+                (
+                    "aclnnMaxPool2dWithIndices",
+                    self.aclnn.max_pool2d_with_indices.is_some(),
+                ),
                 (
                     "aclnnUpsampleNearest1d",
                     self.aclnn.upsample_nearest_1d.is_some(),

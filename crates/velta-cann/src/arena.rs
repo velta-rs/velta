@@ -129,6 +129,7 @@ impl WorkspaceBacking {
                         return Err(CannError::AclStatus {
                             api: "aclrtMalloc",
                             code: 207001,
+                            detail: None,
                         });
                     }
                 }

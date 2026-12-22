@@ -163,16 +163,20 @@ impl fmt::Display for LoadedLibraries {
 /// Tensor memory layout formats verified against CANN 9.2.1 `aclFormat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
+    Nchw,
     Nd,
     FractalNz,
+    Ncl,
 }
 
 impl Format {
     /// Converts to the verified CANN 9.2.1 `aclFormat` integer enum value.
     pub fn to_acl(self) -> i32 {
         match self {
+            Format::Nchw => abi::ACL_FORMAT_NCHW,
             Format::Nd => abi::ACL_FORMAT_ND,
             Format::FractalNz => abi::ACL_FORMAT_FRACTAL_NZ,
+            Format::Ncl => abi::ACL_FORMAT_NCL,
         }
     }
 }

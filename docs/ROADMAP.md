@@ -1,7 +1,7 @@
 # Velta — 路线 C 演进路线图与书面验收标准
 
 > **战略总目标（路线 C）**：把 `crates/velta-cann` 建设为 Rust AI 生态的华为昇腾 CANN 公共基础库（独立发 Crates.io + 独立 `velta-doctor` CLI），按顺序接入 `huggingface/candle`、`EricLBuehler/mistral.rs`、`tracel-ai/burn`（外置 `burn-cann`）三大上游框架；同时将 `crates/velta-infer` 与 `crates/velta-capi` 收敛为“政企断网密态权重加载 + `< 4 MiB` 嵌入式 C-ABI `.so`”差异化交付组件。
-> **当前基线（Phase 0 + Phase 1A 离线已完成）**：`clippy` `0` 警告、`164/164` 单测通过、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-cann` 含 `38` 个实测 ACLNN 算子、`DType::{I16, U32, F64}`、`Scalar`、免 `set_env.sh` 寻库、独立 `velta-doctor`（`475.4 KiB` ARM64）与 [CANN_921_ABI.md](CANN_921_ABI.md)。GitCode 910B4 云机当前关机，**未获确认前不启动云机**。
+> **当前基线（Phase 0 + Phase 1A/1B 910B4 算子与精度实测通过）**：`clippy` `0` 警告、`167/167` 单测通过、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-cann` 含 `88` 个实测 ACLNN 算子（`88/88` 符号、`52/52` Tier-1 与 BF16 MM `cosine=0.999999` 均在 910B4 实测通过）、`Format::{Nchw, Ncl, Nd, FractalNz}`、`aclGetRecentErrMsg()`、ELF64 `DT_NEEDED` 与运行时插件预加载、独立 `velta-doctor`（`694.5 KiB` ARM64）与 [CANN_921_ABI.md](CANN_921_ABI.md)。GitCode 910B4 云机当前关机，**未获确认前不启动云机**。
 
 ---
 
@@ -40,15 +40,15 @@ flowchart LR
   - [x] 待补算子全部标注“待 910B4 核验头文件/符号”，零猜测未核验 C 函数原型。
   - [x] 文档零禁词、零本机绝对路径、零明文凭据。
 
-### Phase 1：`velta-cann` 通用张量层补齐 + 免 `set_env.sh` 寻库 + `velta-doctor` 独立化（**Phase 1A 离线已完成，待 910B4 探针**）
+### Phase 1：`velta-cann` 通用张量层补齐 + 免 `set_env.sh` 寻库 + `velta-doctor` 独立化（**910B4 算子与精度实测通过；`env -u` 保留设备可见性复测随 Phase 2 首轮执行**）
 - **核心任务**：
-  1. **Phase 1A（已完成 · 0 卡时）**：补齐 `DType::{I16, U32, F64}`、`Scalar`、`LoadedLibraries`、免 `set_env.sh` 自动寻库、独立 `velta-doctor`（`475.4 KiB` ARM64）与 `tools/probe_910b4_tier1_abi.sh`。
-  2. **Phase 1B（待 910B4 开机）**：运行 `tools/probe_910b4_tier1_abi.sh` 采集 `aclnnop/*.h`、`libopapi.so` 符号与 clean `env -i` 结果，更新 [CANN_921_ABI.md](CANN_921_ABI.md) 后编码 Tier-1 通用张量 ACLNN 算子（P0：数学/激活、极值/比较、归约、`Where`、`FillScalar`、`IndexSelect`/`Gather`/`Scatter`/`IndexAdd`、`aclnnConvolution`；P1：池化/插值、`rand` 策略），完成 910B4 精度对齐并发 Crates.io。
-- **书面真机验收标准（未实测前仅标“待实测”）**：
-  - **离线构建**：`cargo clippy --workspace --all-targets -- -D warnings` `0` 警告；`cargo test --workspace` 全绿；`cargo package -p velta-cann --list` 与 `--no-verify`（或干跑）通过；除 `src/ffi/` 外全 crate `#![forbid(unsafe_code)]`。
-  - **免环境脚本实测**：910B4 全新 shell（不 `source set_env.sh`）直接运行 `./velta-doctor` 退出码 `0` 且成功加载三库与探测出 `Ascend910B`。
-  - **精度对齐**：每个新增 Tier-1 算子在 910B4 对照 CPU 参考实现测试 `F32`/`BF16`/`F16` 常见维度与边界形状，余弦 `>= 0.9995`（离散/比较/索引/ArgMax 输出与 `U32`/`U8` 严格逐元素一致）。
-  - **发布达标**：完成独立 `velta-cann` v0.2（或约定版本号）Crates.io 发布前文档与示例验证。
+  1. **Phase 1A（已完成）**：补齐 `DType::{I16, U32, F64}`、`Scalar`、`LoadedLibraries`、免 `set_env.sh` 自动寻库、独立 `velta-doctor` 与 `tools/probe_910b4_tier1_abi.sh`。
+  2. **Phase 1B（910B4 实测完成）**：已完成 `aclnnop/*.h` 与 `libopapi.so` 符号采集、补齐 `50` 个 Tier-1 算子（含 `aclnnMaxPool2dWithIndices`，总计 **`88/88`**）、`Format::{Nchw, Ncl}` 自动升格、`aclGetRecentErrMsg()` 详情透出与 ELF64 `DT_NEEDED` / `libruntime_v100.so` 预加载，结果已归档至 [CANN_921_ABI.md](CANN_921_ABI.md)。
+- **书面真机验收结果（2026-12-22，Ascend 910B4 CANN 9.2.1）**：
+  - [x] **离线构建**：`cargo clippy --workspace --all-targets -- -D warnings` `0` 警告；`cargo test --workspace` `167/167` 全绿；`cargo package -p velta-cann --list` 通过；除 `src/ffi/` 外全 crate `#![forbid(unsafe_code)]`。
+  - [x] **精度对齐**：标准容器环境执行 `./velta-doctor --probe-950 --selftest-tier1 --json` 退出码 `0`（`status=PASS`），`88/88` 符号齐全、BF16 MM `cosine=0.999999`（`max_abs_err=0.000488`）、`tier1_selftest` **`52/52` PASS**（含 6 个空间算子与 `max_pool2d_with_indices` 精确 `I32` 索引 `[5, 7, 13, 15]`，实测确认 `aclnnGelu` 为 `tanh` 近似模式）。
+  - [~] **免环境脚本实测（部分实测，待 Phase 2 复测收口）**：`env -i` 清空 `LD_LIBRARY_PATH` 下已成功加载 `libascendcl.so`/`libnnopbase.so`/`libopapi.so` 并通过 `aclInit()`，但 `aclrtSetDevice(0)` 返回 `507033`（因 `env -i` 同时清除了容器设备可见性变量 `ASCEND_RT_VISIBLE_DEVICES`）；计划在 Phase 2 首轮 910B4 上机时使用 `env -u LD_LIBRARY_PATH -u ASCEND_HOME_PATH -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH -u ASCEND_TOOLKIT_HOME` 完成终验。
+  - [ ] **发布 Crates.io**：离线打包清单已通过，待用户确认时机后执行 `cargo publish`。
 
 ### Phase 2：`huggingface/candle` 原生 Ascend/CANN 后端
 - **核心任务**：

@@ -30,8 +30,10 @@ pub const ACL_FLOAT8_E8M0: i32 = 37;
 pub const ACL_FLOAT4_E2M1: i32 = 40;
 
 // aclFormat (i32)
+pub const ACL_FORMAT_NCHW: i32 = 0;
 pub const ACL_FORMAT_ND: i32 = 2;
 pub const ACL_FORMAT_FRACTAL_NZ: i32 = 29;
+pub const ACL_FORMAT_NCL: i32 = 47;
 
 // aclrtMemcpyKind (i32)
 pub const ACL_MEMCPY_HOST_TO_HOST: i32 = 0;
@@ -102,6 +104,7 @@ pub type AclrtMemsetAsyncFn =
     unsafe extern "C" fn(*mut c_void, usize, i32, usize, *mut c_void) -> i32;
 pub type AclrtGetMemInfoFn = unsafe extern "C" fn(i32, *mut usize, *mut usize) -> i32;
 pub type AclrtGetSocNameFn = unsafe extern "C" fn() -> *const c_char;
+pub type AclGetRecentErrMsgFn = unsafe extern "C" fn() -> *const c_char;
 
 // AclGraph (`aclmdlRI*` in `libascendcl.so`)
 pub type AclmdlRICaptureBeginFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
@@ -665,6 +668,20 @@ pub type AclnnAvgPool2dWsFn = unsafe extern "C" fn(
     i64,           // divisorOverride
     i8,            // cubeMathType
     *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// MaxPool2dWithIndices (10 args, `aclnn_max_pool2d_with_indices.h`)
+pub type AclnnMaxPool2dWithIndicesWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // kernelSize (aclIntArray*)
+    *const c_void, // stride (aclIntArray*)
+    *const c_void, // padding (aclIntArray*)
+    *const c_void, // dilation (aclIntArray*)
+    bool,          // ceilMode
+    *mut c_void,   // out
+    *mut c_void,   // indices
     *mut u64,      // workspaceSize
     *mut *mut c_void,
 ) -> i32;

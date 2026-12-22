@@ -4,8 +4,8 @@ use crate::aclnn::{
     prepare_trans_matmul_weight_desc, require_fractal_nz, validate_avg_pool2d_args,
     validate_convolution_args, validate_grouped_matmul_v4_args,
     validate_grouped_matmul_weight_nz_args, validate_incre_flash_attention_v4_paged,
-    validate_matmul_weight_shape, validate_moe_gating_args, validate_swi_glu_args,
-    validate_upsample_args,
+    validate_matmul_weight_shape, validate_max_pool2d_args, validate_moe_gating_args,
+    validate_swi_glu_args, validate_upsample_args,
 };
 use crate::arena::{align_up, WEIGHT_ALIGN_BYTES};
 use crate::ffi::abi;
@@ -59,8 +59,10 @@ fn verified_cann_921_enum_values() {
     assert_eq!(DType::F8E8M0.to_acl(), 37);
     assert_eq!(DType::F4E2M1.to_acl(), 40);
 
+    assert_eq!(Format::Nchw.to_acl(), 0);
     assert_eq!(Format::Nd.to_acl(), 2);
     assert_eq!(Format::FractalNz.to_acl(), 29);
+    assert_eq!(Format::Ncl.to_acl(), 47);
 
     assert_eq!(CaptureMode::Global.to_acl(), 0);
     assert_eq!(CaptureMode::ThreadLocal.to_acl(), 1);
@@ -1557,6 +1559,25 @@ fn tier1_2d_copy_and_conv_pool_upsample_validation() {
     let x2d = TensorView::contiguous(create_mock_buffer_for_test(16 * 4), vec![1, 1, 4, 4], DType::F32).unwrap();
     assert!(validate_avg_pool2d_args(&x2d, &[2, 2], &[2, 2], &[0, 0]).is_ok());
     assert!(validate_avg_pool2d_args(&x2d, &[2, 2], &[], &[0, 0]).is_ok());
+    let pool_out =
+        TensorView::contiguous(create_mock_buffer_for_test(4 * 4), vec![1, 1, 2, 2], DType::F32)
+            .unwrap();
+    let pool_idx =
+        TensorView::contiguous(create_mock_buffer_for_test(4 * 4), vec![1, 1, 2, 2], DType::I32)
+            .unwrap();
+    let pool_idx_bad_dtype =
+        TensorView::contiguous(create_mock_buffer_for_test(4 * 8), vec![1, 1, 2, 2], DType::I64)
+            .unwrap();
+    assert!(validate_max_pool2d_args(&x2d, &pool_out, &pool_idx, &[2, 2], &[2, 2], &[0, 0], &[1, 1]).is_ok());
+    assert!(validate_max_pool2d_args(&x2d, &pool_out, &pool_idx, &[2, 2], &[], &[0, 0], &[1, 1]).is_ok());
+    assert!(matches!(
+        validate_max_pool2d_args(&x2d, &pool_out, &pool_idx_bad_dtype, &[2, 2], &[2, 2], &[0, 0], &[1, 1]),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_max_pool2d_args(&x1d, &pool_out, &pool_idx, &[2, 2], &[2, 2], &[0, 0], &[1, 1]),
+        Err(CannError::InvalidShape(_))
+    ));
     assert!(matches!(
         validate_avg_pool2d_args(&x1d, &[2], &[1], &[0]),
         Err(CannError::InvalidArgument(_))
@@ -1575,4 +1596,83 @@ fn tier1_2d_copy_and_conv_pool_upsample_validation() {
         validate_upsample_args(&x1d, 4, &[8, 8], 2, "upsample_nearest_2d"),
         Err(CannError::InvalidShape(_))
     ));
+}
+
+#[test]
+fn elf64_dt_needed_parser_extracts_sonames() {
+    use std::io::Cursor;
+
+    // Layout:
+    //   0x000..0x040: ELF64 LE header (e_phoff=64, e_phentsize=56, e_phnum=2)
+    //   0x040..0x078: PT_LOAD (p_offset=0x100, p_vaddr=0x1000, p_filesz=0x100)
+    //   0x078..0x0B0: PT_DYNAMIC (p_offset=0x100, p_vaddr=0x1000, p_filesz=0x50)
+    //   0x100..0x150: 5 x Elf64_Dyn (16 bytes each)
+    //   0x160..0x190: strtab ("\0libascend_hal.so\0libc_sec.so\0")
+    let mut buf = vec![0u8; 0x200];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+    // PT_LOAD covering [0x1000, 0x1100) -> file [0x100, 0x200)
+    let ph0 = 0x40;
+    buf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[ph0 + 8..ph0 + 16].copy_from_slice(&0x100u64.to_le_bytes()); // p_offset
+    buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+    buf[ph0 + 32..ph0 + 40].copy_from_slice(&0x100u64.to_le_bytes()); // p_filesz
+
+    // PT_DYNAMIC at 0x100 (5 entries = 80 bytes)
+    let ph1 = 0x78;
+    buf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+    buf[ph1 + 8..ph1 + 16].copy_from_slice(&0x100u64.to_le_bytes()); // p_offset
+    buf[ph1 + 16..ph1 + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+    buf[ph1 + 32..ph1 + 40].copy_from_slice(&0x50u64.to_le_bytes()); // p_filesz
+
+    let strtab_bytes = b"\0libascend_hal.so\0libc_sec.so\0";
+    buf[0x160..0x160 + strtab_bytes.len()].copy_from_slice(strtab_bytes);
+    let lib1_off = 1u64;
+    let lib2_off = (1 + "libascend_hal.so".len() + 1) as u64;
+
+    let write_dyn = |b: &mut [u8], idx: usize, tag: i64, val: u64| {
+        let base = 0x100 + idx * 16;
+        b[base..base + 8].copy_from_slice(&tag.to_le_bytes());
+        b[base + 8..base + 16].copy_from_slice(&val.to_le_bytes());
+    };
+    write_dyn(&mut buf, 0, 1, lib1_off); // DT_NEEDED
+    write_dyn(&mut buf, 1, 1, lib2_off); // DT_NEEDED
+    write_dyn(&mut buf, 2, 5, 0x1060); // DT_STRTAB (vaddr matching file 0x160)
+    write_dyn(&mut buf, 3, 10, strtab_bytes.len() as u64); // DT_STRSZ
+    write_dyn(&mut buf, 4, 0, 0); // DT_NULL
+
+    let mut cur = Cursor::new(buf);
+    let parsed = crate::ffi::loader::parse_elf64_dt_needed_from_reader(&mut cur);
+    assert_eq!(parsed, vec!["libascend_hal.so", "libc_sec.so"]);
+
+    let mut bad = Cursor::new(b"not an elf file".to_vec());
+    assert!(crate::ffi::loader::parse_elf64_dt_needed_from_reader(&mut bad).is_empty());
+}
+
+#[test]
+fn acl_status_error_formats_optional_detail() {
+    let plain = CannError::AclStatus {
+        api: "aclnnConvolutionGetWorkspaceSize",
+        code: 161002,
+        detail: None,
+    };
+    assert_eq!(
+        plain.to_string(),
+        "CANN API 'aclnnConvolutionGetWorkspaceSize' failed with status code 161002"
+    );
+
+    let detailed = CannError::AclStatus {
+        api: "aclnnConvolutionGetWorkspaceSize",
+        code: 161002,
+        detail: Some("expected format NCHW".to_string()),
+    };
+    assert_eq!(
+        detailed.to_string(),
+        "CANN API 'aclnnConvolutionGetWorkspaceSize' failed with status code 161002: expected format NCHW"
+    );
 }

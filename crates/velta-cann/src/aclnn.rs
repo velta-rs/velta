@@ -340,7 +340,7 @@ impl TensorView {
                 let nz_elems = checked_num_elems(&nz_dims)?;
                 (nz_dims, nz_elems.max(storage_elems))
             }
-            Format::Nd => {
+            Format::Nd | Format::Nchw | Format::Ncl => {
                 let dims = if self.is_contiguous() {
                     self.shape.clone()
                 } else if self.shape.len() == 2
@@ -1848,6 +1848,37 @@ impl<'a> AclnnOps<'a> {
         )
     }
 
+    /// 2D max pooling returning both values and `I32` argmax indices (`aclnnMaxPool2dWithIndices`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn max_pool2d_with_indices(
+        &self,
+        x: &TensorView,
+        kernel_size: &[i64],
+        stride: &[i64],
+        padding: &[i64],
+        dilation: &[i64],
+        ceil_mode: bool,
+        out: &TensorView,
+        indices: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_max_pool2d_args(x, out, indices, kernel_size, stride, padding, dilation)?;
+        ffi_aclnn::max_pool2d_with_indices(
+            self.rt.ctx(),
+            &x.to_ffi_desc()?,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            &out.to_ffi_desc()?,
+            &indices.to_ffi_desc()?,
+            ws,
+            stream.raw(),
+        )
+    }
+
     /// 1D nearest-neighbor upsampling (`aclnnUpsampleNearest1d`).
     pub fn upsample_nearest_1d(
         &self,
@@ -2321,6 +2352,62 @@ pub(crate) fn validate_avg_pool2d_args(
     if paddings.len() != 2 || paddings.iter().any(|&v| v < 0) {
         return Err(CannError::InvalidArgument(format!(
             "avg_pool2d paddings must have 2 non-negative elements, got {paddings:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_max_pool2d_args(
+    x: &TensorView,
+    out: &TensorView,
+    indices: &TensorView,
+    kernel_size: &[i64],
+    stride: &[i64],
+    padding: &[i64],
+    dilation: &[i64],
+) -> CannResult<()> {
+    if x.shape.len() != 4 {
+        return Err(CannError::InvalidShape(format!(
+            "max_pool2d_with_indices requires input rank 4, got {:?}",
+            x.shape
+        )));
+    }
+    if out.shape.len() != 4 {
+        return Err(CannError::InvalidShape(format!(
+            "max_pool2d_with_indices requires output rank 4, got {:?}",
+            out.shape
+        )));
+    }
+    if indices.shape != out.shape {
+        return Err(CannError::InvalidShape(format!(
+            "max_pool2d_with_indices requires indices shape {:?} == out shape {:?}",
+            indices.shape, out.shape
+        )));
+    }
+    if indices.dtype != DType::I32 {
+        return Err(CannError::InvalidArgument(format!(
+            "max_pool2d_with_indices requires indices dtype I32, got {:?}",
+            indices.dtype
+        )));
+    }
+    if kernel_size.len() != 2 || kernel_size.iter().any(|&v| v <= 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "max_pool2d_with_indices kernel_size must have 2 positive elements, got {kernel_size:?}"
+        )));
+    }
+    if !stride.is_empty() && (stride.len() != 2 || stride.iter().any(|&v| v <= 0)) {
+        return Err(CannError::InvalidArgument(format!(
+            "max_pool2d_with_indices stride must be empty or 2 positive elements, got {stride:?}"
+        )));
+    }
+    if padding.len() != 2 || padding.iter().any(|&v| v < 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "max_pool2d_with_indices padding must have 2 non-negative elements, got {padding:?}"
+        )));
+    }
+    if dilation.len() != 2 || dilation.iter().any(|&v| v <= 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "max_pool2d_with_indices dilation must have 2 positive elements, got {dilation:?}"
         )));
     }
     Ok(())

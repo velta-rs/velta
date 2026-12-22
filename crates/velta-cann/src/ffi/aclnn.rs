@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::arena::WorkspaceArena;
 use crate::error::{CannError, CannResult};
 use crate::ffi::abi::{self, AclnnExecFn};
-use crate::ffi::handles::{check_status, DeviceContext, RawDeviceSlab, RawStream};
+use crate::ffi::handles::{check_status_with_libs, DeviceContext, RawDeviceSlab, RawStream};
 use crate::ffi::loader::{AclnnOpPair, CannLibraries};
 use crate::runtime::{DType, Scalar};
 
@@ -365,7 +365,7 @@ where
     let mut ws_size: u64 = 0;
     let mut executor: *mut c_void = ptr::null_mut();
     let st1 = stage1(&mut ws_size, &mut executor);
-    check_status(ws_api, st1)?;
+    check_status_with_libs(libs, ws_api, st1)?;
     if executor.is_null() {
         return Err(CannError::NullHandle { api: ws_api });
     }
@@ -405,7 +405,7 @@ where
     // SAFETY: `exec_ptr` was created by matching `GetWorkspaceSize`, `ws_ptr` has at least
     // `ws_size` bytes when `ws_size > 0` (or null when 0), and `stream` is live.
     let st2 = unsafe { exec_fn(ws_ptr, ws_size, exec_ptr, stream.as_raw()) };
-    check_status(exec_api, st2)
+    check_status_with_libs(libs, exec_api, st2)
 }
 
 // ---------------------------------------------------------------------------
@@ -1626,7 +1626,7 @@ pub(crate) fn calculate_matmul_weight_size_v2(
     // SAFETY: `shape_arr` is a valid `aclIntArray*`, `dtype_acl` is a verified `aclDataType`,
     // and `weight_size` is a valid stack out pointer. `shape_arr` drops via RAII afterward.
     let ret = unsafe { func(shape_arr.as_const_ptr(), dtype_acl, &mut weight_size) };
-    check_status("aclnnCalculateMatmulWeightSizeV2", ret)?;
+    check_status_with_libs(libs, "aclnnCalculateMatmulWeightSizeV2", ret)?;
     Ok(weight_size)
 }
 
@@ -2618,6 +2618,27 @@ pub(crate) fn index_add(
     )
 }
 
+fn with_spatial_format<'a>(desc: &'a TensorDesc<'a>) -> TensorDesc<'a> {
+    let format_acl = if desc.format_acl == abi::ACL_FORMAT_ND {
+        match desc.shape.len() {
+            3 => abi::ACL_FORMAT_NCL,
+            4 => abi::ACL_FORMAT_NCHW,
+            _ => desc.format_acl,
+        }
+    } else {
+        desc.format_acl
+    };
+    TensorDesc {
+        slab: desc.slab,
+        byte_offset: desc.byte_offset,
+        shape: desc.shape,
+        strides: desc.strides,
+        dtype_acl: desc.dtype_acl,
+        format_acl,
+        storage_dims: desc.storage_dims.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convolution(
     ctx: &DeviceContext,
@@ -2637,14 +2658,17 @@ pub(crate) fn convolution(
 ) -> CannResult<()> {
     let libs = ctx.libs();
     let op = require_op(libs.aclnn.convolution, "aclnnConvolution")?;
-    let tin = create_tensor(libs, input, "aclnnConvolution")?;
-    let tw = create_tensor(libs, weight, "aclnnConvolution")?;
+    let input_fmt = with_spatial_format(input);
+    let weight_fmt = with_spatial_format(weight);
+    let output_fmt = with_spatial_format(output);
+    let tin = create_tensor(libs, &input_fmt, "aclnnConvolution")?;
+    let tw = create_tensor(libs, &weight_fmt, "aclnnConvolution")?;
     let tbias = create_opt_tensor(libs, bias, "aclnnConvolution")?;
     let tstride = create_int_array(libs, stride)?;
     let tpad = create_int_array(libs, padding)?;
     let tdil = create_int_array(libs, dilation)?;
     let topad = create_int_array(libs, output_padding)?;
-    let tout = create_tensor(libs, output, "aclnnConvolution")?;
+    let tout = create_tensor(libs, &output_fmt, "aclnnConvolution")?;
     execute_two_stage(
         libs,
         ws,
@@ -2689,11 +2713,13 @@ pub(crate) fn avg_pool2d(
 ) -> CannResult<()> {
     let libs = ctx.libs();
     let op = require_op(libs.aclnn.avg_pool2d, "aclnnAvgPool2d")?;
-    let tx = create_tensor(libs, x, "aclnnAvgPool2d")?;
+    let x_fmt = with_spatial_format(x);
+    let out_fmt = with_spatial_format(out);
+    let tx = create_tensor(libs, &x_fmt, "aclnnAvgPool2d")?;
     let tk = create_int_array(libs, kernel_size)?;
     let ts = create_int_array(libs, strides)?;
     let tp = create_int_array(libs, paddings)?;
-    let tout = create_tensor(libs, out, "aclnnAvgPool2d")?;
+    let tout = create_tensor(libs, &out_fmt, "aclnnAvgPool2d")?;
     execute_two_stage(
         libs,
         ws,
@@ -2720,6 +2746,59 @@ pub(crate) fn avg_pool2d(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn max_pool2d_with_indices(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    kernel_size: &[i64],
+    stride: &[i64],
+    padding: &[i64],
+    dilation: &[i64],
+    ceil_mode: bool,
+    out: &TensorDesc<'_>,
+    indices: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(
+        libs.aclnn.max_pool2d_with_indices,
+        "aclnnMaxPool2dWithIndices",
+    )?;
+    let x_fmt = with_spatial_format(x);
+    let out_fmt = with_spatial_format(out);
+    let idx_fmt = with_spatial_format(indices);
+    let tx = create_tensor(libs, &x_fmt, "aclnnMaxPool2dWithIndices")?;
+    let tk = create_int_array(libs, kernel_size)?;
+    let ts = create_int_array(libs, stride)?;
+    let tp = create_int_array(libs, padding)?;
+    let td = create_int_array(libs, dilation)?;
+    let tout = create_tensor(libs, &out_fmt, "aclnnMaxPool2dWithIndices")?;
+    let tidx = create_tensor(libs, &idx_fmt, "aclnnMaxPool2dWithIndices")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnMaxPool2dWithIndicesGetWorkspaceSize",
+        "aclnnMaxPool2dWithIndices",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                tk.as_const_ptr(),
+                ts.as_const_ptr(),
+                tp.as_const_ptr(),
+                td.as_const_ptr(),
+                ceil_mode,
+                tout.as_mut_ptr(),
+                tidx.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upsample_nearest_op(
     ctx: &DeviceContext,
     pair: Option<AclnnOpPair<abi::AclnnUpsampleNearestWsFn>>,
@@ -2733,9 +2812,11 @@ fn upsample_nearest_op(
 ) -> CannResult<()> {
     let libs = ctx.libs();
     let op = require_op(pair, exec_api)?;
-    let tx = create_tensor(libs, x, exec_api)?;
+    let x_fmt = with_spatial_format(x);
+    let out_fmt = with_spatial_format(out);
+    let tx = create_tensor(libs, &x_fmt, exec_api)?;
     let tosz = create_int_array(libs, output_size)?;
-    let tout = create_tensor(libs, out, exec_api)?;
+    let tout = create_tensor(libs, &out_fmt, exec_api)?;
     execute_two_stage(libs, ws, stream, ws_api, exec_api, op.exec, |ws_sz, exec| unsafe {
         (op.get_ws)(
             tx.as_const_ptr(),
@@ -2803,9 +2884,11 @@ pub(crate) fn upsample_bilinear_2d(
 ) -> CannResult<()> {
     let libs = ctx.libs();
     let op = require_op(libs.aclnn.upsample_bilinear_2d, "aclnnUpsampleBilinear2d")?;
-    let tx = create_tensor(libs, x, "aclnnUpsampleBilinear2d")?;
+    let x_fmt = with_spatial_format(x);
+    let out_fmt = with_spatial_format(out);
+    let tx = create_tensor(libs, &x_fmt, "aclnnUpsampleBilinear2d")?;
     let tosz = create_int_array(libs, output_size)?;
-    let tout = create_tensor(libs, out, "aclnnUpsampleBilinear2d")?;
+    let tout = create_tensor(libs, &out_fmt, "aclnnUpsampleBilinear2d")?;
     execute_two_stage(
         libs,
         ws,

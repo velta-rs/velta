@@ -398,6 +398,13 @@ fn dl_f32(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<f32>, String> {
     Ok(b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
 }
 
+fn dl_i32(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<i32>, String> {
+    rt.default_stream().synchronize().map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; tv.buf.byte_len()];
+    rt.d2h(&mut b, &tv.buf).map_err(|e| e.to_string())?;
+    Ok(b.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect())
+}
+
 fn dl_i64(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<i64>, String> {
     rt.default_stream().synchronize().map_err(|e| e.to_string())?;
     let mut b = vec![0u8; tv.buf.byte_len()];
@@ -701,6 +708,21 @@ fn run_tier1_selftest(rt: &CannRuntime, ws: &mut WorkspaceArena) -> Tier1Report 
         ops.avg_pool2d(&x, &[2, 2], &[2, 2], &[0, 0], false, true, 0, 0, &out, ws, s)
             .map_err(|e| e.to_string())?;
         verify_f32(&dl_f32(rt, &out)?, &[3.5, 5.5, 11.5, 13.5]).map(|()| None)
+    })());
+    rep.record("max_pool2d_with_indices", (|| {
+        let inp: Vec<f32> = (1..=16).map(|v| v as f32).collect();
+        let x = up_f32(rt, vec![1, 1, 4, 4], &inp)?;
+        let out = alloc_view(rt, vec![1, 1, 2, 2], DType::F32)?;
+        let idx = alloc_view(rt, vec![1, 1, 2, 2], DType::I32)?;
+        ops.max_pool2d_with_indices(&x, &[2, 2], &[2, 2], &[0, 0], &[1, 1], false, &out, &idx, ws, s)
+            .map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[6.0, 8.0, 14.0, 16.0])?;
+        let got_idx = dl_i32(rt, &idx)?;
+        if got_idx == [5, 7, 13, 15] {
+            Ok(None)
+        } else {
+            Err(format!("indices mismatch: got {got_idx:?}, expected [5, 7, 13, 15]"))
+        }
     })());
     rep.record("upsample_nearest_1d", (|| {
         let x = up_f32(rt, vec![1, 1, 2], &[1.0, 3.0])?;

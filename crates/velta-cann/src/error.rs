@@ -15,8 +15,12 @@ pub enum CannError {
     },
 
     /// A CANN runtime, meta, ACLNN, or AclGraph C API call returned a non-zero status code.
-    #[error("CANN API '{api}' failed with status code {code}")]
-    AclStatus { api: &'static str, code: i32 },
+    #[error("CANN API '{api}' failed with status code {code}{}", format_acl_detail(detail))]
+    AclStatus {
+        api: &'static str,
+        code: i32,
+        detail: Option<String>,
+    },
 
     /// A CANN handle constructor returned a null pointer unexpectedly.
     #[error("CANN API '{api}' returned null handle")]
@@ -53,3 +57,10 @@ pub enum CannError {
 
 /// Result alias for `velta-cann` operations.
 pub type CannResult<T> = Result<T, CannError>;
+
+fn format_acl_detail(detail: &Option<String>) -> String {
+    match detail {
+        Some(msg) if !msg.is_empty() => format!(": {msg}"),
+        _ => String::new(),
+    }
+}

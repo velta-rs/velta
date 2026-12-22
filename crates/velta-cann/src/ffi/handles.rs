@@ -11,11 +11,60 @@ use crate::ffi::abi;
 use crate::ffi::loader::{CannLibraries, GraphFns};
 use crate::runtime::{LoadedLibraries, SymbolReport};
 
+pub(crate) fn recent_err_msg(libs: &CannLibraries) -> Option<String> {
+    let func = libs.runtime.acl_get_recent_err_msg?;
+    // SAFETY: `aclGetRecentErrMsg` returns either NULL or a NUL-terminated C string.
+    let ptr = unsafe { func() };
+    if ptr.is_null() {
+        return None;
+    }
+    let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    let joined = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if joined.is_empty() {
+        return None;
+    }
+    const MAX_LEN: usize = 512;
+    let truncated = if joined.chars().count() > MAX_LEN {
+        let mut s: String = joined.chars().take(MAX_LEN - 3).collect();
+        s.push_str("...");
+        s
+    } else {
+        joined
+    };
+    Some(truncated)
+}
+
 pub(crate) fn check_status(api: &'static str, code: i32) -> CannResult<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(CannError::AclStatus { api, code })
+        Err(CannError::AclStatus {
+            api,
+            code,
+            detail: None,
+        })
+    }
+}
+
+pub(crate) fn check_status_with_libs(
+    libs: &CannLibraries,
+    api: &'static str,
+    code: i32,
+) -> CannResult<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(CannError::AclStatus {
+            api,
+            code,
+            detail: recent_err_msg(libs),
+        })
     }
 }
 
@@ -90,6 +139,7 @@ impl DeviceContext {
                 return Err(CannError::AclStatus {
                     api: "aclInit",
                     code: ret,
+                    detail: recent_err_msg(&libs),
                 });
             }
         }
@@ -100,6 +150,7 @@ impl DeviceContext {
             return Err(CannError::AclStatus {
                 api: "aclrtSetDevice",
                 code: set_ret,
+                detail: recent_err_msg(&libs),
             });
         }
         drop(state);
@@ -831,6 +882,7 @@ impl RawCaptureGuard<'_> {
             return Err(CannError::AclStatus {
                 api: "aclmdlRICaptureEnd",
                 code: ret,
+                detail: recent_err_msg(&self.ctx.libs),
             });
         }
         if model_ri.is_null() {
