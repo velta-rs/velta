@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "burn-cann"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://gitcode.com/u011089432/velta"
+readme = "README.md"
+description = "Burn backend crate for Huawei Ascend CANN 9.x powered by velta-cann via runtime dlopen"
+keywords = ["burn", "ascend", "cann", "npu", "tensor"]
+categories = ["hardware-support", "science"]
+
+[dependencies]
+burn-backend = "=0.22.1"
+burn-tensor = "=0.22.1"
+velta-cann = { path = "../velta-cann", version = "0.1.0" }
+
+[dev-dependencies]
+burn-autodiff = "=0.22.1"
+burn-ndarray = "=0.22.1"
+serde_json = "1"

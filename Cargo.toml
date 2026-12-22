@@ -8,6 +8,7 @@ members = [
 exclude = [
     "scratch",
     "scratch/phase0-probe",
+    "crates/burn-cann",
 ]
 
 [workspace.package]
