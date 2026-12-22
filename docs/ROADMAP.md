@@ -1,7 +1,7 @@
 # Velta — 路线 C 演进路线图与书面验收标准
 
 > **战略总目标（路线 C）**：把 `crates/velta-cann` 建设为 Rust AI 生态的华为昇腾 CANN 公共基础库（独立发 Crates.io + 独立 `velta-doctor` CLI），按顺序接入 `huggingface/candle`、`EricLBuehler/mistral.rs`、`tracel-ai/burn`（外置 `burn-cann`）三大上游框架；同时将 `crates/velta-infer` 与 `crates/velta-capi` 收敛为“政企断网密态权重加载 + `< 4 MiB` 嵌入式 C-ABI `.so`”差异化交付组件。
-> **当前基线（Phase 0 + Phase 1A/1B 910B4 算子与精度实测通过）**：`clippy` `0` 警告、`167/167` 单测通过、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-cann` 含 `88` 个实测 ACLNN 算子（`88/88` 符号、`52/52` Tier-1 与 BF16 MM `cosine=0.999999` 均在 910B4 实测通过）、`Format::{Nchw, Ncl, Nd, FractalNz}`、`aclGetRecentErrMsg()`、ELF64 `DT_NEEDED` 与运行时插件预加载、独立 `velta-doctor`（`694.5 KiB` ARM64）与 [CANN_921_ABI.md](CANN_921_ABI.md)。GitCode 910B4 云机当前关机，**未获确认前不启动云机**。
+> **当前基线（Phase 0 + Phase 1A/1B + Phase 2A/2B 910B4 实测通过）**：`clippy` `0` 警告、`167/167` 单测通过、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-cann` 含 `88` 个实测 ACLNN 算子（`88/88` 符号、`52/52` Tier-1 与 BF16 MM `cosine=0.999999` 在 `env -u` 清除全部 5 个昇腾路径/加载器变量下于 910B4 实测通过）、`Format::{Nchw, Ncl, Nd, FractalNz}`、`aclGetRecentErrMsg()`、ELF64 `DT_NEEDED` 与 `libruntime_common.so`/`libtsdclient.so` 等运行时插件预加载、独立 `velta-doctor`（`694.6 KiB` ARM64）与 [CANN_921_ABI.md](CANN_921_ABI.md)；`candle-core` `cann` 后端（`4.20 MiB` ARM64）在 910B4 实测 `63/63` 通过（含 Llama/BERT/Whisper 模块级校验与 0 字节显存漂移）。
 
 ---
 
@@ -40,28 +40,26 @@ flowchart LR
   - [x] 待补算子全部标注“待 910B4 核验头文件/符号”，零猜测未核验 C 函数原型。
   - [x] 文档零禁词、零本机绝对路径、零明文凭据。
 
-### Phase 1：`velta-cann` 通用张量层补齐 + 免 `set_env.sh` 寻库 + `velta-doctor` 独立化（**910B4 算子与精度实测通过；`env -u` 保留设备可见性复测随 Phase 2 首轮执行**）
+### Phase 1：`velta-cann` 通用张量层补齐 + 免 `set_env.sh` 寻库 + `velta-doctor` 独立化（**910B4 全项实测通过，待发 Crates.io**）
 - **核心任务**：
   1. **Phase 1A（已完成）**：补齐 `DType::{I16, U32, F64}`、`Scalar`、`LoadedLibraries`、免 `set_env.sh` 自动寻库、独立 `velta-doctor` 与 `tools/probe_910b4_tier1_abi.sh`。
-  2. **Phase 1B（910B4 实测完成）**：已完成 `aclnnop/*.h` 与 `libopapi.so` 符号采集、补齐 `50` 个 Tier-1 算子（含 `aclnnMaxPool2dWithIndices`，总计 **`88/88`**）、`Format::{Nchw, Ncl}` 自动升格、`aclGetRecentErrMsg()` 详情透出与 ELF64 `DT_NEEDED` / `libruntime_v100.so` 预加载，结果已归档至 [CANN_921_ABI.md](CANN_921_ABI.md)。
+  2. **Phase 1B（910B4 实测完成）**：已完成 `aclnnop/*.h` 与 `libopapi.so` 符号采集、补齐 `50` 个 Tier-1 算子（含 `aclnnMaxPool2dWithIndices`，总计 **`88/88`**）、`Format::{Nchw, Ncl}` 自动升格、`aclGetRecentErrMsg()` 详情透出与 ELF64 `DT_NEEDED` / `libruntime_common.so` / `libtsdclient.so` 等运行时插件预加载，结果已归档至 [CANN_921_ABI.md](CANN_921_ABI.md)。
 - **书面真机验收结果（2026-12-22，Ascend 910B4 CANN 9.2.1）**：
   - [x] **离线构建**：`cargo clippy --workspace --all-targets -- -D warnings` `0` 警告；`cargo test --workspace` `167/167` 全绿；`cargo package -p velta-cann --list` 通过；除 `src/ffi/` 外全 crate `#![forbid(unsafe_code)]`。
-  - [x] **精度对齐**：标准容器环境执行 `./velta-doctor --probe-950 --selftest-tier1 --json` 退出码 `0`（`status=PASS`），`88/88` 符号齐全、BF16 MM `cosine=0.999999`（`max_abs_err=0.000488`）、`tier1_selftest` **`52/52` PASS**（含 6 个空间算子与 `max_pool2d_with_indices` 精确 `I32` 索引 `[5, 7, 13, 15]`，实测确认 `aclnnGelu` 为 `tanh` 近似模式）。
-  - [~] **免环境脚本实测（部分实测，待 Phase 2 复测收口）**：`env -i` 清空 `LD_LIBRARY_PATH` 下已成功加载 `libascendcl.so`/`libnnopbase.so`/`libopapi.so` 并通过 `aclInit()`，但 `aclrtSetDevice(0)` 返回 `507033`（因 `env -i` 同时清除了容器设备可见性变量 `ASCEND_RT_VISIBLE_DEVICES`）；计划在 Phase 2 首轮 910B4 上机时使用 `env -u LD_LIBRARY_PATH -u ASCEND_HOME_PATH -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH -u ASCEND_TOOLKIT_HOME` 完成终验。
+  - [x] **精度对齐**：标准容器环境及免环境脚本下执行 `./velta-doctor --probe-950 --selftest-tier1 --json` 均退出码 `0`（`status=PASS`），`88/88` 符号齐全、BF16 MM `cosine=0.999999`（`max_abs_err=0.000488`，`elapsed_ms=863.431`）、`tier1_selftest` **`52/52` PASS**（含 6 个空间算子与 `max_pool2d_with_indices` 精确 `I32` 索引 `[5, 7, 13, 15]`，实测确认 `aclnnGelu` 为 `tanh` 近似模式）。
+  - [x] **免环境脚本实测（910B4 实测通过）**：补加 `libruntime_common.so` 与 `libtsdclient.so` 预加载后，在 `env -u LD_LIBRARY_PATH -u ASCEND_HOME_PATH -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH -u ASCEND_TOOLKIT_HOME` 下执行 `./velta-doctor --probe-950 --selftest-tier1 --json` 退出码 `0`（`status=PASS`，自动定位 `/usr/local/Ascend/ascend-toolkit/latest`，`88/88` 符号，`52/52` Tier-1 通过）。
   - [ ] **发布 Crates.io**：离线打包清单已通过，待用户确认时机后执行 `cargo publish`。
 
-### Phase 2：`huggingface/candle` 原生 Ascend/CANN 后端
+### Phase 2：`huggingface/candle` 原生 Ascend/CANN 后端（**910B4 后端自检与 3 类模块验证 `63/63` 通过；待准备 `[patch.crates-io]` 与上游 PR**）
 - **核心任务**：
-  1. 在 `huggingface/candle` fork 的 `candle-core` 新增可选 `cann` 特性（依赖 `velta-cann`，零编译期 SDK 依赖）与极薄 `cann_backend`（`CannDevice` / `CannStorage` / `dummy_cann_backend` + `Mutex<WorkspaceArena>`）。
+  1. 在 `huggingface/candle` fork（`feat/cann-backend`，基线 `e3e84bdddd7166561f862054a54a82fa49bde1b8`）的 `candle-core` 新增可选 `cann` 特性（依赖 `velta-cann`，零编译期 SDK 依赖）与极薄 `cann_backend`（`CannDevice` / `CannStorage` / `dummy_cann_backend` + `Mutex<WorkspaceArena>`）。
   2. 同步提供 `[patch.crates-io]` 使用样例，便于社区在 PR 合并前直接使用。
   3. 向上游提交结构精简的 PR。
-- **书面真机验收标准（910B4，4C/8GB 或按模型需求记录宿主 RSS/HBM/磁盘）**：
-  - **默认特性零回归**：未启用 `cann` 时 `cargo test -p candle-core` 正常通过；Windows/macOS 启用 `--features cann` 可无 SDK 交叉编译。
-  - **三类代表模型真机端到端通过**：
-    1. **文本生成**（如 Llama / Qwen 小模型）：910B4 输出 logits 相对同权 CPU `F32` 余弦 `>= 0.9995`、Top-1 贪心 token 一致。
-    2. **Embedding**（如 BERT / BGE / MiniLM）：句子向量相对 CPU `F32` 余弦 `>= 0.9995`。
-    3. **Whisper**（语音识别，验证 `conv1d`）：真实短音频转录结果与 CPU 基线一致，编码器特征余弦 `>= 0.999`。
-  - **资源红线**：单轮运行结束后无显存泄漏（连续 10 轮 HBM 回落至基线误差 `<= 1%`）。
+- **书面真机验收结果与剩余项（910B4，4C/8GB）**：
+  - [x] **默认特性零回归与无 SDK 编译**：未启用 `cann` 时 `cargo test -p candle-core --lib`（`24/24`）通过；Windows 启用 `--features cann --all-targets` `cargo check` `0` 错误 `0` 警告；`cargo zigbuild` 交叉编译 `cann_verify` ARM64 产物 `4,406,760` 字节（`4.20 MiB`）。
+  - [x] **算子与三类代表模型模块校验（`cann_verify` `63/63` PASS）**：首轮实测 `62/63`，唯一差异为 `unary_round`（`aclnnRound` 采用银行家舍入，与 Candle CPU/CUDA 远离零半值舍入语义不同）；改为 `sign(x) * floor(abs(x) + 0.5)` 组合后，二轮在 Ascend 910B4 退出码 `0`、**`63/63` PASS**（`failed=[]`），涵盖全部一元/二元/比较/归约/索引/卷积/池化/上采样/矩阵乘/RNG 以及 Llama（logits 与贪心 token）、BERT Embedding、Whisper 双 `conv1d` 编码器三类代表模型模块校验。
+  - [x] **资源红线**：连续 10 轮 HBM 泄漏检查 `free_before=31136083968 free_after=31136083968 drift_pct=0.0000`（`0` 字节漂移）。
+  - [ ] **完整端到端权重与上游提交**：三类真实预训练权重端到端对比（含 Whisper 真实短音频转录）、`[patch.crates-io]` 使用样例与上游 PR 待后续推进。
 
 ### Phase 3：`EricLBuehler/mistral.rs` Ascend/CANN 集成
 - **核心任务**：

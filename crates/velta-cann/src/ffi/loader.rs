@@ -867,10 +867,12 @@ impl CannLibraries {
             if !preloaded_deps.is_empty() {
                 preload_named_sonames(
                     &[
+                        "libruntime_common.so",
                         "libruntime_v100.so",
                         "libruntime_v200.so",
                         "libruntime_v300.so",
                         "libruntime.so",
+                        "libtsdclient.so",
                         "libascend_hal.so",
                     ],
                     &search_dirs,
