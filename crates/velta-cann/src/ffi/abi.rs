@@ -87,6 +87,16 @@ pub type AclrtFreeHostFn = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type AclrtMemcpyFn = unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize, i32) -> i32;
 pub type AclrtMemcpyAsyncFn =
     unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize, i32, *mut c_void) -> i32;
+pub type AclrtMemcpy2dAsyncFn = unsafe extern "C" fn(
+    *mut c_void,   // dst
+    usize,         // dpitch
+    *const c_void, // src
+    usize,         // spitch
+    usize,         // width
+    usize,         // height
+    i32,           // kind
+    *mut c_void,   // stream
+) -> i32;
 pub type AclrtMemsetFn = unsafe extern "C" fn(*mut c_void, usize, i32, usize) -> i32;
 pub type AclrtMemsetAsyncFn =
     unsafe extern "C" fn(*mut c_void, usize, i32, usize, *mut c_void) -> i32;
@@ -492,6 +502,212 @@ pub type AclnnGroupedMatmulWeightNzWsFn = unsafe extern "C" fn(
     *mut c_void,   // out (aclTensorList*)
     *mut c_void,   // activationFeatureOutOptional (aclTensorList*)
     *mut c_void,   // dynQuantScaleOutOptional (aclTensorList*)
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// ---------------------------------------------------------------------------
+// Section 10: Route C Phase 1B Verified Tier-1 ACLNN Prototypes (`libopapi.so`)
+// ---------------------------------------------------------------------------
+
+// ReduceSum (7 args, `aclnn_reduce_sum.h`)
+pub type AclnnReduceSumWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // dims (aclIntArray*)
+    bool,          // keepDims
+    i32,           // dtype (aclDataType)
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// Amin / Amax (6 args, `aclnn_amin.h` / `aclnn_amax.h`)
+pub type AclnnAminAmaxWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // dim (aclIntArray*)
+    bool,          // keepDim
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// MinDim / MaxDim (7 args, `aclnn_min_dim.h` / `aclnn_max_dim.h`)
+pub type AclnnMinMaxDimWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    i64,           // dim
+    bool,          // keepdim
+    *mut c_void,   // out
+    *mut c_void,   // indices
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// SWhere (6 args, `aclnn_s_where.h`)
+pub type AclnnSWhereWsFn = unsafe extern "C" fn(
+    *const c_void, // condition
+    *const c_void, // self
+    *const c_void, // other
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// Adds (6 args, `aclnn_add.h`)
+pub type AclnnAddsWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // other (aclScalar*)
+    *const c_void, // alpha (aclScalar*)
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// Elu (7 args, `aclnn_elu.h`)
+pub type AclnnEluWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // alpha (aclScalar*)
+    *const c_void, // scale (aclScalar*)
+    *const c_void, // inputScale (aclScalar*)
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// InplaceFillScalar (4 args, `aclnn_fill_scalar.h`)
+pub type AclnnInplaceFillScalarWsFn = unsafe extern "C" fn(
+    *mut c_void,   // selfRef
+    *const c_void, // value (aclScalar*)
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// IndexSelect / Gather (6 args, `aclnn_index_select.h` / `aclnn_gather.h`)
+pub type AclnnIndexDimWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    i64,           // dim
+    *const c_void, // index
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// InplaceScatter (7 args, `aclnn_scatter.h`)
+pub type AclnnInplaceScatterWsFn = unsafe extern "C" fn(
+    *mut c_void,   // selfRef
+    i64,           // dim
+    *const c_void, // index
+    *const c_void, // src
+    i64,           // reduce
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// Scatter (8 args, `aclnn_scatter.h`)
+pub type AclnnScatterWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    i64,           // dim
+    *const c_void, // index
+    *const c_void, // src
+    i64,           // reduce
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// ScatterAdd (7 args, `aclnn_scatter_add.h`)
+pub type AclnnScatterAddWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    i64,           // dim
+    *const c_void, // index
+    *const c_void, // src
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// IndexAdd (8 args, `aclnn_index_add.h`)
+pub type AclnnIndexAddWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    i64,           // dim
+    *const c_void, // index
+    *const c_void, // source
+    *const c_void, // alpha (aclScalar*)
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// Convolution (13 args, `aclnn_convolution.h`)
+pub type AclnnConvolutionWsFn = unsafe extern "C" fn(
+    *const c_void, // input
+    *const c_void, // weight
+    *const c_void, // bias (nullable)
+    *const c_void, // stride (aclIntArray*)
+    *const c_void, // padding (aclIntArray*)
+    *const c_void, // dilation (aclIntArray*)
+    bool,          // transposed
+    *const c_void, // outputPadding (aclIntArray*)
+    i64,           // groups
+    *mut c_void,   // output
+    i8,            // cubeMathType
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// AvgPool2d (11 args, `aclnn_avgpool2d.h`)
+pub type AclnnAvgPool2dWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // kernelSize (aclIntArray*)
+    *const c_void, // strides (aclIntArray*)
+    *const c_void, // paddings (aclIntArray*)
+    bool,          // ceilMode
+    bool,          // countIncludePad
+    i64,           // divisorOverride
+    i8,            // cubeMathType
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// UpsampleNearest1d / UpsampleNearest2d (5 args)
+pub type AclnnUpsampleNearestWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // outputSize (aclIntArray*)
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// UpsampleBilinear2d (8 args, `aclnn_upsample_bilinear_2d.h`)
+pub type AclnnUpsampleBilinear2dWsFn = unsafe extern "C" fn(
+    *const c_void, // self
+    *const c_void, // outputSize (aclIntArray*)
+    bool,          // alignCorners
+    f64,           // scalesH
+    f64,           // scalesW
+    *mut c_void,   // out
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// InplaceUniform (7 args, `aclnn_uniform.h` — f64/u64!)
+pub type AclnnInplaceUniformWsFn = unsafe extern "C" fn(
+    *const c_void, // selfRef (header uses const aclTensor*)
+    f64,           // from
+    f64,           // to
+    u64,           // seed
+    u64,           // offset
+    *mut u64,      // workspaceSize
+    *mut *mut c_void,
+) -> i32;
+
+// InplaceNormal (7 args, `aclnn_normal.h` — f32/i64!)
+pub type AclnnInplaceNormalWsFn = unsafe extern "C" fn(
+    *const c_void, // selfRef (header uses const aclTensor*)
+    f32,           // mean
+    f32,           // std
+    i64,           // seed
+    i64,           // offset
     *mut u64,      // workspaceSize
     *mut *mut c_void,
 ) -> i32;

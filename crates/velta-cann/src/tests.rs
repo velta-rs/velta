@@ -1,9 +1,11 @@
 use proptest::prelude::*;
 
 use crate::aclnn::{
-    prepare_trans_matmul_weight_desc, require_fractal_nz, validate_grouped_matmul_v4_args,
+    prepare_trans_matmul_weight_desc, require_fractal_nz, validate_avg_pool2d_args,
+    validate_convolution_args, validate_grouped_matmul_v4_args,
     validate_grouped_matmul_weight_nz_args, validate_incre_flash_attention_v4_paged,
     validate_matmul_weight_shape, validate_moe_gating_args, validate_swi_glu_args,
+    validate_upsample_args,
 };
 use crate::arena::{align_up, WEIGHT_ALIGN_BYTES};
 use crate::ffi::abi;
@@ -11,7 +13,7 @@ use crate::ffi::loader::{
     candidate_library_paths, candidate_library_paths_with, discover_cann_roots_with,
     infer_cann_env,
 };
-use crate::runtime::validate_pinned_copy_bounds;
+use crate::runtime::{validate_2d_copy_bounds, validate_pinned_copy_bounds};
 use crate::{
     classify_soc_family, create_mock_buffer_for_test, AclGraph, CannError, CannRuntime,
     CaptureMode, DType, DeviceBuffer, Event, Format, HardwareProfile, HostPinnedBuf,
@@ -1505,4 +1507,72 @@ fn auto_discovery_roots_paths_and_env_inference() {
     assert!(disp.contains("root=/a") && disp.contains("opapi=/a/libopapi.so"));
 
     let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn tier1_2d_copy_and_conv_pool_upsample_validation() {
+    // 2D copy bounds
+    assert!(validate_2d_copy_bounds(0, 0, 0, 0, 0, 4).is_ok());
+    assert!(validate_2d_copy_bounds(0, 0, 0, 0, 16, 0).is_ok());
+    assert!(validate_2d_copy_bounds(2 * 32 + 16, 32, 2 * 24 + 16, 24, 16, 3).is_ok());
+    assert!(matches!(
+        validate_2d_copy_bounds(128, 12, 128, 24, 16, 2),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_2d_copy_bounds(128, 24, 128, 12, 16, 2),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_2d_copy_bounds(79, 32, 128, 24, 16, 3),
+        Err(CannError::OutOfBounds { .. })
+    ));
+    assert!(matches!(
+        validate_2d_copy_bounds(128, usize::MAX, 128, 24, 16, 3),
+        Err(CannError::OutOfBounds { .. })
+    ));
+
+    // Convolution validation
+    let x1d = TensorView::contiguous(create_mock_buffer_for_test(5 * 4), vec![1, 1, 5], DType::F32).unwrap();
+    let w1d = TensorView::contiguous(create_mock_buffer_for_test(3 * 4), vec![1, 1, 3], DType::F32).unwrap();
+    assert!(validate_convolution_args(&x1d, &w1d, &[1], &[0], &[1], &[0], 1).is_ok());
+    assert!(matches!(
+        validate_convolution_args(&x1d, &w1d, &[1, 1], &[0], &[1], &[0], 1),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_convolution_args(&x1d, &w1d, &[0], &[0], &[1], &[0], 1),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_convolution_args(&x1d, &w1d, &[1], &[-1], &[1], &[0], 1),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_convolution_args(&x1d, &w1d, &[1], &[0], &[1], &[0], 0),
+        Err(CannError::InvalidArgument(_))
+    ));
+
+    // AvgPool2d & Upsample validation
+    let x2d = TensorView::contiguous(create_mock_buffer_for_test(16 * 4), vec![1, 1, 4, 4], DType::F32).unwrap();
+    assert!(validate_avg_pool2d_args(&x2d, &[2, 2], &[2, 2], &[0, 0]).is_ok());
+    assert!(validate_avg_pool2d_args(&x2d, &[2, 2], &[], &[0, 0]).is_ok());
+    assert!(matches!(
+        validate_avg_pool2d_args(&x1d, &[2], &[1], &[0]),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_avg_pool2d_args(&x2d, &[0, 2], &[2, 2], &[0, 0]),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(validate_upsample_args(&x1d, 3, &[8], 1, "upsample_nearest_1d").is_ok());
+    assert!(validate_upsample_args(&x2d, 4, &[8, 8], 2, "upsample_nearest_2d").is_ok());
+    assert!(matches!(
+        validate_upsample_args(&x2d, 4, &[0, 8], 2, "upsample_bilinear_2d"),
+        Err(CannError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_upsample_args(&x1d, 4, &[8, 8], 2, "upsample_nearest_2d"),
+        Err(CannError::InvalidShape(_))
+    ));
 }

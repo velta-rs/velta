@@ -196,3 +196,49 @@ All execute functions follow: `(workspace: *mut c_void, workspaceSize: u64, exec
 - Added `pub enum Scalar` (`F32`, `F64`, `F16Bits`, `BF16Bits`, `I8`, `I16`, `I32`, `I64`, `U8`, `U32`, `Bool`) with typed `aclCreateScalar` helper in `ffi/aclnn.rs` (zero new unverified ACLNN operator prototypes).
 - Added `pub struct LoadedLibraries { ascendcl, nnopbase, opapi, cann_root }` and `CannRuntime::loaded_libraries(&self)` backed by zero-`set_env.sh` root/library auto-discovery in `ffi/loader.rs` (excludes `stub/`, populates unset `ASCEND_HOME_PATH` / `ASCEND_OPP_PATH` / `ASCEND_AICPU_PATH`).
 - Added standalone `#[forbid(unsafe_code)]` CLI binary `velta-doctor` (`crates/velta-cann/src/bin/velta-doctor.rs`, zero extra runtime dependencies, `475.4 KiB` ARM64).
+
+## 10. Route C Phase 1B Verified Tier-1 Prototypes (Harvested 910B4 CANN 9.2.1, `2026-12-22`)
+
+Harvested directly from live Ascend 910B4 (`libopapi.so` `2,705` exported `aclnn*` symbols, `/usr/local/Ascend/cann-9.2.1/include/aclnnop/*.h`). Total verified symbols in `SymbolReport::ops`: **`87/87`** (`38` baseline + `49` Tier-1).
+
+### Runtime (`libascendcl.so`)
+- `aclrtMemcpy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, aclrtMemcpyKind kind) -> i32`
+- `aclrtMemcpy2dAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, aclrtMemcpyKind kind, aclrtStream stream) -> i32`
+
+### Absent on 910B4 CANN 9.2.1 (`NO/NO` — NOT Bound)
+- `aclnnInplaceScatterAdd` (use out-of-place `aclnnScatterAdd`)
+- `aclnnInplaceIndexAdd` (use out-of-place `aclnnIndexAdd`)
+- `aclnnMaxPool2d` (pending symbol discovery in later phase)
+
+### Bound Tier-1 ACLNN Prototypes (`49` ops in `libopapi.so`)
+- **Unary `(self, out, wsSize, exec)` (`17`)**: `aclnnLog`, `aclnnSin`, `aclnnCos`, `aclnnAbs`, `aclnnNeg`, `aclnnReciprocal`, `aclnnSqrt`, `aclnnGelu`, `aclnnErf`, `aclnnRelu`, `aclnnTanh`, `aclnnFloor`, `aclnnCeil`, `aclnnRound`, `aclnnSign`, `aclnnMin`, `aclnnMax`.
+- **Binary / Cmp `(self, other, out, wsSize, exec)` (`8`)**: `aclnnMaximum`, `aclnnMinimum`, `aclnnEqTensor`, `aclnnNeTensor`, `aclnnLeTensor`, `aclnnGeTensor`, `aclnnLtTensor`, `aclnnGtTensor`.
+- **Reductions (`6`)**:
+  - `aclnnReduceSumGetWorkspaceSize(self, dims: aclIntArray*, keepDims: bool, dtype: aclDataType, out, wsSize, exec)`
+  - `aclnnAminGetWorkspaceSize(self, dim: aclIntArray*, keepDim: bool, out, wsSize, exec)`
+  - `aclnnAmaxGetWorkspaceSize(self, dim: aclIntArray*, keepDim: bool, out, wsSize, exec)`
+  - `aclnnMinDimGetWorkspaceSize(self, dim: i64, keepdim: bool, out, indices, wsSize, exec)`
+  - `aclnnMaxDimGetWorkspaceSize(self, dim: i64, keepdim: bool, out, indices, wsSize, exec)`
+  - `aclnnArgMinGetWorkspaceSize(self, dim: i64, keepdim: bool, out, wsSize, exec)`
+- **Condition / Scalar / Fill (`5`)**:
+  - `aclnnSWhereGetWorkspaceSize(condition, self, other, out, wsSize, exec)`
+  - `aclnnAddsGetWorkspaceSize(self, other: aclScalar*, alpha: aclScalar*, out, wsSize, exec)`
+  - `aclnnPowTensorScalarGetWorkspaceSize(self, exponent: aclScalar*, out, wsSize, exec)`
+  - `aclnnEluGetWorkspaceSize(self, alpha: aclScalar*, scale: aclScalar*, inputScale: aclScalar*, out, wsSize, exec)`
+  - `aclnnInplaceFillScalarGetWorkspaceSize(selfRef, value: aclScalar*, wsSize, exec)`
+- **Indexing / Scatter (`6`)**:
+  - `aclnnIndexSelectGetWorkspaceSize(self, dim: i64, index, out, wsSize, exec)`
+  - `aclnnGatherGetWorkspaceSize(self, dim: i64, index, out, wsSize, exec)`
+  - `aclnnInplaceScatterGetWorkspaceSize(selfRef, dim: i64, index, src, reduce: i64, wsSize, exec)`
+  - `aclnnScatterGetWorkspaceSize(self, dim: i64, index, src, reduce: i64, out, wsSize, exec)`
+  - `aclnnScatterAddGetWorkspaceSize(self, dim: i64, index, src, out, wsSize, exec)`
+  - `aclnnIndexAddGetWorkspaceSize(self, dim: i64, index, source, alpha: aclScalar*, out, wsSize, exec)`
+- **Conv / Pool / Upsample (`5`)**:
+  - `aclnnConvolutionGetWorkspaceSize(input, weight, biasOpt, stride, padding, dilation, transposed: bool, outputPadding, groups: i64, output, cubeMathType: i8, wsSize, exec)`
+  - `aclnnAvgPool2dGetWorkspaceSize(self, kernelSize, strides, paddings, ceilMode: bool, countIncludePad: bool, divisorOverride: i64, cubeMathType: i8, out, wsSize, exec)`
+  - `aclnnUpsampleNearest1dGetWorkspaceSize(self, outputSize, out, wsSize, exec)`
+  - `aclnnUpsampleNearest2dGetWorkspaceSize(self, outputSize, out, wsSize, exec)`
+  - `aclnnUpsampleBilinear2dGetWorkspaceSize(self, outputSize, alignCorners: bool, scalesH: f64, scalesW: f64, out, wsSize, exec)`
+- **RNG (`2` — note parameter type difference)**:
+  - `aclnnInplaceUniformGetWorkspaceSize(selfRef, from: f64, to: f64, seed: u64, offset: u64, wsSize, exec)`
+  - `aclnnInplaceNormalGetWorkspaceSize(selfRef, mean: f32, std: f32, seed: i64, offset: i64, wsSize, exec)`

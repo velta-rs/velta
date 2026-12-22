@@ -411,6 +411,48 @@ impl DeviceContext {
         check_status("aclrtMemcpyAsync", ret)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn d2d_2d_async(
+        &self,
+        dst: &RawDeviceSlab,
+        dst_offset: usize,
+        dst_pitch: usize,
+        src: &RawDeviceSlab,
+        src_offset: usize,
+        src_pitch: usize,
+        width: usize,
+        height: usize,
+        stream: &RawStream,
+    ) -> CannResult<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let f = self
+            .libs
+            .runtime
+            .aclrt_memcpy_2d_async
+            .ok_or(CannError::MissingSymbol {
+                lib: "libascendcl.so",
+                symbol: "aclrtMemcpy2dAsync",
+            })?;
+        let dst_ptr = dst.device_ptr_at(dst_offset, "aclrtMemcpy2dAsync")?;
+        let src_ptr = src.device_ptr_at(src_offset, "aclrtMemcpy2dAsync")?;
+        // SAFETY: Both buffers, pitches, width, and height are bounds-validated by caller.
+        let ret = unsafe {
+            f(
+                dst_ptr,
+                dst_pitch,
+                src_ptr.cast_const(),
+                src_pitch,
+                width,
+                height,
+                abi::ACL_MEMCPY_DEVICE_TO_DEVICE,
+                stream.as_raw(),
+            )
+        };
+        check_status("aclrtMemcpy2dAsync", ret)
+    }
+
     pub(crate) fn memset_zero_async(
         &self,
         dst: &RawDeviceSlab,

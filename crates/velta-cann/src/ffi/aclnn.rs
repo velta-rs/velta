@@ -9,7 +9,7 @@ use crate::error::{CannError, CannResult};
 use crate::ffi::abi::{self, AclnnExecFn};
 use crate::ffi::handles::{check_status, DeviceContext, RawDeviceSlab, RawStream};
 use crate::ffi::loader::{AclnnOpPair, CannLibraries};
-use crate::runtime::Scalar;
+use crate::runtime::{DType, Scalar};
 
 const LIB_OPAPI: &str = "libopapi.so";
 
@@ -1927,6 +1927,957 @@ pub(crate) fn grouped_matmul_weight_nz(
                 ws_sz,
                 exec,
             )
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1B Verified Tier-1 ACLNN Dispatchers (49 ops)
+// ---------------------------------------------------------------------------
+
+macro_rules! impl_tier1_unary {
+    ($fn_name:ident, $field:ident, $ws_api:literal, $exec_api:literal) => {
+        pub(crate) fn $fn_name(
+            ctx: &DeviceContext,
+            x: &TensorDesc<'_>,
+            out: &TensorDesc<'_>,
+            ws: &mut WorkspaceArena,
+            stream: &RawStream,
+        ) -> CannResult<()> {
+            unary_op(ctx, ctx.libs().aclnn.$field, $ws_api, $exec_api, x, out, ws, stream)
+        }
+    };
+}
+
+impl_tier1_unary!(log, log, "aclnnLogGetWorkspaceSize", "aclnnLog");
+impl_tier1_unary!(sin, sin, "aclnnSinGetWorkspaceSize", "aclnnSin");
+impl_tier1_unary!(cos, cos, "aclnnCosGetWorkspaceSize", "aclnnCos");
+impl_tier1_unary!(abs, abs, "aclnnAbsGetWorkspaceSize", "aclnnAbs");
+impl_tier1_unary!(neg, neg, "aclnnNegGetWorkspaceSize", "aclnnNeg");
+impl_tier1_unary!(reciprocal, reciprocal, "aclnnReciprocalGetWorkspaceSize", "aclnnReciprocal");
+impl_tier1_unary!(sqrt, sqrt, "aclnnSqrtGetWorkspaceSize", "aclnnSqrt");
+impl_tier1_unary!(gelu, gelu, "aclnnGeluGetWorkspaceSize", "aclnnGelu");
+impl_tier1_unary!(erf, erf, "aclnnErfGetWorkspaceSize", "aclnnErf");
+impl_tier1_unary!(relu, relu, "aclnnReluGetWorkspaceSize", "aclnnRelu");
+impl_tier1_unary!(tanh, tanh, "aclnnTanhGetWorkspaceSize", "aclnnTanh");
+impl_tier1_unary!(floor, floor, "aclnnFloorGetWorkspaceSize", "aclnnFloor");
+impl_tier1_unary!(ceil, ceil, "aclnnCeilGetWorkspaceSize", "aclnnCeil");
+impl_tier1_unary!(round, round, "aclnnRoundGetWorkspaceSize", "aclnnRound");
+impl_tier1_unary!(sign, sign, "aclnnSignGetWorkspaceSize", "aclnnSign");
+impl_tier1_unary!(min_all, min_all, "aclnnMinGetWorkspaceSize", "aclnnMin");
+impl_tier1_unary!(max_all, max_all, "aclnnMaxGetWorkspaceSize", "aclnnMax");
+
+macro_rules! impl_tier1_binary {
+    ($fn_name:ident, $field:ident, $ws_api:literal, $exec_api:literal) => {
+        pub(crate) fn $fn_name(
+            ctx: &DeviceContext,
+            a: &TensorDesc<'_>,
+            b: &TensorDesc<'_>,
+            out: &TensorDesc<'_>,
+            ws: &mut WorkspaceArena,
+            stream: &RawStream,
+        ) -> CannResult<()> {
+            binary_op(ctx, ctx.libs().aclnn.$field, $ws_api, $exec_api, a, b, out, ws, stream)
+        }
+    };
+}
+
+impl_tier1_binary!(maximum, maximum, "aclnnMaximumGetWorkspaceSize", "aclnnMaximum");
+impl_tier1_binary!(minimum, minimum, "aclnnMinimumGetWorkspaceSize", "aclnnMinimum");
+impl_tier1_binary!(eq_tensor, eq_tensor, "aclnnEqTensorGetWorkspaceSize", "aclnnEqTensor");
+impl_tier1_binary!(ne_tensor, ne_tensor, "aclnnNeTensorGetWorkspaceSize", "aclnnNeTensor");
+impl_tier1_binary!(le_tensor, le_tensor, "aclnnLeTensorGetWorkspaceSize", "aclnnLeTensor");
+impl_tier1_binary!(ge_tensor, ge_tensor, "aclnnGeTensorGetWorkspaceSize", "aclnnGeTensor");
+impl_tier1_binary!(lt_tensor, lt_tensor, "aclnnLtTensorGetWorkspaceSize", "aclnnLtTensor");
+impl_tier1_binary!(gt_tensor, gt_tensor, "aclnnGtTensorGetWorkspaceSize", "aclnnGtTensor");
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reduce_sum(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dims: &[i64],
+    keep_dims: bool,
+    dtype: DType,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.reduce_sum, "aclnnReduceSum")?;
+    let tx = create_tensor(libs, x, "aclnnReduceSum")?;
+    let tdims = create_int_array(libs, dims)?;
+    let tout = create_tensor(libs, out, "aclnnReduceSum")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnReduceSumGetWorkspaceSize",
+        "aclnnReduceSum",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                tdims.as_const_ptr(),
+                keep_dims,
+                dtype.to_acl(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn amin_amax_op(
+    ctx: &DeviceContext,
+    pair: Option<AclnnOpPair<abi::AclnnAminAmaxWsFn>>,
+    ws_api: &'static str,
+    exec_api: &'static str,
+    x: &TensorDesc<'_>,
+    dims: &[i64],
+    keep_dim: bool,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(pair, exec_api)?;
+    let tx = create_tensor(libs, x, exec_api)?;
+    let tdims = create_int_array(libs, dims)?;
+    let tout = create_tensor(libs, out, exec_api)?;
+    execute_two_stage(libs, ws, stream, ws_api, exec_api, op.exec, |ws_sz, exec| unsafe {
+        (op.get_ws)(
+            tx.as_const_ptr(),
+            tdims.as_const_ptr(),
+            keep_dim,
+            tout.as_mut_ptr(),
+            ws_sz,
+            exec,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn amin(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dims: &[i64],
+    keep_dim: bool,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    amin_amax_op(
+        ctx,
+        ctx.libs().aclnn.amin,
+        "aclnnAminGetWorkspaceSize",
+        "aclnnAmin",
+        x,
+        dims,
+        keep_dim,
+        out,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn amax(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dims: &[i64],
+    keep_dim: bool,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    amin_amax_op(
+        ctx,
+        ctx.libs().aclnn.amax,
+        "aclnnAmaxGetWorkspaceSize",
+        "aclnnAmax",
+        x,
+        dims,
+        keep_dim,
+        out,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn min_max_dim_op(
+    ctx: &DeviceContext,
+    pair: Option<AclnnOpPair<abi::AclnnMinMaxDimWsFn>>,
+    ws_api: &'static str,
+    exec_api: &'static str,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    keepdim: bool,
+    out: &TensorDesc<'_>,
+    indices: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(pair, exec_api)?;
+    let tx = create_tensor(libs, x, exec_api)?;
+    let tout = create_tensor(libs, out, exec_api)?;
+    let tidx = create_tensor(libs, indices, exec_api)?;
+    execute_two_stage(libs, ws, stream, ws_api, exec_api, op.exec, |ws_sz, exec| unsafe {
+        (op.get_ws)(
+            tx.as_const_ptr(),
+            dim,
+            keepdim,
+            tout.as_mut_ptr(),
+            tidx.as_mut_ptr(),
+            ws_sz,
+            exec,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn min_dim(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    keepdim: bool,
+    out: &TensorDesc<'_>,
+    indices: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    min_max_dim_op(
+        ctx,
+        ctx.libs().aclnn.min_dim,
+        "aclnnMinDimGetWorkspaceSize",
+        "aclnnMinDim",
+        x,
+        dim,
+        keepdim,
+        out,
+        indices,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn max_dim(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    keepdim: bool,
+    out: &TensorDesc<'_>,
+    indices: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    min_max_dim_op(
+        ctx,
+        ctx.libs().aclnn.max_dim,
+        "aclnnMaxDimGetWorkspaceSize",
+        "aclnnMaxDim",
+        x,
+        dim,
+        keepdim,
+        out,
+        indices,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn argmin(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    keepdim: bool,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.argmin, "aclnnArgMin")?;
+    let tx = create_tensor(libs, x, "aclnnArgMin")?;
+    let tout = create_tensor(libs, out, "aclnnArgMin")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnArgMinGetWorkspaceSize",
+        "aclnnArgMin",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(tx.as_const_ptr(), dim, keepdim, tout.as_mut_ptr(), ws_sz, exec)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn s_where(
+    ctx: &DeviceContext,
+    condition: &TensorDesc<'_>,
+    x: &TensorDesc<'_>,
+    other: &TensorDesc<'_>,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.s_where, "aclnnSWhere")?;
+    let tcond = create_tensor(libs, condition, "aclnnSWhere")?;
+    let tx = create_tensor(libs, x, "aclnnSWhere")?;
+    let tother = create_tensor(libs, other, "aclnnSWhere")?;
+    let tout = create_tensor(libs, out, "aclnnSWhere")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnSWhereGetWorkspaceSize",
+        "aclnnSWhere",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tcond.as_const_ptr(),
+                tx.as_const_ptr(),
+                tother.as_const_ptr(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adds(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    other: Scalar,
+    alpha: Scalar,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.adds, "aclnnAdds")?;
+    let tx = create_tensor(libs, x, "aclnnAdds")?;
+    let tother = create_scalar(libs, other)?;
+    let talpha = create_scalar(libs, alpha)?;
+    let tout = create_tensor(libs, out, "aclnnAdds")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnAddsGetWorkspaceSize",
+        "aclnnAdds",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                tother.as_const_ptr(),
+                talpha.as_const_ptr(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+pub(crate) fn pow_tensor_scalar(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    exponent: Scalar,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.pow_tensor_scalar, "aclnnPowTensorScalar")?;
+    let tx = create_tensor(libs, x, "aclnnPowTensorScalar")?;
+    let texp = create_scalar(libs, exponent)?;
+    let tout = create_tensor(libs, out, "aclnnPowTensorScalar")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnPowTensorScalarGetWorkspaceSize",
+        "aclnnPowTensorScalar",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                texp.as_const_ptr(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn elu(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    alpha: Scalar,
+    scale: Scalar,
+    input_scale: Scalar,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.elu, "aclnnElu")?;
+    let tx = create_tensor(libs, x, "aclnnElu")?;
+    let talpha = create_scalar(libs, alpha)?;
+    let tscale = create_scalar(libs, scale)?;
+    let tiscale = create_scalar(libs, input_scale)?;
+    let tout = create_tensor(libs, out, "aclnnElu")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnEluGetWorkspaceSize",
+        "aclnnElu",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                talpha.as_const_ptr(),
+                tscale.as_const_ptr(),
+                tiscale.as_const_ptr(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+pub(crate) fn inplace_fill_scalar(
+    ctx: &DeviceContext,
+    self_ref: &TensorDesc<'_>,
+    value: Scalar,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.inplace_fill_scalar, "aclnnInplaceFillScalar")?;
+    let tref = create_tensor(libs, self_ref, "aclnnInplaceFillScalar")?;
+    let tval = create_scalar(libs, value)?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnInplaceFillScalarGetWorkspaceSize",
+        "aclnnInplaceFillScalar",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(tref.as_mut_ptr(), tval.as_const_ptr(), ws_sz, exec)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_dim_op(
+    ctx: &DeviceContext,
+    pair: Option<AclnnOpPair<abi::AclnnIndexDimWsFn>>,
+    ws_api: &'static str,
+    exec_api: &'static str,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(pair, exec_api)?;
+    let tx = create_tensor(libs, x, exec_api)?;
+    let tidx = create_tensor(libs, index, exec_api)?;
+    let tout = create_tensor(libs, out, exec_api)?;
+    execute_two_stage(libs, ws, stream, ws_api, exec_api, op.exec, |ws_sz, exec| unsafe {
+        (op.get_ws)(
+            tx.as_const_ptr(),
+            dim,
+            tidx.as_const_ptr(),
+            tout.as_mut_ptr(),
+            ws_sz,
+            exec,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_select(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    index_dim_op(
+        ctx,
+        ctx.libs().aclnn.index_select,
+        "aclnnIndexSelectGetWorkspaceSize",
+        "aclnnIndexSelect",
+        x,
+        dim,
+        index,
+        out,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    index_dim_op(
+        ctx,
+        ctx.libs().aclnn.gather,
+        "aclnnGatherGetWorkspaceSize",
+        "aclnnGather",
+        x,
+        dim,
+        index,
+        out,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inplace_scatter(
+    ctx: &DeviceContext,
+    self_ref: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    src: &TensorDesc<'_>,
+    reduce: i64,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.inplace_scatter, "aclnnInplaceScatter")?;
+    let tref = create_tensor(libs, self_ref, "aclnnInplaceScatter")?;
+    let tidx = create_tensor(libs, index, "aclnnInplaceScatter")?;
+    let tsrc = create_tensor(libs, src, "aclnnInplaceScatter")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnInplaceScatterGetWorkspaceSize",
+        "aclnnInplaceScatter",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tref.as_mut_ptr(),
+                dim,
+                tidx.as_const_ptr(),
+                tsrc.as_const_ptr(),
+                reduce,
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scatter(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    src: &TensorDesc<'_>,
+    reduce: i64,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.scatter, "aclnnScatter")?;
+    let tx = create_tensor(libs, x, "aclnnScatter")?;
+    let tidx = create_tensor(libs, index, "aclnnScatter")?;
+    let tsrc = create_tensor(libs, src, "aclnnScatter")?;
+    let tout = create_tensor(libs, out, "aclnnScatter")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnScatterGetWorkspaceSize",
+        "aclnnScatter",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                dim,
+                tidx.as_const_ptr(),
+                tsrc.as_const_ptr(),
+                reduce,
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scatter_add(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    src: &TensorDesc<'_>,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.scatter_add, "aclnnScatterAdd")?;
+    let tx = create_tensor(libs, x, "aclnnScatterAdd")?;
+    let tidx = create_tensor(libs, index, "aclnnScatterAdd")?;
+    let tsrc = create_tensor(libs, src, "aclnnScatterAdd")?;
+    let tout = create_tensor(libs, out, "aclnnScatterAdd")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnScatterAddGetWorkspaceSize",
+        "aclnnScatterAdd",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                dim,
+                tidx.as_const_ptr(),
+                tsrc.as_const_ptr(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_add(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    dim: i64,
+    index: &TensorDesc<'_>,
+    source: &TensorDesc<'_>,
+    alpha: Scalar,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.index_add, "aclnnIndexAdd")?;
+    let tx = create_tensor(libs, x, "aclnnIndexAdd")?;
+    let tidx = create_tensor(libs, index, "aclnnIndexAdd")?;
+    let tsrc = create_tensor(libs, source, "aclnnIndexAdd")?;
+    let talpha = create_scalar(libs, alpha)?;
+    let tout = create_tensor(libs, out, "aclnnIndexAdd")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnIndexAddGetWorkspaceSize",
+        "aclnnIndexAdd",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                dim,
+                tidx.as_const_ptr(),
+                tsrc.as_const_ptr(),
+                talpha.as_const_ptr(),
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convolution(
+    ctx: &DeviceContext,
+    input: &TensorDesc<'_>,
+    weight: &TensorDesc<'_>,
+    bias: Option<&TensorDesc<'_>>,
+    stride: &[i64],
+    padding: &[i64],
+    dilation: &[i64],
+    transposed: bool,
+    output_padding: &[i64],
+    groups: i64,
+    output: &TensorDesc<'_>,
+    cube_math_type: i8,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.convolution, "aclnnConvolution")?;
+    let tin = create_tensor(libs, input, "aclnnConvolution")?;
+    let tw = create_tensor(libs, weight, "aclnnConvolution")?;
+    let tbias = create_opt_tensor(libs, bias, "aclnnConvolution")?;
+    let tstride = create_int_array(libs, stride)?;
+    let tpad = create_int_array(libs, padding)?;
+    let tdil = create_int_array(libs, dilation)?;
+    let topad = create_int_array(libs, output_padding)?;
+    let tout = create_tensor(libs, output, "aclnnConvolution")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnConvolutionGetWorkspaceSize",
+        "aclnnConvolution",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tin.as_const_ptr(),
+                tw.as_const_ptr(),
+                opt_tensor_ptr(&tbias),
+                tstride.as_const_ptr(),
+                tpad.as_const_ptr(),
+                tdil.as_const_ptr(),
+                transposed,
+                topad.as_const_ptr(),
+                groups,
+                tout.as_mut_ptr(),
+                cube_math_type,
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn avg_pool2d(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    kernel_size: &[i64],
+    strides: &[i64],
+    paddings: &[i64],
+    ceil_mode: bool,
+    count_include_pad: bool,
+    divisor_override: i64,
+    cube_math_type: i8,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.avg_pool2d, "aclnnAvgPool2d")?;
+    let tx = create_tensor(libs, x, "aclnnAvgPool2d")?;
+    let tk = create_int_array(libs, kernel_size)?;
+    let ts = create_int_array(libs, strides)?;
+    let tp = create_int_array(libs, paddings)?;
+    let tout = create_tensor(libs, out, "aclnnAvgPool2d")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnAvgPool2dGetWorkspaceSize",
+        "aclnnAvgPool2d",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                tk.as_const_ptr(),
+                ts.as_const_ptr(),
+                tp.as_const_ptr(),
+                ceil_mode,
+                count_include_pad,
+                divisor_override,
+                cube_math_type,
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsample_nearest_op(
+    ctx: &DeviceContext,
+    pair: Option<AclnnOpPair<abi::AclnnUpsampleNearestWsFn>>,
+    ws_api: &'static str,
+    exec_api: &'static str,
+    x: &TensorDesc<'_>,
+    output_size: &[i64],
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(pair, exec_api)?;
+    let tx = create_tensor(libs, x, exec_api)?;
+    let tosz = create_int_array(libs, output_size)?;
+    let tout = create_tensor(libs, out, exec_api)?;
+    execute_two_stage(libs, ws, stream, ws_api, exec_api, op.exec, |ws_sz, exec| unsafe {
+        (op.get_ws)(
+            tx.as_const_ptr(),
+            tosz.as_const_ptr(),
+            tout.as_mut_ptr(),
+            ws_sz,
+            exec,
+        )
+    })
+}
+
+pub(crate) fn upsample_nearest_1d(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    output_size: &[i64],
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    upsample_nearest_op(
+        ctx,
+        ctx.libs().aclnn.upsample_nearest_1d,
+        "aclnnUpsampleNearest1dGetWorkspaceSize",
+        "aclnnUpsampleNearest1d",
+        x,
+        output_size,
+        out,
+        ws,
+        stream,
+    )
+}
+
+pub(crate) fn upsample_nearest_2d(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    output_size: &[i64],
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    upsample_nearest_op(
+        ctx,
+        ctx.libs().aclnn.upsample_nearest_2d,
+        "aclnnUpsampleNearest2dGetWorkspaceSize",
+        "aclnnUpsampleNearest2d",
+        x,
+        output_size,
+        out,
+        ws,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsample_bilinear_2d(
+    ctx: &DeviceContext,
+    x: &TensorDesc<'_>,
+    output_size: &[i64],
+    align_corners: bool,
+    scales_h: f64,
+    scales_w: f64,
+    out: &TensorDesc<'_>,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.upsample_bilinear_2d, "aclnnUpsampleBilinear2d")?;
+    let tx = create_tensor(libs, x, "aclnnUpsampleBilinear2d")?;
+    let tosz = create_int_array(libs, output_size)?;
+    let tout = create_tensor(libs, out, "aclnnUpsampleBilinear2d")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnUpsampleBilinear2dGetWorkspaceSize",
+        "aclnnUpsampleBilinear2d",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(
+                tx.as_const_ptr(),
+                tosz.as_const_ptr(),
+                align_corners,
+                scales_h,
+                scales_w,
+                tout.as_mut_ptr(),
+                ws_sz,
+                exec,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inplace_uniform(
+    ctx: &DeviceContext,
+    self_ref: &TensorDesc<'_>,
+    from: f64,
+    to: f64,
+    seed: u64,
+    offset: u64,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.inplace_uniform, "aclnnInplaceUniform")?;
+    let tref = create_tensor(libs, self_ref, "aclnnInplaceUniform")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnInplaceUniformGetWorkspaceSize",
+        "aclnnInplaceUniform",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(tref.as_const_ptr(), from, to, seed, offset, ws_sz, exec)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inplace_normal(
+    ctx: &DeviceContext,
+    self_ref: &TensorDesc<'_>,
+    mean: f32,
+    std: f32,
+    seed: i64,
+    offset: i64,
+    ws: &mut WorkspaceArena,
+    stream: &RawStream,
+) -> CannResult<()> {
+    let libs = ctx.libs();
+    let op = require_op(libs.aclnn.inplace_normal, "aclnnInplaceNormal")?;
+    let tref = create_tensor(libs, self_ref, "aclnnInplaceNormal")?;
+    execute_two_stage(
+        libs,
+        ws,
+        stream,
+        "aclnnInplaceNormalGetWorkspaceSize",
+        "aclnnInplaceNormal",
+        op.exec,
+        |ws_sz, exec| unsafe {
+            (op.get_ws)(tref.as_const_ptr(), mean, std, seed, offset, ws_sz, exec)
         },
     )
 }

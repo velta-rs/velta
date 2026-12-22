@@ -835,6 +835,51 @@ impl CannRuntime {
         )
     }
 
+    /// Asynchronously copies a 2D pitched region from `src` to `dst` on `stream`
+    /// (`aclrtMemcpy2dAsync`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn d2d_2d_async(
+        &self,
+        dst: &DeviceBuffer,
+        dst_pitch: usize,
+        src: &DeviceBuffer,
+        src_pitch: usize,
+        width: usize,
+        height: usize,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_2d_copy_bounds(dst.byte_len(), dst_pitch, src.byte_len(), src_pitch, width, height)?;
+        if !dst.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "d2d_2d_async: dst DeviceBuffer does not belong to this CannRuntime".into(),
+            ));
+        }
+        if !src.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "d2d_2d_async: src DeviceBuffer does not belong to this CannRuntime".into(),
+            ));
+        }
+        if !stream.same_context(&self.ctx) {
+            return Err(CannError::InvalidArgument(
+                "d2d_2d_async: stream does not belong to this CannRuntime".into(),
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.ctx.d2d_2d_async(
+            dst.slab(),
+            dst.byte_offset(),
+            dst_pitch,
+            src.slab(),
+            src.byte_offset(),
+            src_pitch,
+            width,
+            height,
+            stream.raw(),
+        )
+    }
+
     /// Asynchronously zeroes all bytes of `dst` on `stream`.
     pub fn memset_zero_async(&self, dst: &DeviceBuffer, stream: &Stream) -> CannResult<()> {
         self.ctx
@@ -906,6 +951,61 @@ pub(crate) fn validate_pinned_copy_bounds(
         return Err(CannError::OutOfBounds {
             offset: src_offset,
             len: byte_len,
+            capacity: src_len,
+        });
+    }
+    Ok(())
+}
+
+/// Validates pitch and extent bounds for 2D asynchronous device-to-device memory copies.
+pub(crate) fn validate_2d_copy_bounds(
+    dst_len: usize,
+    dst_pitch: usize,
+    src_len: usize,
+    src_pitch: usize,
+    width: usize,
+    height: usize,
+) -> CannResult<()> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    if width > dst_pitch {
+        return Err(CannError::InvalidArgument(format!(
+            "d2d_2d_async width {width} exceeds dst_pitch {dst_pitch}"
+        )));
+    }
+    if width > src_pitch {
+        return Err(CannError::InvalidArgument(format!(
+            "d2d_2d_async width {width} exceeds src_pitch {src_pitch}"
+        )));
+    }
+    let dst_needed = (height - 1)
+        .checked_mul(dst_pitch)
+        .and_then(|v| v.checked_add(width))
+        .ok_or(CannError::OutOfBounds {
+            offset: 0,
+            len: usize::MAX,
+            capacity: dst_len,
+        })?;
+    if dst_needed > dst_len {
+        return Err(CannError::OutOfBounds {
+            offset: 0,
+            len: dst_needed,
+            capacity: dst_len,
+        });
+    }
+    let src_needed = (height - 1)
+        .checked_mul(src_pitch)
+        .and_then(|v| v.checked_add(width))
+        .ok_or(CannError::OutOfBounds {
+            offset: 0,
+            len: usize::MAX,
+            capacity: src_len,
+        })?;
+    if src_needed > src_len {
+        return Err(CannError::OutOfBounds {
+            offset: 0,
+            len: src_needed,
             capacity: src_len,
         });
     }

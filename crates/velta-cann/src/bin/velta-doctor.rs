@@ -4,7 +4,10 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use velta_cann::{CannRuntime, DType, HardwareProfile, LoadedLibraries, SymbolReport, TensorView, WorkspaceArena};
+use velta_cann::{
+    CannRuntime, DType, HardwareProfile, LoadedLibraries, Scalar, SymbolReport, TensorView,
+    WorkspaceArena,
+};
 
 const HELP_TEXT: &str = "\
 velta-doctor — Standalone Huawei Ascend CANN runtime diagnostics
@@ -16,6 +19,7 @@ Options:
   --device <id>       Ascend NPU device index (default: 0)
   --probe-950         Print Ascend 950PR optional symbol & MXFP4 readiness probes
   --mxfp4             Run native MXFP4 (F4E2M1 + F8E8M0 g=32) probe
+  --selftest-tier1    Run live accuracy checks for all 49 Tier-1 ops + d2d_2d_async
   --json              Emit machine-readable JSON output
   --skip-selftest     Skip BF16 aclnnMm numerical self-test
   -h, --help          Show this help message
@@ -27,6 +31,7 @@ struct CliOptions {
     device: i32,
     probe_950: bool,
     mxfp4: bool,
+    selftest_tier1: bool,
     json: bool,
     skip_selftest: bool,
     show_help: bool,
@@ -57,6 +62,7 @@ where
             }
             "--probe-950" => opts.probe_950 = true,
             "--mxfp4" => opts.mxfp4 = true,
+            "--selftest-tier1" => opts.selftest_tier1 = true,
             "--json" => opts.json = true,
             "--skip-selftest" => opts.skip_selftest = true,
             "-h" | "--help" => {
@@ -307,6 +313,461 @@ fn format_json_init_error(device: i32, err: &str) -> String {
     )
 }
 
+struct Tier1Report {
+    passed: usize,
+    total: usize,
+    failed: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl Tier1Report {
+    fn new() -> Self {
+        Self {
+            passed: 0,
+            total: 0,
+            failed: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, name: &str, res: Result<Option<String>, String>) {
+        self.total += 1;
+        match res {
+            Ok(note) => {
+                self.passed += 1;
+                if let Some(n) = note {
+                    self.notes.push(format!("{name}: {n}"));
+                }
+            }
+            Err(err) => {
+                self.failed.push(format!("{name}: {err}"));
+            }
+        }
+    }
+}
+
+fn erf_f64(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 approximation (|err| <= 1.5e-7).
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let a = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * a);
+    let y = 1.0
+        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
+            + 0.254_829_592)
+            * t
+            * (-a * a).exp();
+    sign * y
+}
+
+fn up_bytes(rt: &CannRuntime, shape: Vec<i64>, dtype: DType, bytes: &[u8]) -> Result<TensorView, String> {
+    let buf = rt.alloc_device(bytes.len()).map_err(|e| e.to_string())?;
+    rt.h2d(&buf, bytes).map_err(|e| e.to_string())?;
+    TensorView::contiguous(buf, shape, dtype).map_err(|e| e.to_string())
+}
+
+fn up_f32(rt: &CannRuntime, shape: Vec<i64>, vals: &[f32]) -> Result<TensorView, String> {
+    let mut b = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    up_bytes(rt, shape, DType::F32, &b)
+}
+
+fn up_i64(rt: &CannRuntime, shape: Vec<i64>, vals: &[i64]) -> Result<TensorView, String> {
+    let mut b = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    up_bytes(rt, shape, DType::I64, &b)
+}
+
+fn up_u8(rt: &CannRuntime, shape: Vec<i64>, dtype: DType, vals: &[u8]) -> Result<TensorView, String> {
+    up_bytes(rt, shape, dtype, vals)
+}
+
+fn alloc_view(rt: &CannRuntime, shape: Vec<i64>, dtype: DType) -> Result<TensorView, String> {
+    let elems: usize = shape.iter().map(|&d| d as usize).product();
+    let buf = rt.alloc_device(dtype.byte_len(elems)).map_err(|e| e.to_string())?;
+    TensorView::contiguous(buf, shape, dtype).map_err(|e| e.to_string())
+}
+
+fn dl_f32(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<f32>, String> {
+    rt.default_stream().synchronize().map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; tv.buf.byte_len()];
+    rt.d2h(&mut b, &tv.buf).map_err(|e| e.to_string())?;
+    Ok(b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
+}
+
+fn dl_i64(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<i64>, String> {
+    rt.default_stream().synchronize().map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; tv.buf.byte_len()];
+    rt.d2h(&mut b, &tv.buf).map_err(|e| e.to_string())?;
+    Ok(b.as_chunks::<8>().0.iter().map(|&c| i64::from_le_bytes(c)).collect())
+}
+
+fn dl_u32(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<u32>, String> {
+    rt.default_stream().synchronize().map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; tv.buf.byte_len()];
+    rt.d2h(&mut b, &tv.buf).map_err(|e| e.to_string())?;
+    Ok(b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
+}
+
+fn dl_u8(rt: &CannRuntime, tv: &TensorView) -> Result<Vec<u8>, String> {
+    rt.default_stream().synchronize().map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; tv.buf.byte_len()];
+    rt.d2h(&mut b, &tv.buf).map_err(|e| e.to_string())?;
+    Ok(b)
+}
+
+fn verify_f32(got: &[f32], expected: &[f32]) -> Result<(), String> {
+    if got.len() != expected.len() {
+        return Err(format!("len mismatch {} vs {}", got.len(), expected.len()));
+    }
+    let err = max_abs_err(got, expected);
+    let cos = if expected.iter().all(|&v| v == 0.0) && err <= 1e-4 {
+        1.0
+    } else {
+        cosine_similarity(got, expected)
+    };
+    if err.is_finite() && err <= 1e-3 && cos.is_finite() && cos >= 0.9995 {
+        Ok(())
+    } else {
+        Err(format!("max_err={err:.6} cosine={cos:.6}"))
+    }
+}
+
+fn run_tier1_selftest(rt: &CannRuntime, ws: &mut WorkspaceArena) -> Tier1Report {
+    let mut rep = Tier1Report::new();
+    let s = rt.default_stream();
+    let ops = rt.ops();
+
+    // 1. Unary ops (17)
+    let x_gen: Vec<f32> = vec![-2.3, -1.7, -0.2, 0.3, 1.2, 2.8, 3.1, 4.6];
+    let x_pos: Vec<f32> = vec![0.5, 1.0, 2.0, 4.0];
+    macro_rules! check_unary {
+        ($name:literal, $inp:expr, $f:expr, $call:ident) => {
+            rep.record($name, (|| {
+                let x = up_f32(rt, vec![$inp.len() as i64], &$inp)?;
+                let out = alloc_view(rt, vec![$inp.len() as i64], DType::F32)?;
+                ops.$call(&x, &out, ws, s).map_err(|e| e.to_string())?;
+                let got = dl_f32(rt, &out)?;
+                let exp: Vec<f32> = $inp.iter().map(|&v| ($f)(v as f64) as f32).collect();
+                verify_f32(&got, &exp).map(|()| None)
+            })());
+        };
+    }
+    check_unary!("log", x_pos, |v: f64| v.ln(), log);
+    check_unary!("sin", x_gen, |v: f64| v.sin(), sin);
+    check_unary!("cos", x_gen, |v: f64| v.cos(), cos);
+    check_unary!("abs", x_gen, |v: f64| v.abs(), abs);
+    check_unary!("neg", x_gen, |v: f64| -v, neg);
+    check_unary!("reciprocal", x_pos, |v: f64| 1.0 / v, reciprocal);
+    check_unary!("sqrt", x_pos, |v: f64| v.sqrt(), sqrt);
+    check_unary!("erf", x_gen, erf_f64, erf);
+    check_unary!("relu", x_gen, |v: f64| v.max(0.0), relu);
+    check_unary!("tanh", x_gen, |v: f64| v.tanh(), tanh);
+    check_unary!("floor", x_gen, |v: f64| v.floor(), floor);
+    check_unary!("ceil", x_gen, |v: f64| v.ceil(), ceil);
+    check_unary!("round", x_gen, |v: f64| v.round(), round);
+    check_unary!("sign", x_gen, |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }, sign);
+
+    rep.record("gelu", (|| {
+        let x = up_f32(rt, vec![x_gen.len() as i64], &x_gen)?;
+        let out = alloc_view(rt, vec![x_gen.len() as i64], DType::F32)?;
+        ops.gelu(&x, &out, ws, s).map_err(|e| e.to_string())?;
+        let got = dl_f32(rt, &out)?;
+        let exp_erf: Vec<f32> = x_gen.iter().map(|&v| {
+            let vf = v as f64;
+            (0.5 * vf * (1.0 + erf_f64(vf * std::f64::consts::FRAC_1_SQRT_2))) as f32
+        }).collect();
+        let c = (2.0f64 / std::f64::consts::PI).sqrt();
+        let exp_tanh: Vec<f32> = x_gen.iter().map(|&v| {
+            let vf = v as f64;
+            (0.5 * vf * (1.0 + (c * (vf + 0.044_715 * vf * vf * vf)).tanh())) as f32
+        }).collect();
+        let e_erf = max_abs_err(&got, &exp_erf);
+        let e_tanh = max_abs_err(&got, &exp_tanh);
+        let best = if e_erf <= e_tanh { "erf" } else { "tanh" };
+        let best_exp = if e_erf <= e_tanh { &exp_erf } else { &exp_tanh };
+        verify_f32(&got, best_exp).map(|()| Some(format!("mode={best} err_erf={e_erf:.2e} err_tanh={e_tanh:.2e}")))
+    })());
+
+    rep.record("min_all", (|| {
+        let x = up_f32(rt, vec![x_gen.len() as i64], &x_gen)?;
+        let out = alloc_view(rt, vec![], DType::F32)?;
+        ops.min_all(&x, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-2.3]).map(|()| None)
+    })());
+    rep.record("max_all", (|| {
+        let x = up_f32(rt, vec![x_gen.len() as i64], &x_gen)?;
+        let out = alloc_view(rt, vec![], DType::F32)?;
+        ops.max_all(&x, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[4.6]).map(|()| None)
+    })());
+
+    // 2. Binary & Cmp ops (8)
+    let ba = [(-2.0f32), 0.5, 1.0, 3.0];
+    let bb = [(-1.0f32), 0.5, 2.0, 1.0];
+    rep.record("maximum", (|| {
+        let a = up_f32(rt, vec![4], &ba)?;
+        let b = up_f32(rt, vec![4], &bb)?;
+        let out = alloc_view(rt, vec![4], DType::F32)?;
+        ops.maximum(&a, &b, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-1.0, 0.5, 2.0, 3.0]).map(|()| None)
+    })());
+    rep.record("minimum", (|| {
+        let a = up_f32(rt, vec![4], &ba)?;
+        let b = up_f32(rt, vec![4], &bb)?;
+        let out = alloc_view(rt, vec![4], DType::F32)?;
+        ops.minimum(&a, &b, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-2.0, 0.5, 1.0, 1.0]).map(|()| None)
+    })());
+    macro_rules! check_cmp {
+        ($name:literal, $call:ident, $exp:expr) => {
+            rep.record($name, (|| {
+                let a = up_f32(rt, vec![4], &ba)?;
+                let b = up_f32(rt, vec![4], &bb)?;
+                let out_b = alloc_view(rt, vec![4], DType::Bool)?;
+                ops.$call(&a, &b, &out_b, ws, s).map_err(|e| e.to_string())?;
+                let out_u8 = alloc_view(rt, vec![4], DType::U8)?;
+                ops.cast(&out_b, DType::U8, &out_u8, ws, s).map_err(|e| e.to_string())?;
+                let got = dl_u8(rt, &out_u8)?;
+                if got == $exp { Ok(None) } else { Err(format!("got {got:?} != {:?}", $exp)) }
+            })());
+        };
+    }
+    check_cmp!("eq_tensor", eq_tensor, [0u8, 1, 0, 0]);
+    check_cmp!("ne_tensor", ne_tensor, [1u8, 0, 1, 1]);
+    check_cmp!("le_tensor", le_tensor, [1u8, 1, 1, 0]);
+    check_cmp!("ge_tensor", ge_tensor, [0u8, 1, 0, 1]);
+    check_cmp!("lt_tensor", lt_tensor, [1u8, 0, 1, 0]);
+    check_cmp!("gt_tensor", gt_tensor, [0u8, 0, 0, 1]);
+
+    // 3. Reductions (6 + argmax U32 bridge)
+    let mat = [1.0f32, 5.0, -2.0, 4.0, 0.0, 3.0, 7.0, 2.0];
+    rep.record("reduce_sum", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let out = alloc_view(rt, vec![2, 1], DType::F32)?;
+        ops.reduce_sum(&x, &[1], true, DType::F32, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[8.0, 12.0]).map(|()| None)
+    })());
+    rep.record("amin", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let out = alloc_view(rt, vec![2, 1], DType::F32)?;
+        ops.amin(&x, &[1], true, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-2.0, 0.0]).map(|()| None)
+    })());
+    rep.record("amax", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let out = alloc_view(rt, vec![2, 1], DType::F32)?;
+        ops.amax(&x, &[1], true, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[5.0, 7.0]).map(|()| None)
+    })());
+    rep.record("min_dim", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let out = alloc_view(rt, vec![2, 1], DType::F32)?;
+        let idx = alloc_view(rt, vec![2, 1], DType::I64)?;
+        ops.min_dim(&x, 1, true, &out, &idx, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-2.0, 0.0])?;
+        let gi = dl_i64(rt, &idx)?;
+        if gi == [2, 0] { Ok(None) } else { Err(format!("idx {gi:?} != [2, 0]")) }
+    })());
+    rep.record("max_dim", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let out = alloc_view(rt, vec![2, 1], DType::F32)?;
+        let idx = alloc_view(rt, vec![2, 1], DType::I64)?;
+        ops.max_dim(&x, 1, true, &out, &idx, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[5.0, 7.0])?;
+        let gi = dl_i64(rt, &idx)?;
+        if gi == [1, 2] { Ok(None) } else { Err(format!("idx {gi:?} != [1, 2]")) }
+    })());
+    rep.record("argmin_u32_bridge", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let i64_out = alloc_view(rt, vec![2, 1], DType::I64)?;
+        ops.argmin(&x, 1, true, &i64_out, ws, s).map_err(|e| e.to_string())?;
+        let u32_out = alloc_view(rt, vec![2, 1], DType::U32)?;
+        ops.cast(&i64_out, DType::U32, &u32_out, ws, s).map_err(|e| e.to_string())?;
+        let got = dl_u32(rt, &u32_out)?;
+        if got == [2, 0] { Ok(None) } else { Err(format!("got {got:?} != [2, 0]")) }
+    })());
+    rep.record("argmax_u32_bridge", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let i64_out = alloc_view(rt, vec![2, 1], DType::I64)?;
+        ops.argmax(&x, 1, true, &i64_out, ws, s).map_err(|e| e.to_string())?;
+        let u32_out = alloc_view(rt, vec![2, 1], DType::U32)?;
+        ops.cast(&i64_out, DType::U32, &u32_out, ws, s).map_err(|e| e.to_string())?;
+        let got = dl_u32(rt, &u32_out)?;
+        if got == [1, 2] { Ok(None) } else { Err(format!("got {got:?} != [1, 2]")) }
+    })());
+
+    // 4. Cond / Scalar / Fill (5)
+    rep.record("s_where", (|| {
+        let cond = up_u8(rt, vec![4], DType::Bool, &[1, 0, 1, 0])?;
+        let t = up_f32(rt, vec![4], &[10.0, 20.0, 30.0, 40.0])?;
+        let f = up_f32(rt, vec![4], &[-1.0, -2.0, -3.0, -4.0])?;
+        let out = alloc_view(rt, vec![4], DType::F32)?;
+        ops.s_where(&cond, &t, &f, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[10.0, -2.0, 30.0, -4.0]).map(|()| None)
+    })());
+    rep.record("adds", (|| {
+        let x = up_f32(rt, vec![4], &[1.0, 2.0, 3.0, 4.0])?;
+        let out = alloc_view(rt, vec![4], DType::F32)?;
+        ops.adds(&x, Scalar::F32(2.0), Scalar::F32(0.5), &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[2.0, 3.0, 4.0, 5.0]).map(|()| None)
+    })());
+    rep.record("pow_tensor_scalar", (|| {
+        let x = up_f32(rt, vec![4], &x_pos)?;
+        let out = alloc_view(rt, vec![4], DType::F32)?;
+        ops.pow_tensor_scalar(&x, Scalar::F32(2.0), &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[0.25, 1.0, 4.0, 16.0]).map(|()| None)
+    })());
+    rep.record("elu", (|| {
+        let inp = [-1.0f32, 0.0, 1.0, 2.0];
+        let x = up_f32(rt, vec![4], &inp)?;
+        let out = alloc_view(rt, vec![4], DType::F32)?;
+        ops.elu(&x, Scalar::F32(1.0), Scalar::F32(1.0), Scalar::F32(1.0), &out, ws, s)
+            .map_err(|e| e.to_string())?;
+        let exp: Vec<f32> = inp.iter().map(|&v| if v > 0.0 { v } else { v.exp() - 1.0 }).collect();
+        verify_f32(&dl_f32(rt, &out)?, &exp).map(|()| None)
+    })());
+    rep.record("inplace_fill_scalar", (|| {
+        let x = up_f32(rt, vec![4], &[0.0; 4])?;
+        ops.inplace_fill_scalar(&x, Scalar::F32(3.25), ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &x)?, &[3.25; 4]).map(|()| None)
+    })());
+
+    // 5. Indexing / Scatter (6)
+    rep.record("index_select", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let idx = up_i64(rt, vec![2], &[2, 0])?;
+        let out = alloc_view(rt, vec![2, 2], DType::F32)?;
+        ops.index_select(&x, 1, &idx, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-2.0, 1.0, 7.0, 0.0]).map(|()| None)
+    })());
+    rep.record("gather", (|| {
+        let x = up_f32(rt, vec![2, 4], &mat)?;
+        let idx = up_i64(rt, vec![2, 2], &[1, 3, 0, 2])?;
+        let out = alloc_view(rt, vec![2, 2], DType::F32)?;
+        ops.gather(&x, 1, &idx, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[5.0, 4.0, 0.0, 7.0]).map(|()| None)
+    })());
+    rep.record("inplace_scatter", (|| {
+        let dst = up_f32(rt, vec![2, 3], &[0.0; 6])?;
+        let idx = up_i64(rt, vec![2, 2], &[2, 0, 1, 2])?;
+        let src = up_f32(rt, vec![2, 2], &[1.0, 2.0, 3.0, 4.0])?;
+        ops.inplace_scatter(&dst, 1, &idx, &src, 0, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &dst)?, &[2.0, 0.0, 1.0, 0.0, 3.0, 4.0]).map(|()| None)
+    })());
+    rep.record("scatter", (|| {
+        let base = up_f32(rt, vec![2, 3], &[0.0; 6])?;
+        let idx = up_i64(rt, vec![2, 2], &[2, 0, 1, 2])?;
+        let src = up_f32(rt, vec![2, 2], &[1.0, 2.0, 3.0, 4.0])?;
+        let out = alloc_view(rt, vec![2, 3], DType::F32)?;
+        ops.scatter(&base, 1, &idx, &src, 0, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[2.0, 0.0, 1.0, 0.0, 3.0, 4.0]).map(|()| None)
+    })());
+    rep.record("scatter_add", (|| {
+        let base = up_f32(rt, vec![2, 3], &[1.0; 6])?;
+        let idx = up_i64(rt, vec![2, 2], &[0, 0, 1, 2])?;
+        let src = up_f32(rt, vec![2, 2], &[2.0, 3.0, 4.0, 5.0])?;
+        let out = alloc_view(rt, vec![2, 3], DType::F32)?;
+        ops.scatter_add(&base, 1, &idx, &src, &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[6.0, 1.0, 1.0, 1.0, 5.0, 6.0]).map(|()| None)
+    })());
+    rep.record("index_add", (|| {
+        let base = up_f32(rt, vec![2, 3], &[1.0; 6])?;
+        let idx = up_i64(rt, vec![2], &[1, 0])?;
+        let src = up_f32(rt, vec![2, 3], &[2.0, 3.0, 4.0, 5.0, 6.0, 7.0])?;
+        let out = alloc_view(rt, vec![2, 3], DType::F32)?;
+        ops.index_add(&base, 0, &idx, &src, Scalar::F32(1.0), &out, ws, s)
+            .map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[6.0, 7.0, 8.0, 3.0, 4.0, 5.0]).map(|()| None)
+    })());
+
+    // 6. Conv / Pool / Upsample (5)
+    rep.record("convolution_1d", (|| {
+        let x = up_f32(rt, vec![1, 1, 5], &[1.0, 2.0, 3.0, 4.0, 5.0])?;
+        let w = up_f32(rt, vec![1, 1, 3], &[1.0, 0.0, -1.0])?;
+        let b = up_f32(rt, vec![1], &[0.5])?;
+        let out = alloc_view(rt, vec![1, 1, 3], DType::F32)?;
+        ops.convolution(&x, &w, Some(&b), &[1], &[0], &[1], false, &[0], 1, &out, 0, ws, s)
+            .map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[-1.5, -1.5, -1.5]).map(|()| None)
+    })());
+    rep.record("avg_pool2d", (|| {
+        let inp: Vec<f32> = (1..=16).map(|v| v as f32).collect();
+        let x = up_f32(rt, vec![1, 1, 4, 4], &inp)?;
+        let out = alloc_view(rt, vec![1, 1, 2, 2], DType::F32)?;
+        ops.avg_pool2d(&x, &[2, 2], &[2, 2], &[0, 0], false, true, 0, 0, &out, ws, s)
+            .map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[3.5, 5.5, 11.5, 13.5]).map(|()| None)
+    })());
+    rep.record("upsample_nearest_1d", (|| {
+        let x = up_f32(rt, vec![1, 1, 2], &[1.0, 3.0])?;
+        let out = alloc_view(rt, vec![1, 1, 4], DType::F32)?;
+        ops.upsample_nearest_1d(&x, &[4], &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[1.0, 1.0, 3.0, 3.0]).map(|()| None)
+    })());
+    rep.record("upsample_nearest_2d", (|| {
+        let x = up_f32(rt, vec![1, 1, 2, 2], &[1.0, 2.0, 3.0, 4.0])?;
+        let out = alloc_view(rt, vec![1, 1, 4, 4], DType::F32)?;
+        ops.upsample_nearest_2d(&x, &[4, 4], &out, ws, s).map_err(|e| e.to_string())?;
+        verify_f32(
+            &dl_f32(rt, &out)?,
+            &[1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0],
+        )
+        .map(|()| None)
+    })());
+    rep.record("upsample_bilinear_2d", (|| {
+        let x = up_f32(rt, vec![1, 1, 2, 2], &[0.0, 2.0, 4.0, 6.0])?;
+        let out = alloc_view(rt, vec![1, 1, 3, 3], DType::F32)?;
+        ops.upsample_bilinear_2d(&x, &[3, 3], true, 0.0, 0.0, &out, ws, s)
+            .map_err(|e| e.to_string())?;
+        verify_f32(&dl_f32(rt, &out)?, &[0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 5.0, 6.0])
+            .map(|()| None)
+    })());
+
+    // 7. RNG (2) & d2d_2d_async (1)
+    rep.record("inplace_uniform", (|| {
+        let x = alloc_view(rt, vec![4, 4], DType::F32)?;
+        ops.inplace_uniform(&x, 0.0, 1.0, 42, 0, ws, s).map_err(|e| e.to_string())?;
+        let vals = dl_f32(rt, &x)?;
+        if vals.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)) {
+            Ok(None)
+        } else {
+            Err(format!("out of range values: {vals:?}"))
+        }
+    })());
+    rep.record("inplace_normal", (|| {
+        let x = alloc_view(rt, vec![4, 4], DType::F32)?;
+        ops.inplace_normal(&x, 0.0, 1.0, 42, 0, ws, s).map_err(|e| e.to_string())?;
+        let vals = dl_f32(rt, &x)?;
+        let non_const = vals.iter().any(|&v| (v - vals[0]).abs() > 1e-6);
+        if vals.iter().all(|v| v.is_finite()) && non_const {
+            Ok(None)
+        } else {
+            Err(format!("invalid normal sample: {vals:?}"))
+        }
+    })());
+    rep.record("d2d_2d_async", (|| {
+        // 3 rows: src pitch 24 bytes (6 f32), dst pitch 32 bytes (8 f32), copy width 16 bytes (4 f32).
+        let src_vals: Vec<f32> = (0..18).map(|i| i as f32).collect();
+        let src = up_f32(rt, vec![3, 6], &src_vals)?;
+        let dst = up_f32(rt, vec![3, 8], &[-1.0; 24])?;
+        rt.d2d_2d_async(&dst.buf, 32, &src.buf, 24, 16, 3, s).map_err(|e| e.to_string())?;
+        let got = dl_f32(rt, &dst)?;
+        let mut exp = vec![-1.0f32; 24];
+        for r in 0..3 {
+            for c in 0..4 {
+                exp[r * 8 + c] = (r * 6 + c) as f32;
+            }
+        }
+        verify_f32(&got, &exp).map(|()| None)
+    })());
+
+    rep
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_json_report(
     opts: &CliOptions,
@@ -316,6 +777,7 @@ fn format_json_report(
     report: &SymbolReport,
     selftest: Option<&MmSelftestResult>,
     mxfp4_res: Option<&Result<(), String>>,
+    tier1_res: Option<&Tier1Report>,
     passed: bool,
 ) -> String {
     let mut s = String::new();
@@ -364,9 +826,32 @@ fn format_json_report(
         None => "null".to_string(),
     };
 
+    let tier1_json = match tier1_res {
+        Some(t) => {
+            let failed_json: Vec<String> = t
+                .failed
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            let notes_json: Vec<String> = t
+                .notes
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            format!(
+                "{{\"passed\":{},\"total\":{},\"failed\":[{}],\"notes\":[{}]}}",
+                t.passed,
+                t.total,
+                failed_json.join(","),
+                notes_json.join(",")
+            )
+        }
+        None => "null".to_string(),
+    };
+
     let _ = write!(
         s,
-        "{{\"status\":\"{status}\",\"device\":{},\"device_count\":{device_count},\"soc_family\":\"{}\",\"soc_name\":{soc_name_json},\"hbm_free_bytes\":{},\"hbm_total_bytes\":{},\"acl_graph\":{},\"ops_available\":{},\"ops_total\":{},\"missing_ops\":[{}],\"loaded_libraries\":{{\"cann_root\":{root_json},\"ascendcl\":\"{}\",\"nnopbase\":\"{}\",\"opapi\":\"{}\"}},\"profile\":{{\"has_fractal_nz\":{},\"has_moe_ops\":{},\"has_gdn_ops\":{},\"has_fp8_quant_ops\":{},\"has_mxfp4_quant_ops\":{},\"supports_fp32_gdn_default\":{}}},\"probes_950\":{{{}}},\"bf16_mm_selftest\":{selftest_json},\"mxfp4_probe\":{mxfp4_json}}}",
+        "{{\"status\":\"{status}\",\"device\":{},\"device_count\":{device_count},\"soc_family\":\"{}\",\"soc_name\":{soc_name_json},\"hbm_free_bytes\":{},\"hbm_total_bytes\":{},\"acl_graph\":{},\"ops_available\":{},\"ops_total\":{},\"missing_ops\":[{}],\"loaded_libraries\":{{\"cann_root\":{root_json},\"ascendcl\":\"{}\",\"nnopbase\":\"{}\",\"opapi\":\"{}\"}},\"profile\":{{\"has_fractal_nz\":{},\"has_moe_ops\":{},\"has_gdn_ops\":{},\"has_fp8_quant_ops\":{},\"has_mxfp4_quant_ops\":{},\"supports_fp32_gdn_default\":{}}},\"probes_950\":{{{}}},\"bf16_mm_selftest\":{selftest_json},\"mxfp4_probe\":{mxfp4_json},\"tier1_selftest\":{tier1_json}}}",
         opts.device,
         json_escape(&profile.soc_family.to_string()),
         profile.hbm_free_bytes,
@@ -488,6 +973,16 @@ fn run() -> ExitCode {
         None
     };
 
+    let tier1_res = if opts.selftest_tier1 {
+        let rep = run_tier1_selftest(&rt, &mut ws);
+        if !rep.failed.is_empty() {
+            passed = false;
+        }
+        Some(rep)
+    } else {
+        None
+    };
+
     if opts.json {
         println!(
             "{}",
@@ -499,6 +994,7 @@ fn run() -> ExitCode {
                 &report,
                 selftest.as_ref(),
                 mxfp4_res.as_ref(),
+                tier1_res.as_ref(),
                 passed,
             )
         );
@@ -561,6 +1057,16 @@ fn run() -> ExitCode {
             }
         }
 
+        if let Some(ref t1) = tier1_res {
+            println!("Tier-1 Test : {}/{} PASS", t1.passed, t1.total);
+            for note in &t1.notes {
+                println!("  [note] {note}");
+            }
+            for fail in &t1.failed {
+                println!("  [FAIL] {fail}");
+            }
+        }
+
         println!("Doctor Result: {}", if passed { "PASS" } else { "FAIL" });
     }
 
@@ -589,6 +1095,7 @@ mod tests {
             "2",
             "--probe-950",
             "--mxfp4",
+            "--selftest-tier1",
             "--json",
             "--skip-selftest",
         ])
@@ -596,6 +1103,7 @@ mod tests {
         assert_eq!(o.device, 2);
         assert!(o.probe_950);
         assert!(o.mxfp4);
+        assert!(o.selftest_tier1);
         assert!(o.json);
         assert!(o.skip_selftest);
 
@@ -687,7 +1195,17 @@ mod tests {
             passed: false,
             error: Some("mock \"err\"".into()),
         };
-        let json = format_json_report(&opts, 0, &libs, &profile, &report, Some(&failed), None, false);
+        let json = format_json_report(
+            &opts,
+            0,
+            &libs,
+            &profile,
+            &report,
+            Some(&failed),
+            None,
+            None,
+            false,
+        );
         assert!(json.contains("\"cosine\":null"));
         assert!(json.contains("\"max_abs_err\":null"));
         assert!(json.contains("\"error\":\"mock \\\"err\\\"\""));

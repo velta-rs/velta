@@ -3,7 +3,7 @@
 use crate::arena::WorkspaceArena;
 use crate::error::{CannError, CannResult};
 use crate::ffi::aclnn::{self as ffi_aclnn, TensorDesc};
-use crate::runtime::{CannRuntime, DType, DeviceBuffer, Format, Stream};
+use crate::runtime::{CannRuntime, DType, DeviceBuffer, Format, Scalar, Stream};
 
 fn checked_num_elems(shape: &[i64]) -> CannResult<usize> {
     let mut total: usize = 1;
@@ -1441,6 +1441,495 @@ impl<'a> AclnnOps<'a> {
             stream.raw(),
         )
     }
+
+    // -----------------------------------------------------------------------
+    // Phase 1B Verified Tier-1 General Tensor ACLNN Operators (49 ops)
+    // -----------------------------------------------------------------------
+
+    /// Elementwise natural logarithm (`aclnnLog`).
+    pub fn log(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::log(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise sine (`aclnnSin`).
+    pub fn sin(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::sin(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise cosine (`aclnnCos`).
+    pub fn cos(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::cos(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise absolute value (`aclnnAbs`).
+    pub fn abs(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::abs(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise negation (`aclnnNeg`).
+    pub fn neg(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::neg(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise reciprocal (`aclnnReciprocal`).
+    pub fn reciprocal(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::reciprocal(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise square root (`aclnnSqrt`).
+    pub fn sqrt(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::sqrt(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// GELU activation (`aclnnGelu`).
+    pub fn gelu(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::gelu(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise error function (`aclnnErf`).
+    pub fn erf(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::erf(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// ReLU activation (`aclnnRelu`).
+    pub fn relu(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::relu(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Hyperbolic tangent activation (`aclnnTanh`).
+    pub fn tanh(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::tanh(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise floor (`aclnnFloor`).
+    pub fn floor(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::floor(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise ceiling (`aclnnCeil`).
+    pub fn ceil(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::ceil(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise round (`aclnnRound`).
+    pub fn round(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::round(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise sign (`aclnnSign`).
+    pub fn sign(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::sign(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Global minimum reduction (`aclnnMin`).
+    pub fn min_all(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::min_all(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Global maximum reduction (`aclnnMax`).
+    pub fn max_all(&self, x: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::max_all(self.rt.ctx(), &x.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+
+    /// Elementwise maximum (`aclnnMaximum`).
+    pub fn maximum(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::maximum(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise minimum (`aclnnMinimum`).
+    pub fn minimum(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::minimum(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise equality comparison (`aclnnEqTensor`).
+    pub fn eq_tensor(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::eq_tensor(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise inequality comparison (`aclnnNeTensor`).
+    pub fn ne_tensor(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::ne_tensor(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise less-or-equal comparison (`aclnnLeTensor`).
+    pub fn le_tensor(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::le_tensor(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise greater-or-equal comparison (`aclnnGeTensor`).
+    pub fn ge_tensor(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::ge_tensor(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise less-than comparison (`aclnnLtTensor`).
+    pub fn lt_tensor(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::lt_tensor(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise greater-than comparison (`aclnnGtTensor`).
+    pub fn gt_tensor(&self, a: &TensorView, b: &TensorView, out: &TensorView, ws: &mut WorkspaceArena, stream: &Stream) -> CannResult<()> {
+        ffi_aclnn::gt_tensor(self.rt.ctx(), &a.to_ffi_desc()?, &b.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+
+    /// Multi-axis sum reduction (`aclnnReduceSum`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_sum(
+        &self,
+        x: &TensorView,
+        dims: &[i64],
+        keep_dims: bool,
+        dtype: DType,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::reduce_sum(self.rt.ctx(), &x.to_ffi_desc()?, dims, keep_dims, dtype, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Multi-axis minimum reduction (`aclnnAmin`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn amin(
+        &self,
+        x: &TensorView,
+        dims: &[i64],
+        keep_dim: bool,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::amin(self.rt.ctx(), &x.to_ffi_desc()?, dims, keep_dim, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Multi-axis maximum reduction (`aclnnAmax`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn amax(
+        &self,
+        x: &TensorView,
+        dims: &[i64],
+        keep_dim: bool,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::amax(self.rt.ctx(), &x.to_ffi_desc()?, dims, keep_dim, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Single-axis minimum reduction with indices (`aclnnMinDim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn min_dim(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        keepdim: bool,
+        out: &TensorView,
+        indices: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::min_dim(self.rt.ctx(), &x.to_ffi_desc()?, dim, keepdim, &out.to_ffi_desc()?, &indices.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Single-axis maximum reduction with indices (`aclnnMaxDim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn max_dim(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        keepdim: bool,
+        out: &TensorView,
+        indices: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::max_dim(self.rt.ctx(), &x.to_ffi_desc()?, dim, keepdim, &out.to_ffi_desc()?, &indices.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// ArgMin reduction along `dim` (`aclnnArgMin`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmin(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        keepdim: bool,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::argmin(self.rt.ctx(), &x.to_ffi_desc()?, dim, keepdim, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+
+    /// Conditional element selection (`aclnnSWhere`): `condition ? x : other`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn s_where(
+        &self,
+        condition: &TensorView,
+        x: &TensorView,
+        other: &TensorView,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::s_where(self.rt.ctx(), &condition.to_ffi_desc()?, &x.to_ffi_desc()?, &other.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Tensor-plus-scalar addition (`aclnnAdds`): `out = x + alpha * other`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adds(
+        &self,
+        x: &TensorView,
+        other: Scalar,
+        alpha: Scalar,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::adds(self.rt.ctx(), &x.to_ffi_desc()?, other, alpha, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Elementwise power with scalar exponent (`aclnnPowTensorScalar`).
+    pub fn pow_tensor_scalar(
+        &self,
+        x: &TensorView,
+        exponent: Scalar,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::pow_tensor_scalar(self.rt.ctx(), &x.to_ffi_desc()?, exponent, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// ELU activation (`aclnnElu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn elu(
+        &self,
+        x: &TensorView,
+        alpha: Scalar,
+        scale: Scalar,
+        input_scale: Scalar,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::elu(self.rt.ctx(), &x.to_ffi_desc()?, alpha, scale, input_scale, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// In-place scalar fill (`aclnnInplaceFillScalar`).
+    pub fn inplace_fill_scalar(
+        &self,
+        self_ref: &TensorView,
+        value: Scalar,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::inplace_fill_scalar(self.rt.ctx(), &self_ref.to_ffi_desc()?, value, ws, stream.raw())
+    }
+
+    /// Select elements along `dim` by 1-D index tensor (`aclnnIndexSelect`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_select(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        index: &TensorView,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::index_select(self.rt.ctx(), &x.to_ffi_desc()?, dim, &index.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Gather elements along `dim` (`aclnnGather`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        index: &TensorView,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::gather(self.rt.ctx(), &x.to_ffi_desc()?, dim, &index.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// In-place scatter (`aclnnInplaceScatter`). `reduce`: `0 = none`, `1 = add`, `2 = multiply`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inplace_scatter(
+        &self,
+        self_ref: &TensorView,
+        dim: i64,
+        index: &TensorView,
+        src: &TensorView,
+        reduce: i64,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::inplace_scatter(self.rt.ctx(), &self_ref.to_ffi_desc()?, dim, &index.to_ffi_desc()?, &src.to_ffi_desc()?, reduce, ws, stream.raw())
+    }
+    /// Out-of-place scatter (`aclnnScatter`). `reduce`: `0 = none`, `1 = add`, `2 = multiply`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        index: &TensorView,
+        src: &TensorView,
+        reduce: i64,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::scatter(self.rt.ctx(), &x.to_ffi_desc()?, dim, &index.to_ffi_desc()?, &src.to_ffi_desc()?, reduce, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Out-of-place scatter-add (`aclnnScatterAdd`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scatter_add(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        index: &TensorView,
+        src: &TensorView,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::scatter_add(self.rt.ctx(), &x.to_ffi_desc()?, dim, &index.to_ffi_desc()?, &src.to_ffi_desc()?, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+    /// Out-of-place index-add (`aclnnIndexAdd`): accumulates `alpha * source` into `out` along `dim`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_add(
+        &self,
+        x: &TensorView,
+        dim: i64,
+        index: &TensorView,
+        source: &TensorView,
+        alpha: Scalar,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::index_add(self.rt.ctx(), &x.to_ffi_desc()?, dim, &index.to_ffi_desc()?, &source.to_ffi_desc()?, alpha, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+
+    /// General 1D/2D/3D (transposed) convolution (`aclnnConvolution`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn convolution(
+        &self,
+        input: &TensorView,
+        weight: &TensorView,
+        bias: Option<&TensorView>,
+        stride: &[i64],
+        padding: &[i64],
+        dilation: &[i64],
+        transposed: bool,
+        output_padding: &[i64],
+        groups: i64,
+        output: &TensorView,
+        cube_math_type: i8,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_convolution_args(input, weight, stride, padding, dilation, output_padding, groups)?;
+        let dbias = bias.map(TensorView::to_ffi_desc).transpose()?;
+        ffi_aclnn::convolution(
+            self.rt.ctx(),
+            &input.to_ffi_desc()?,
+            &weight.to_ffi_desc()?,
+            dbias.as_ref(),
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+            &output.to_ffi_desc()?,
+            cube_math_type,
+            ws,
+            stream.raw(),
+        )
+    }
+
+    /// 2D average pooling (`aclnnAvgPool2d`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn avg_pool2d(
+        &self,
+        x: &TensorView,
+        kernel_size: &[i64],
+        strides: &[i64],
+        paddings: &[i64],
+        ceil_mode: bool,
+        count_include_pad: bool,
+        divisor_override: i64,
+        cube_math_type: i8,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_avg_pool2d_args(x, kernel_size, strides, paddings)?;
+        ffi_aclnn::avg_pool2d(
+            self.rt.ctx(),
+            &x.to_ffi_desc()?,
+            kernel_size,
+            strides,
+            paddings,
+            ceil_mode,
+            count_include_pad,
+            divisor_override,
+            cube_math_type,
+            &out.to_ffi_desc()?,
+            ws,
+            stream.raw(),
+        )
+    }
+
+    /// 1D nearest-neighbor upsampling (`aclnnUpsampleNearest1d`).
+    pub fn upsample_nearest_1d(
+        &self,
+        x: &TensorView,
+        output_size: &[i64],
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_upsample_args(x, 3, output_size, 1, "upsample_nearest_1d")?;
+        ffi_aclnn::upsample_nearest_1d(self.rt.ctx(), &x.to_ffi_desc()?, output_size, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+
+    /// 2D nearest-neighbor upsampling (`aclnnUpsampleNearest2d`).
+    pub fn upsample_nearest_2d(
+        &self,
+        x: &TensorView,
+        output_size: &[i64],
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_upsample_args(x, 4, output_size, 2, "upsample_nearest_2d")?;
+        ffi_aclnn::upsample_nearest_2d(self.rt.ctx(), &x.to_ffi_desc()?, output_size, &out.to_ffi_desc()?, ws, stream.raw())
+    }
+
+    /// 2D bilinear upsampling (`aclnnUpsampleBilinear2d`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsample_bilinear_2d(
+        &self,
+        x: &TensorView,
+        output_size: &[i64],
+        align_corners: bool,
+        scales_h: f64,
+        scales_w: f64,
+        out: &TensorView,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        validate_upsample_args(x, 4, output_size, 2, "upsample_bilinear_2d")?;
+        ffi_aclnn::upsample_bilinear_2d(
+            self.rt.ctx(),
+            &x.to_ffi_desc()?,
+            output_size,
+            align_corners,
+            scales_h,
+            scales_w,
+            &out.to_ffi_desc()?,
+            ws,
+            stream.raw(),
+        )
+    }
+
+    /// In-place uniform random fill (`aclnnInplaceUniform`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inplace_uniform(
+        &self,
+        self_ref: &TensorView,
+        from: f64,
+        to: f64,
+        seed: u64,
+        offset: u64,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::inplace_uniform(self.rt.ctx(), &self_ref.to_ffi_desc()?, from, to, seed, offset, ws, stream.raw())
+    }
+
+    /// In-place normal random fill (`aclnnInplaceNormal`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inplace_normal(
+        &self,
+        self_ref: &TensorView,
+        mean: f32,
+        std: f32,
+        seed: i64,
+        offset: i64,
+        ws: &mut WorkspaceArena,
+        stream: &Stream,
+    ) -> CannResult<()> {
+        ffi_aclnn::inplace_normal(self.rt.ctx(), &self_ref.to_ffi_desc()?, mean, std, seed, offset, ws, stream.raw())
+    }
 }
 
 pub(crate) fn validate_incre_flash_attention_v4_paged(
@@ -1746,4 +2235,114 @@ pub(crate) fn validate_grouped_matmul_weight_nz_args<'a>(
         group_list: group_list.map(TensorView::to_ffi_desc).transpose()?,
         out: views_to_descs(out)?,
     })
+}
+
+pub(crate) fn validate_convolution_args(
+    input: &TensorView,
+    weight: &TensorView,
+    stride: &[i64],
+    padding: &[i64],
+    dilation: &[i64],
+    output_padding: &[i64],
+    groups: i64,
+) -> CannResult<()> {
+    let rank = input.shape.len();
+    if !(3..=5).contains(&rank) {
+        return Err(CannError::InvalidShape(format!(
+            "convolution requires input rank 3..=5 (NCL/NCHW/NCDHW), got {:?}",
+            input.shape
+        )));
+    }
+    if weight.shape.len() != rank {
+        return Err(CannError::InvalidShape(format!(
+            "convolution weight rank {} != input rank {rank}",
+            weight.shape.len()
+        )));
+    }
+    let spatial = rank - 2;
+    for (name, arr) in [
+        ("stride", stride),
+        ("padding", padding),
+        ("dilation", dilation),
+        ("output_padding", output_padding),
+    ] {
+        if arr.len() != spatial {
+            return Err(CannError::InvalidArgument(format!(
+                "convolution {name} len {} != spatial rank {spatial}",
+                arr.len()
+            )));
+        }
+    }
+    if stride.iter().any(|&v| v <= 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "convolution stride entries must be > 0, got {stride:?}"
+        )));
+    }
+    if dilation.iter().any(|&v| v <= 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "convolution dilation entries must be > 0, got {dilation:?}"
+        )));
+    }
+    if padding.iter().any(|&v| v < 0) || output_padding.iter().any(|&v| v < 0) {
+        return Err(CannError::InvalidArgument(
+            "convolution padding/output_padding must be non-negative".into(),
+        ));
+    }
+    if groups <= 0 {
+        return Err(CannError::InvalidArgument(format!(
+            "convolution groups must be > 0, got {groups}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_avg_pool2d_args(
+    x: &TensorView,
+    kernel_size: &[i64],
+    strides: &[i64],
+    paddings: &[i64],
+) -> CannResult<()> {
+    if !(3..=4).contains(&x.shape.len()) {
+        return Err(CannError::InvalidShape(format!(
+            "avg_pool2d requires input rank 3 or 4, got {:?}",
+            x.shape
+        )));
+    }
+    if kernel_size.len() != 2 || kernel_size.iter().any(|&v| v <= 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "avg_pool2d kernel_size must have 2 positive elements, got {kernel_size:?}"
+        )));
+    }
+    if !strides.is_empty() && (strides.len() != 2 || strides.iter().any(|&v| v <= 0)) {
+        return Err(CannError::InvalidArgument(format!(
+            "avg_pool2d strides must be empty or 2 positive elements, got {strides:?}"
+        )));
+    }
+    if paddings.len() != 2 || paddings.iter().any(|&v| v < 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "avg_pool2d paddings must have 2 non-negative elements, got {paddings:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_upsample_args(
+    x: &TensorView,
+    expected_rank: usize,
+    output_size: &[i64],
+    expected_spatial: usize,
+    op_name: &'static str,
+) -> CannResult<()> {
+    if x.shape.len() != expected_rank {
+        return Err(CannError::InvalidShape(format!(
+            "{op_name} requires input rank {expected_rank}, got {:?}",
+            x.shape
+        )));
+    }
+    if output_size.len() != expected_spatial || output_size.iter().any(|&v| v <= 0) {
+        return Err(CannError::InvalidArgument(format!(
+            "{op_name} output_size must have {expected_spatial} positive elements, got {output_size:?}"
+        )));
+    }
+    Ok(())
 }
