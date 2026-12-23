@@ -1,39 +1,35 @@
 # Candle Ascend CANN 后端接入与使用说明
 
-> **基线信息**：基于上游 `huggingface/candle` 提交 `e3e84bd`（分支 `feat/cann-backend`，最新提交 `78cdb82`，补丁包 `scratch/candle-cann-backend.patch`、`206,564` 字节）。依赖 `velta-cann` 通过运行时 `dlopen` 加载昇腾动态库，编译阶段不依赖 CANN SDK 头文件。
+> **基线信息**：基于上游 `huggingface/candle` 提交 `e3e84bd`，公开 Fork 仓库 [`velta-rs/candle`](https://github.com/velta-rs/candle) 提供两条分支：精简 PR 分支 [`feat/cann-backend-pr`](https://github.com/velta-rs/candle/tree/feat/cann-backend-pr)（`58f1d96`，27 个文件 `+2731/-6`，单模块 `< 475` 行）与含完整验收示例分支 [`feat/cann-verify`](https://github.com/velta-rs/candle/tree/feat/cann-verify)（`6546205`，保留 `cann_verify` 与 `candle_real_verify`）。依赖已发布的 [`velta-cann 0.1.0`](https://crates.io/crates/velta-cann) 通过运行时 `dlopen` 加载昇腾动态库，编译阶段不依赖 CANN SDK 头文件。
 
 ---
 
 ## 1. 依赖配置与 `[patch.crates-io]`
 
-本地补丁的 `candle-core/Cargo.toml` 当前采用仓库内相对路径以便离线构建：
+`velta-rs/candle` 的 `candle-core/Cargo.toml` 已直接引用 crates.io 正式版 `velta-cann`：
 
 ```toml
 [dependencies]
-velta-cann = { path = "../../../crates/velta-cann", optional = true }
+velta-cann = { version = "0.1.0", optional = true }
 ```
 
-在独立应用或尚未合并上游 PR 的外部工程中使用时，可先将 `candle-core/Cargo.toml` 中的依赖改为版本声明（待 `velta-cann` 发布至 crates.io 后直接生效），再在工程根目录 `Cargo.toml` 使用 `[patch.crates-io]` 指向 Git 仓库或本地目录：
+在独立应用或尚未合并上游 PR 的外部工程中使用时，在工程根目录 `Cargo.toml` 添加 `[patch.crates-io]` 指向公开仓库 [`https://github.com/velta-rs/candle`](https://github.com/velta-rs/candle)（如需同时运行 `cann_verify` / `candle_real_verify`，将 `branch` 改为 `"feat/cann-verify"`）：
 
 ```toml
 [dependencies]
-candle-core = { git = "https://github.com/huggingface/candle.git", features = ["cann"] }
-# 或使用已应用 candle-cann-backend.patch 的本地副本
-# velta-cann = "0.1"  # crates.io 发布后占位版本
+candle-core = { version = "0.11.1", features = ["cann"] }
+candle-nn = { version = "0.11.1", features = ["cann"] }
 
 [patch.crates-io]
-# 发布前指向 Git 仓库（crates.io 发布后可移除此段）
-velta-cann = { git = "https://gitcode.com/u011089432/velta.git", package = "velta-cann" }
-# 若使用已应用补丁的本地 candle 目录，可同时覆盖 candle-core
-# candle-core = { path = "./candle/candle-core" }
+candle-core = { git = "https://github.com/velta-rs/candle.git", branch = "feat/cann-backend-pr" }
+candle-nn = { git = "https://github.com/velta-rs/candle.git", branch = "feat/cann-backend-pr" }
 ```
 
-应用补丁方式（在目标 `candle` 仓库 `e3e84bd` 基线上）：
+若基于本地上游 `candle` `e3e84bd` 手动合入，也可直接检出分支：
 
 ```bash
-git am /path/to/candle-cann-backend.patch
-# 或仅工作区应用
-git apply /path/to/candle-cann-backend.patch
+git clone https://github.com/velta-rs/candle.git
+git -C candle checkout feat/cann-backend-pr
 ```
 
 ---
@@ -48,8 +44,10 @@ git apply /path/to/candle-cann-backend.patch
 # 默认特性回归检查
 cargo test -p candle-core --lib
 
-# 启用 cann 特性检查全部目标
-cargo check -p candle-core --features cann --all-targets
+# 启用 cann 特性检查全部目标与静态检查
+cargo check -p candle-core -p candle-nn --features cann --all-targets
+cargo clippy -p candle-core -p candle-nn --features cann -- -D warnings
+cargo test -p candle-core --features cann --lib cann_backend::
 ```
 
 ### 2.2 交叉编译 ARM64 产物
@@ -127,13 +125,14 @@ RUSTFLAGS="-C target-cpu=generic" cargo zigbuild --release \
 
 ### 4.1 提交上游 PR 前检查清单
 
-- [ ] `velta-cann` 发布至 crates.io，并将 `candle-core/Cargo.toml` 中的本地相对路径替换为正式版本号（`0.1`）。
-- [ ] 复核改动面（当前 `23` 个文件，`+3577 / -6` 行），确认未引入多余依赖或无关改动，且不包含任何本机路径或凭据。
-- [ ] 确认无 Ascend SDK 的 CI 环境能通过 `cargo test -p candle-core --lib` 与 `cargo check -p candle-core --features cann --all-targets`。
+- [x] `velta-cann 0.1.0` 已发布至 crates.io，`candle-core/Cargo.toml` 已改为 `velta-cann = { version = "0.1.0", optional = true }`。
+- [x] `candle-core/src/cann_backend/` 已拆分为 6 个 `< 475` 行子模块，并补充 `candle-nn/benches/benchmarks/mod.rs` 的 `Device::Cann` 分支与 5 项离线单测。
+- [x] 干净 PR 分支 [`velta-rs/candle` `feat/cann-backend-pr`](https://github.com/velta-rs/candle/tree/feat/cann-backend-pr)（`58f1d96`）已移除长验收示例（`27` 文件，`+2731 / -6`），确认不含任何本机路径或凭据。
+- [x] 无 Ascend SDK 主机实测通过：`cargo test -p candle-core --lib`（`24/24`）、`cargo check -p candle-core -p candle-nn --features cann --all-targets`、`cargo clippy -p candle-core -p candle-nn --features cann -- -D warnings` 与 `cargo test -p candle-core --features cann --lib cann_backend::`（`5/5`）。注：本机未安装 `wasm32-unknown-unknown` target，待上游 CI 核验。
 - [ ] 与上游维护者确认新增公共接口命名：`DeviceLocation::Cann { npu_id }`、`Device::Cann`、`Storage::Cann`、`CustomOp*::cann_fwd`。
 - [ ] 在 PR 说明中写明 `unary_round` 舍入语义差异、`aclnnGelu` 近似模式、`GGUF` 暂不支持边界及 910B4 实测命令与结果。
 
 ### 4.2 尚未完成的验证项（待办）
 
-- **crates.io 发布与上游提交**：`velta-cann` 正式发布及向 `huggingface/candle` 提交 PR 尚未执行（需外部账号鉴权）。
+- **上游 PR 提交**：`huggingface/candle` RFC Discussion 与 PR 文案已备好，待用户审阅确认后公开发布。
 - **Ascend 950PR 复测**：原生 `FP8`/`MXFP4` 能力尚未在 950PR 硬件上实测，当前相关占位类型继续返回不支持错误。
