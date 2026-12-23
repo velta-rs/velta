@@ -1,6 +1,6 @@
 # Candle Ascend CANN 后端接入与使用说明
 
-> **基线信息**：基于上游 `huggingface/candle` 提交 `e3e84bd`（分支 `feat/cann-backend`，最新提交 `7fab673`，补丁包 `scratch/candle-cann-backend.patch`、`176,492` 字节）。依赖 `velta-cann` 通过运行时 `dlopen` 加载昇腾动态库，编译阶段不依赖 CANN SDK 头文件。
+> **基线信息**：基于上游 `huggingface/candle` 提交 `e3e84bd`（分支 `feat/cann-backend`，最新提交 `78cdb82`，补丁包 `scratch/candle-cann-backend.patch`、`206,564` 字节）。依赖 `velta-cann` 通过运行时 `dlopen` 加载昇腾动态库，编译阶段不依赖 CANN SDK 头文件。
 
 ---
 
@@ -109,7 +109,13 @@ RUSTFLAGS="-C target-cpu=generic" cargo zigbuild --release \
 
 详细归档见 [ACCEPTANCE_ROUTE_C_MODELS.md](ACCEPTANCE_ROUTE_C_MODELS.md)。
 
-### 3.3 算子语义差异处理
+### 3.3 多数据类型矩阵（免 `set_env.sh`）与 `Qwen/Qwen3-4B-Instruct-2507` 实测（2026-12-23，提交 `78cdb82`）
+
+- 底层修复：`velta-cann::ffi::aclnn::create_alpha_scalar` 按张量类型生成整数标量（`add`/`inplace_add`/`sub`/`muls`），避免 CANN `9.2.1` 报错 `161002 EZ1001`；`candle-core/src/cann_backend/mod.rs` 为 `DType::U32` 提供无损 `U32 -> I64` 升宽。
+- 免 `set_env.sh` `./cann_verify`：**`67/67` PASS**（`BF16`/`F16`/`F64`/`I16`/`I64`/`U32`/`U8` 多数据类型矩阵，`free_before=31119306752`、`free_after=31119306752`、`drift_pct=0.0000`）。
+- `Qwen/Qwen3-4B-Instruct-2507`（`8.04 GB`，3 分片）：**`PASS`**（`F32` `cosine=0.9999999999985543`、`max_abs_err=0.00005364418029785156`、`top1_match=true`；`BF16` `cosine=0.9999860830047341`、`max_abs_err=0.1667013168334961`、`top1_match=true`；8-token `" Paris. The capital of Germany is Berlin"`；第 2 轮预热稳态 HBM 漂移 `487,424` B / **`0.0015%`**）。
+
+### 3.4 算子语义差异处理
 
 - **`unary_round`**：首轮真机验证为 `62/63`，唯一差异是 `unary_round`（`cos=0.986258`、`max_err=1.000000`）。原因是 `aclnnRound` 采用 IEEE-754 银行家舍入（round-half-to-even），而 Candle CPU（`f32::round`）与 CUDA（`roundf`）采用远离零半值舍入（half-away-from-zero）。后端已改为组合实现 `sign(x) * floor(abs(x) + 0.5)`，二轮实测 `63/63` 通过。
 - **`gelu` 与 `gelu_erf`**：910B4 CANN 9.2.1 上实测确认 `aclnnGelu` 为 `tanh` 近似模式，直接用于 `UnaryOp::Gelu`；`UnaryOp::GeluErf` 使用精确组合式 `0.5 * x * (1.0 + erf(x * FRAC_1_SQRT_2))` 实现。
@@ -127,9 +133,7 @@ RUSTFLAGS="-C target-cpu=generic" cargo zigbuild --release \
 - [ ] 与上游维护者确认新增公共接口命名：`DeviceLocation::Cann { npu_id }`、`Device::Cann`、`Storage::Cann`、`CustomOp*::cann_fwd`。
 - [ ] 在 PR 说明中写明 `unary_round` 舍入语义差异、`aclnnGelu` 近似模式、`GGUF` 暂不支持边界及 910B4 实测命令与结果。
 
-### 4.2 尚未完成的验证项（待实测）
+### 4.2 尚未完成的验证项（待办）
 
-- **多数据类型算子矩阵复测**：`cann_verify` 当前以 `F32` 对照为主（及离散输出 `U8`/`U32`），`BF16`/`F16`/`F64`/`I16`/`U32` 全算子组合兼容性仍待补充实机测试。
-- **可选更大文本模型验证**：`Qwen/Qwen3-4B-Instruct-2507` 尚待实机验证。
-- **crates.io 发布与上游提交**：`velta-cann` 正式发布及向 `huggingface/candle` 提交 PR 尚未执行。
+- **crates.io 发布与上游提交**：`velta-cann` 正式发布及向 `huggingface/candle` 提交 PR 尚未执行（需外部账号鉴权）。
 - **Ascend 950PR 复测**：原生 `FP8`/`MXFP4` 能力尚未在 950PR 硬件上实测，当前相关占位类型继续返回不支持错误。

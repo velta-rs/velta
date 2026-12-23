@@ -249,6 +249,24 @@ fn create_scalar_f32(libs: &Arc<CannLibraries>, value: f32) -> CannResult<AclSca
     create_scalar(libs, Scalar::F32(value))
 }
 
+fn create_alpha_scalar(
+    libs: &Arc<CannLibraries>,
+    alpha: f32,
+    dtype_acl: i32,
+) -> CannResult<AclScalarGuard> {
+    let scalar = match dtype_acl {
+        abi::ACL_INT8 => Scalar::I8(alpha as i8),
+        abi::ACL_INT16 => Scalar::I16(alpha as i16),
+        abi::ACL_INT32 => Scalar::I32(alpha as i32),
+        abi::ACL_INT64 => Scalar::I64(alpha as i64),
+        abi::ACL_UINT8 => Scalar::U8(alpha as u8),
+        abi::ACL_UINT32 => Scalar::U32(alpha as u32),
+        abi::ACL_DOUBLE => Scalar::F64(f64::from(alpha)),
+        _ => Scalar::F32(alpha),
+    };
+    create_scalar(libs, scalar)
+}
+
 fn create_int_array(libs: &Arc<CannLibraries>, values: &[i64]) -> CannResult<AclIntArrayGuard> {
     // SAFETY: `values` slice is valid for `values.len()` elements; CANN copies the array.
     let raw = unsafe { (libs.meta.acl_create_int_array)(values.as_ptr(), values.len() as u64) };
@@ -733,7 +751,7 @@ pub(crate) fn muls(
     let libs = ctx.libs();
     let op = require_op(libs.aclnn.muls, "aclnnMuls")?;
     let tx = create_tensor(libs, x, "aclnnMuls")?;
-    let ts = create_scalar_f32(libs, other)?;
+    let ts = create_alpha_scalar(libs, other, out.dtype_acl)?;
     let tout = create_tensor(libs, out, "aclnnMuls")?;
     execute_two_stage(
         libs,
@@ -767,7 +785,7 @@ pub(crate) fn add(
     let op = require_op(libs.aclnn.add, "aclnnAdd")?;
     let ta = create_tensor(libs, a, "aclnnAdd")?;
     let tb = create_tensor(libs, b, "aclnnAdd")?;
-    let talpha = create_scalar_f32(libs, alpha)?;
+    let talpha = create_alpha_scalar(libs, alpha, out.dtype_acl)?;
     let tout = create_tensor(libs, out, "aclnnAdd")?;
     execute_two_stage(
         libs,
@@ -801,7 +819,7 @@ pub(crate) fn inplace_add(
     let op = require_op(libs.aclnn.inplace_add, "aclnnInplaceAdd")?;
     let tref = create_tensor(libs, self_ref, "aclnnInplaceAdd")?;
     let tother = create_tensor(libs, other, "aclnnInplaceAdd")?;
-    let talpha = create_scalar_f32(libs, alpha)?;
+    let talpha = create_alpha_scalar(libs, alpha, self_ref.dtype_acl)?;
     execute_two_stage(
         libs,
         ws,
@@ -834,7 +852,7 @@ pub(crate) fn sub(
     let op = require_op(libs.aclnn.sub, "aclnnSub")?;
     let ta = create_tensor(libs, a, "aclnnSub")?;
     let tb = create_tensor(libs, b, "aclnnSub")?;
-    let talpha = create_scalar_f32(libs, alpha)?;
+    let talpha = create_alpha_scalar(libs, alpha, out.dtype_acl)?;
     let tout = create_tensor(libs, out, "aclnnSub")?;
     execute_two_stage(
         libs,

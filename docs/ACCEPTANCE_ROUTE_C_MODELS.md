@@ -10,7 +10,7 @@
 | 阶段 / 槽位 | 模型仓库 | 发布日期 (`createdAt`) | 近 30 天下载 (`dl30d`) | 原生权重体积 (`safetensors`) | 框架原生模块 | 状态 |
 | :--- | :--- | :---: | :---: | :---: | :--- | :---: |
 | **Phase 2 文本生成（默认档）** | `Qwen/Qwen3-0.6B` | `2025-04-27` | `1,037.0 万` | `1.50 GB`（1 文件，BF16） | `candle_transformers::models::qwen3` | 已实测通过 |
-| **Phase 2 文本生成（大内存可选档）** | `Qwen/Qwen3-4B-Instruct-2507` | `2025-08-05` | `1,247.0 万` | `8.04 GB`（3 文件，BF16） | `candle_transformers::models::qwen3` | 待实测 |
+| **Phase 2 文本生成（大内存可选档）** | `Qwen/Qwen3-4B-Instruct-2507` | `2025-08-05` | `1,247.0 万` | `8.04 GB`（3 文件，BF16） | `candle_transformers::models::qwen3` | 已实测通过 |
 | **Phase 2 Embedding** | `Qwen/Qwen3-Embedding-0.6B` | `2025-06-03` | `465.9 万` | `1.19 GB`（1 文件，BF16） | `candle_transformers::models::qwen3` | 已实测通过 |
 | **Phase 2 短音频 ASR** | `openai/whisper-large-v3-turbo` | `2024-10-01` | `446.4 万` | `1.62 GB`（1 文件，FP16） | `candle_transformers::models::whisper` | 已实测通过 |
 | **Phase 3 稠密量化** | `Qwen/Qwen3.5-4B` | `2026-02-27` | `347.0 万` | `9.32 GB`（2 文件，BF16） | `mistralrs_core::vision_models::qwen3_5` | BF16 通过 / W4A16 运行通过·困惑度待达标 |
@@ -69,6 +69,20 @@
 | **稳态 HBM 漂移（红线 `<= 1.0%`）** | `inflight_count=0`，`inflight_bytes=0`，`workspace_bytes=265555968`（`253.25 MiB`），`steady_free_before=30790766592`，`steady_free_after=30717566976`，`total_bytes=31662800896`，`steady_drift_bytes=73199616`（`69.81 MiB`），**`steady_drift_pct=0.2312%`** | — | **PASS** |
 
 - **冷启动差值说明**：首轮冷启动 `cold_free_before=31218184192` → `cold_free_after=30790766592`，差值 `427417600` 字节（`407.62 MiB`，`1.3499%`），系 `WorkspaceArena` 扩展至 `253.25 MiB` 峰值常驻及 CANN 首次调用算子缓存所致；第二轮稳态复测漂移降至 `0.2312%`，且队列残留 `inflight_count=0`、`inflight_bytes=0`。
+
+### 4.1 扩展验证：多数据类型矩阵（免 `set_env.sh`）与 `Qwen/Qwen3-4B-Instruct-2507`（2026-12-23，提交 `78cdb82`）
+
+- **底层整数标量修复**：在 `crates/velta-cann/src/ffi/aclnn.rs` 新增 `create_alpha_scalar`，为 `add` / `inplace_add` / `sub` / `muls` 按张量类型生成匹配 `Scalar`（修复 CANN `9.2.1` 报错 `161002 EZ1001: Alpha dtype DT_FLOAT can't be cast to DT_INT64`），`velta-cann`（含 `velta-doctor`）单测 `32/32` 通过。
+- **`U32` 算子兼容修复**：在 `candle-core/src/cann_backend/mod.rs` 对 `DType::U32` 执行无损升宽至 `I64` 后调用二元、比较与 `where_cond` 算子（规避 CANN `9.2.1` 缺失 `DT_UINT32` 核函数）。
+- **免 `set_env.sh` 多数据类型矩阵（`cann_verify`）**：清除 5 个昇腾环境变量后实测 **`67/67` PASS**（退出码 `0`，`failed=[]`，覆盖 `BF16` / `F16` / `F64` / `I16` / `I64` / `U32` / `U8`），10 轮 HBM `free_before=31119306752`、`free_after=31119306752`、`drift_pct=0.0000`。
+- **`Qwen/Qwen3-4B-Instruct-2507`（`8.04 GB`，3 分片，`candle_real_verify --qwen3-4b-only`）**：退出码 `0`，**`status="PASS"`**（`passed=1`、`total=1`、`failed=[]`）：
+
+| 精度模式 | 末位 logits 余弦 | 最大绝对误差 | Top-1 匹配（CPU `12095` `" Paris"`） | 8-token 贪心解码 | 稳态 HBM 漂移（第 2 轮预热后，红线 `<= 1.0%`） | 状态 |
+| :--- | :---: | :---: | :---: | :--- | :--- | :---: |
+| **`F32`** | `0.9999999999985543` | `0.00005364418029785156` | `true`（`12095`） | `" Paris. The capital of Germany is Berlin"` | — | **PASS** |
+| **`BF16`** | `0.9999860830047341` | `0.1667013168334961` | `true`（`12095`） | `" Paris. The capital of Germany is Berlin"` | `487,424` B（**`0.0015%`**，`30295465984` → `30294978560`） | **PASS** |
+
+> 注：BF16 首轮冷启动差值 `742,158,336` B（`2.3439%`），系 `WorkspaceArena` 扩至 `workspace_bytes=782,857,728`（`746.6 MiB`）所致；第 2 轮预热复测漂移降至 `0.0015%`（`inflight_count=2`、`inflight_bytes=607,764`）。
 
 ---
 
