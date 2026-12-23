@@ -16,8 +16,8 @@
 | :--- | :--- | :---: |
 | **Phase 0** | 核对上游 `huggingface/candle` 源码契约，锁定算子缺口表与文档边界（零云机消耗） | 已完成 |
 | **Phase 1** | `velta-cann` 通用张量层补齐 + 免 `set_env.sh` 自动寻库 + 独立 `velta-doctor`，910B4 精度对齐并发 Crates.io | 910B4 全项实测通过（`88/88`、`52/52` Tier-1、免环境脚本），待发 Crates.io |
-| **Phase 2** | `huggingface/candle` 原生 Ascend/CANN 后端（文本生成 + Embedding + Whisper，上游 PR + `[patch.crates-io]`） | 910B4 `63/63` 通过（`4.20 MiB`，补丁包已导出）；完整预训练权重与上游 PR 待办 |
-| **Phase 3** | `EricLBuehler/mistral.rs` 集成（复用 candle 底座 + Tier-2 W4A16/MoE/Paged FA/`AclGraph` + OpenAI 服务 PR） | 910B4 内核与合成路由 `13/13` PASS（`w8a16_nz` 自动回退 ND V3）；预训练模型/压测/PR 待办 |
+| **Phase 2** | `huggingface/candle` 原生 Ascend/CANN 后端（`Qwen3-0.6B` + `Qwen3-Embedding-0.6B` + `whisper-large-v3-turbo`） | 910B4 `63/63` + 三大真实权重数值实测通过（`3/4`）；稳态 HBM 复测与上游 PR 待办 |
+| **Phase 3** | `EricLBuehler/mistral.rs` 集成（`Qwen3.5-4B` 稠密量化 + `Qwen4-35B-A3B`/`gemma-4-26B-A4B-it`/`gpt-oss-20b` MoE） | 910B4 内核与合成路由 `13/13` PASS（`w8a16_nz` 自动回退 ND V3）；真实模型/压测/PR 待办 |
 | **Phase 4** | `tracel-ai/burn` 独立外置 `burn-cann`（直发 Crates.io，推理 + Autodiff 反向训练精度对齐） | 910B4 `9/9` PASS（`10/10` 单测，0 漂移）；扩展用例与发 Crates.io 待办 |
 
 ## 昇腾 910B4 基线实测亮点（`2d401c2` · CANN 9.2.1）
@@ -64,6 +64,7 @@ cargo zigbuild --release --workspace --target aarch64-unknown-linux-gnu.2.28
 
 - 路线 C 架构基线与模块边界：[docs/SPEC.md](docs/SPEC.md)
 - 路线 C 演进路线图与书面验收标准（Phase 0–4）：[docs/ROADMAP.md](docs/ROADMAP.md)
+- 路线 C 真实预训练模型验收单（2026 热门模型基线）：[docs/ACCEPTANCE_ROUTE_C_MODELS.md](docs/ACCEPTANCE_ROUTE_C_MODELS.md)
 - Candle CANN 后端算子缺口与符号核验清单：[docs/CANDLE_BACKEND_GAP.md](docs/CANDLE_BACKEND_GAP.md)
 - Candle CANN 后端接入与补丁使用说明：[docs/CANDLE_CANN_USAGE.md](docs/CANDLE_CANN_USAGE.md)
 - `mistral.rs` Ascend CANN 契约与最小改动设计：[docs/MISTRALRS_CANN_DESIGN.md](docs/MISTRALRS_CANN_DESIGN.md)

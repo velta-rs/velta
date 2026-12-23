@@ -119,7 +119,7 @@ flowchart LR
 
 - **原生编译不可行（高 OOM / 爆盘风险）**：`mistral.rs` 含 `899` 个 `.rs` 文件（约 `533k` 行），默认依赖树带 `utoipa-swagger-ui`（`vendored`）、`axum`、`tokio`、`symphonia`、`llguidance`、`image` 等重型 crate。在 `4C / 8GB RAM / 50GB` 盘容器上直接编译 `mistralrs-cli` 极易触发内存耗尽或写满磁盘，并消耗大量卡时。
 - **推荐构建方式**：在本机 Windows 通过 `cargo zigbuild --target aarch64-unknown-linux-gnu --release` 交叉编译精简单二进制（关闭 `swagger-ui` 与 `code-execution`，按需开启 `ring` 规避部分 C 依赖构建问题），再同步产物至 910B4 运行验证（免 `set_env.sh` 寻库已在 `velta-cann` 实测通过）。
-- **单卡 32GB HBM 预算**（实测可用约 `29.49 GiB`）：优先使用 0.5B–3B BF16 稠密模型与小型 MoE/W4A16 模型完成 Step 3A–3C 验证，确保权重、KV 缓存与 `WorkspaceArena` 峰值留有余量；`50GB` 磁盘不叠加存放多份大型权重。
+- **单卡 32GB HBM 预算**（实测可用约 `29.49 GiB`）：Phase 3 真实模型已锁定为 `Qwen/Qwen3.5-4B`（稠密量化）与稀疏 MoE（首选 `Qwen/Qwen4-35B-A3B` 预量化，备选 `google/gemma-4-26B-A4B-it` / `openai/gpt-oss-20b`），详见 [ACCEPTANCE_ROUTE_C_MODELS.md](ACCEPTANCE_ROUTE_C_MODELS.md)。免费 `4C/8GB + 50GB` 盘装不下完整 BF16 MoE，真实 MoE 压测须切档 `16C/64GB + 100G` 或采用预量化权重；`50GB` 磁盘不叠加存放多份大型权重。
 
 ### 4.2 三步最小改动实施顺序
 

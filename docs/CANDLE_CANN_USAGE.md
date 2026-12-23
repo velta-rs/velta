@@ -1,6 +1,6 @@
 # Candle Ascend CANN 后端接入与使用说明
 
-> **基线信息**：基于上游 `huggingface/candle` 提交 `e3e84bd`（分支 `feat/cann-backend`，本地提交 `8bcf489`，补丁包 `scratch/candle-cann-backend.patch`）。依赖 `velta-cann` 通过运行时 `dlopen` 加载昇腾动态库，编译阶段不依赖 CANN SDK 头文件。
+> **基线信息**：基于上游 `huggingface/candle` 提交 `e3e84bd`（分支 `feat/cann-backend`，最新提交 `f7dbd5f`，补丁包 `scratch/candle-cann-backend.patch`）。依赖 `velta-cann` 通过运行时 `dlopen` 加载昇腾动态库，编译阶段不依赖 CANN SDK 头文件。
 
 ---
 
@@ -96,7 +96,20 @@ RUSTFLAGS="-C target-cpu=generic" cargo zigbuild --release \
 
 `cann_verify` 覆盖范围：全部 19 项 `UnaryOp`、6 项 `BinaryOp`、6 项 `CmpOp`（精确 `U8`）、5 项 `ReduceOp`（`argmin`/`argmax` 精确 `U32`）、`affine`/`powf`/`elu`/`where_cond`、`gather`/`index_select`/`scatter_set`/`scatter_add_set`/`index_add`、1D/2D 卷积与转置卷积、2D 平均/最大池化、1D/2D 上采样、2D/3D `matmul`、转置连续拷贝、RNG（`rand_uniform`/`rand_normal`），以及 Llama/BERT/Whisper 三类代表模型模块校验。
 
-### 3.2 算子语义差异处理
+### 3.2 真实预训练权重端到端实测（2026-12-23，Ascend 910B4 · CANN 9.2.1）
+
+新增 `candle-nn` 的 `Device::Cann` 分发与 `candle-transformers` 的 `candle_real_verify` 示例，并在 `cann_backend/mod.rs` 引入 `inflight` 延迟释放队列（阈值 `256` 块或 `512 MiB`）避免异步核函数执行期间提前 `aclrt_free`。在免费 `4C/8GB` 910B4 容器上实测结果（退出码 `1`，**`3/4`** 通过）：
+
+| 模型 / 检查项 | 实测指标 | 状态 |
+| :--- | :--- | :---: |
+| `Qwen/Qwen3-0.6B` | `logits_cosine=0.9999999999975063`，`max_abs_err=0.00004625`，`top1_match=true`（`12095` `" Paris"`），8-token：`" Paris. The capital of Italy is Rome"`（prefill `3.9s`，decode `0.4s`） | PASS |
+| `Qwen/Qwen3-Embedding-0.6B` | `dim=1024`，`min_cosine=0.9999999999943101`，`max_abs_err=3.77e-7`（CPU `5.2s` → NPU `5.1s`） | PASS |
+| `openai/whisper-large-v3-turbo` | `mel_shape=[1, 128, 3000]`，`encoder_cosine=0.9999998412130338`，`max_abs_err=0.02752`，`transcript_match=true`（CPU 与 NPU 均为 `32` token / `"And"`；编码器 `47.8s` → `0.5s`，解码 `13.5s` → `0.4s`） | PASS |
+| 冷启动至结束 HBM 差值（红线 `<= 1.0%`） | `drift_bytes=470376448`（`448.59 MiB`），`drift_pct=1.4856%`（`free_before=31209177088`，`free_after=30738800640`） | FAIL（待稳态复测） |
+
+说明：冷启动读取 `free_before` 时 `WorkspaceArena` 仅为初始 `16 MiB`，运行三组大模型后扩展至峰值常驻并叠加 CANN 首次算子缓存；`candle_real_verify` 在 `step > 0` 传入单 token 而 `TextDecoder::forward` 从位置 `0` 切 `positional_embedding`，故 CPU/NPU 一致解码出 `"And"`。详细归档见 [ACCEPTANCE_ROUTE_C_MODELS.md](ACCEPTANCE_ROUTE_C_MODELS.md)。
+
+### 3.3 算子语义差异处理
 
 - **`unary_round`**：首轮真机验证为 `62/63`，唯一差异是 `unary_round`（`cos=0.986258`、`max_err=1.000000`）。原因是 `aclnnRound` 采用 IEEE-754 银行家舍入（round-half-to-even），而 Candle CPU（`f32::round`）与 CUDA（`roundf`）采用远离零半值舍入（half-away-from-zero）。后端已改为组合实现 `sign(x) * floor(abs(x) + 0.5)`，二轮实测 `63/63` 通过。
 - **`gelu` 与 `gelu_erf`**：910B4 CANN 9.2.1 上实测确认 `aclnnGelu` 为 `tanh` 近似模式，直接用于 `UnaryOp::Gelu`；`UnaryOp::GeluErf` 使用精确组合式 `0.5 * x * (1.0 + erf(x * FRAC_1_SQRT_2))` 实现。
@@ -109,14 +122,14 @@ RUSTFLAGS="-C target-cpu=generic" cargo zigbuild --release \
 ### 4.1 提交上游 PR 前检查清单
 
 - [ ] `velta-cann` 发布至 crates.io，并将 `candle-core/Cargo.toml` 中的本地相对路径替换为正式版本号（`0.1`）。
-- [ ] 复核改动面（当前 `17` 个文件，`+2826 / -6` 行），确认未引入多余依赖或无关改动，且不包含任何本机路径或凭据。
+- [ ] 复核改动面（当前 `22` 个文件，`+3439 / -6` 行），确认未引入多余依赖或无关改动，且不包含任何本机路径或凭据。
 - [ ] 确认无 Ascend SDK 的 CI 环境能通过 `cargo test -p candle-core --lib` 与 `cargo check -p candle-core --features cann --all-targets`。
 - [ ] 与上游维护者确认新增公共接口命名：`DeviceLocation::Cann { npu_id }`、`Device::Cann`、`Storage::Cann`、`CustomOp*::cann_fwd`。
 - [ ] 在 PR 说明中写明 `unary_round` 舍入语义差异、`aclnnGelu` 近似模式、`GGUF` 暂不支持边界及 910B4 实测命令与结果。
 
 ### 4.2 尚未完成的验证项（待实测）
 
-- **完整预训练权重端到端验收**：当前 `cann_verify` 仅验证了合成确定性输入下的 Llama 文本生成模块、BERT Embedding 模块和 Whisper 双 `conv1d` 编码器模块，尚未在 Ascend 910B4 上完成三类模型的完整预训练权重对比（含 Whisper 真实短音频端到端转录）。
+- **稳态 HBM 双轮复测与 Whisper 全序列解码**：三大真实权重数值对齐已于 `2026-12-23` 实测通过，但预热后双轮稳态 HBM 漂移复测（排查 `448.59 MiB` 一次性差值）及 Whisper 全序列完整句子转录仍待实机补充。
 - **多数据类型算子矩阵复测**：`cann_verify` 当前以 `F32` 对照为主（及离散输出 `U8`/`U32`），`BF16`/`F16`/`F64`/`I16`/`U32` 全算子组合兼容性仍待补充实机测试。
 - **crates.io 发布与上游提交**：`velta-cann` 正式发布及向 `huggingface/candle` 提交 PR 尚未执行。
 - **Ascend 950PR 复测**：原生 `FP8`/`MXFP4` 能力尚未在 950PR 硬件上实测，当前相关占位类型继续返回不支持错误。
