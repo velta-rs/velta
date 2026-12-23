@@ -40,7 +40,7 @@ flowchart LR
   - [x] 待补算子全部标注“待 910B4 核验头文件/符号”，零猜测未核验 C 函数原型。
   - [x] 文档零禁词、零本机绝对路径、零明文凭据。
 
-### Phase 1：`velta-cann` 通用张量层补齐 + 免 `set_env.sh` 寻库 + `velta-doctor` 独立化（**910B4 全项实测通过，待发 Crates.io**）
+### Phase 1：`velta-cann` 通用张量层补齐 + 免 `set_env.sh` 寻库 + `velta-doctor` 独立化（**910B4 全项实测通过，已发布 [crates.io `velta-cann 0.1.0`](https://crates.io/crates/velta-cann)**）
 - **核心任务**：
   1. **Phase 1A（已完成）**：补齐 `DType::{I16, U32, F64}`、`Scalar`、`LoadedLibraries`、免 `set_env.sh` 自动寻库、独立 `velta-doctor` 与 `tools/probe_910b4_tier1_abi.sh`。
   2. **Phase 1B（910B4 实测完成）**：已完成 `aclnnop/*.h` 与 `libopapi.so` 符号采集、补齐 `50` 个 Tier-1 算子（含 `aclnnMaxPool2dWithIndices`，总计 **`88/88`**）、`Format::{Nchw, Ncl}` 自动升格、`aclGetRecentErrMsg()` 详情透出与 ELF64 `DT_NEEDED` / `libruntime_common.so` / `libtsdclient.so` 等运行时插件预加载，结果已归档至 [CANN_921_ABI.md](CANN_921_ABI.md)。
@@ -48,9 +48,9 @@ flowchart LR
   - [x] **离线构建**：`cargo clippy --workspace --all-targets -- -D warnings` `0` 警告；`cargo test --workspace` `167/167` 全绿；`cargo package -p velta-cann --list` 通过；除 `src/ffi/` 外全 crate `#![forbid(unsafe_code)]`。
   - [x] **精度对齐**：标准容器环境及免环境脚本下执行 `./velta-doctor --probe-950 --selftest-tier1 --json` 均退出码 `0`（`status=PASS`），`88/88` 符号齐全、BF16 MM `cosine=0.999999`（`max_abs_err=0.000488`，`elapsed_ms=863.431`）、`tier1_selftest` **`52/52` PASS**（含 6 个空间算子与 `max_pool2d_with_indices` 精确 `I32` 索引 `[5, 7, 13, 15]`，实测确认 `aclnnGelu` 为 `tanh` 近似模式）。
   - [x] **免环境脚本实测（910B4 实测通过）**：补加 `libruntime_common.so` 与 `libtsdclient.so` 预加载后，在 `env -u LD_LIBRARY_PATH -u ASCEND_HOME_PATH -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH -u ASCEND_TOOLKIT_HOME` 下执行 `./velta-doctor --probe-950 --selftest-tier1 --json` 退出码 `0`（`status=PASS`，自动定位 `/usr/local/Ascend/ascend-toolkit/latest`，`88/88` 符号，`52/52` Tier-1 通过）。
-  - [ ] **发布 Crates.io**：离线打包清单已通过，待用户确认时机后执行 `cargo publish`。
+  - [x] **发布 Crates.io**：已于 `2026-12-23` 发布 [`velta-cann v0.1.0`](https://crates.io/crates/velta-cann)（`18` 文件，`82.4 KiB` 压缩包，接口返回 `HTTP 200` / `max_version=0.1.0`）。
 
-### Phase 2：`huggingface/candle` 原生 Ascend/CANN 后端（**910B4 全项实测通过：`67/67` 多类型矩阵 + 四组真实权重 PASS；待发 Crates.io 与提上游 PR**）
+### Phase 2：`huggingface/candle` 原生 Ascend/CANN 后端（**910B4 全项实测通过：`67/67` 多类型矩阵 + 四组真实权重 PASS；待切换依赖版本与提上游 PR**）
 - **核心任务**：
   1. 在 `huggingface/candle` fork（`feat/cann-backend`，基线 `e3e84bdddd7166561f862054a54a82fa49bde1b8`，最新本地提交 `78cdb823f69c9cb1370d1330689c8b2362e35b48`，未推送）的 `candle-core` 新增可选 `cann` 特性（依赖 `velta-cann`，零编译期 SDK 依赖）与极薄 `cann_backend`（`CannDevice` / `CannStorage` / `dummy_cann_backend` + `Mutex<WorkspaceArena>` + `inflight` 延迟释放队列 + `bind_thread` TLS 快速路径 + `U32 -> I64` 无损升宽），并补充 `ArgSort::cann_fwd`、`candle-nn` 分发与 `candle_real_verify` 示例。
   2. 同步提供 `[patch.crates-io]` 使用样例与 `git format-patch` 补丁包，便于社区在 PR 合并前直接使用。
@@ -62,7 +62,7 @@ flowchart LR
   - [x] **稳态 HBM 核验（`cann_verify`）**：连续 10 轮 HBM 泄漏检查 `free_before=31136083968 free_after=31136083968 drift_pct=0.0000`（`0` 字节漂移）。
   - [x] **`[patch.crates-io]` 使用说明与补丁包导出**：已编写 [CANDLE_CANN_USAGE.md](CANDLE_CANN_USAGE.md)，并通过 `git format-patch --stdout e3e84bd..HEAD` 导出本地补丁包（`206,564` 字节，`git apply --reverse --check` 退出码 `0`；位于本地未入仓工作目录）。
   - [x] **多数据类型矩阵与 `Qwen/Qwen3-4B-Instruct-2507` 实测通过（2026-12-23，提交 `78cdb82`）**：修复 `velta-cann` 整数 `alpha` 标量（`create_alpha_scalar`）与 `candle` `U32 -> I64` 升宽后，免 `set_env.sh` `cann_verify` 达成 **`67/67` PASS**（`BF16`/`F16`/`F64`/`I16`/`I64`/`U32`/`U8`，`drift_pct=0.0000`）；`Qwen/Qwen3-4B-Instruct-2507`（`8.04 GB`，3 分片）`F32` `cosine=0.9999999999985543`、`BF16` `cosine=0.9999860830047341`（双模式 Top-1 匹配且 8-token 输出 `" Paris. The capital of Germany is Berlin"`），第 2 轮预热稳态 HBM 漂移 **`0.0015%`**（`<= 1.0%`）。
-  - [ ] **发布与上游提交**：`velta-cann` 发布至 Crates.io（并将 `candle-core/Cargo.toml` 相对路径改为正式版本号）与向 `huggingface/candle` 提交上游 PR 尚未执行。
+  - [ ] **上游提交**：`velta-cann v0.1.0` 已上线 crates.io；待将 `candle-core/Cargo.toml` 中相对路径改为正式版本号并向 `huggingface/candle` 提交上游 PR。
 
 ### Phase 3：`EricLBuehler/mistral.rs` Ascend/CANN 集成（**910B4 内核 `13/13` PASS + `gpt-oss-20b` `120s` 并发 `28/28` PASS；`Qwen3.5-4B` 最佳 `+2.28%` 待达标 `< 1.5%`**）
 - **核心任务**：
@@ -83,7 +83,7 @@ flowchart LR
   - [ ] **NZ 原生算子真机复测（950PR 待卡）**：910B4 CANN `9.2.1` 未实现 `aclnnWeightQuantBatchMatmulNz`（`361001 EZ9903`），需在支持 NZ 的硬件（如 950PR）上复测原生 `nz_active=true` 路径。
   - [ ] **上游 PR 与其余可选组件**：`swagger-ui`、`mistralrs-pyo3` 未交叉编译；向 `EricLBuehler/mistral.rs` 提交上游 PR 尚未执行。
 
-### Phase 4：`tracel-ai/burn` 独立外置后端 `burn-cann`（**910B4 标准与免环境双跑 `11/11` PASS · 退出码 `0`；待发 Crates.io**）
+### Phase 4：`tracel-ai/burn` 独立外置后端 `burn-cann`（**910B4 标准与免环境双跑 `11/11` PASS · 退出码 `0`；已发布 [crates.io `burn-cann 0.1.0`](https://crates.io/crates/burn-cann)**）
 - **核心任务**：
   1. 独立创建外置 crate `crates/burn-cann`（零 Fork 上游 `burn`，锁定 `burn-* = "=0.22.1"`，依赖 `velta-cann`，独立 `[workspace]` 并在根 `Cargo.toml` 加入 `exclude`），设计契约见 [BURN_CANN_DESIGN.md](BURN_CANN_DESIGN.md)。
   2. 达标后协同 `velta-cann` 发布 `burn-cann` 至 Crates.io。
@@ -93,7 +93,7 @@ flowchart LR
   - [x] **扩展验收全绿（标准与免 `set_env.sh` 双跑 `11/11` PASS，退出码 `0`）**：清除 5 个昇腾路径/加载器变量后同样自动寻库通过（`status="pass"`、`failed=[]`、零 stderr）；基础算子及广播矩阵乘全通过。
   - [x] **前向推理精度（MLP / CNN / Transformer 实测通过）**：`forward_mlp_cosine=0.9999999999999911`、`forward_cnn_cosine=0.9999999999999873`、`forward_transformer_cosine=0.9999999999999973`（均 `>= 0.9995`）。
   - [x] **Autodiff 20 步 SGD / Adam 与显存漂移（实测通过）**：SGD `grad_cosine=0.9999999999999932`、`monotonic=true`、`final_loss_diff=0.0`（`0.144388` → `0.107478`）；Adam（`lr=0.01`）`grad_cosine=0.9999999999999957`、`decreasing=true`、`max_loss_diff=7.45e-9`、`final_param_cosine=0.9999999999999877`（`0.109044` → `0.025135`）；标准与免环境 10 轮 HBM 均为 **`drift_bytes=0`（`drift_pct=0.0`）**。
-  - [ ] **发布 Crates.io**：待 `velta-cann` 发布后协同发布 `burn-cann`（`cargo publish` 需用户执行 `cargo login`）。
+  - [x] **发布 Crates.io**：已于 `2026-12-23` 依赖已发布的 `velta-cann v0.1.0` 发布 [`burn-cann v0.1.0`](https://crates.io/crates/burn-cann)（`24` 文件，`77.4 KiB` 压缩包，接口返回 `HTTP 200` / `max_version=0.1.0`）。
 
 ---
 

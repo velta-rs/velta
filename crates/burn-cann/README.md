@@ -8,7 +8,7 @@
 
 - 锁定 crates.io 稳定版 `burn-backend = "=0.22.1"` 与 `burn-tensor = "=0.22.1"`（零 Fork），不修改上游 Burn 源码。
 - 开发测试依赖挂载 `burn-autodiff = "=0.22.1"` 与 `burn-ndarray = "=0.22.1"`，用于 CPU 参考输出与梯度对齐。
-- 本 crate 声明独立 `[workspace]` 表，可单独构建、测试和打包；待 `velta-cann` 发布至 crates.io 后再协同发布。
+- 本 crate 声明独立 `[workspace]` 表，可单独构建、测试和打包；已协同 [`velta-cann 0.1.0`](https://crates.io/crates/velta-cann) 发布至 [`crates.io`](https://crates.io/crates/burn-cann)。
 
 ## 设计要点
 
@@ -50,4 +50,4 @@ cargo zigbuild --release --example burn_cann_verify --target aarch64-unknown-lin
 待完成事项：
 - [x] 修复 `float_matmul` 对 `3D × 2D` 广播矩阵乘的处理，并在 Ascend 910B4 验证通过。
 - [x] 补充独立 CNN 前向、20 步 SGD / Adam（`lr=0.01`）训练、免 `set_env.sh` 专项真机验收（`11/11` PASS）及 `< 500` 行模块化拆分。
-- [ ] 待 `velta-cann` 发布至 crates.io 后，协同发布 `burn-cann`。
+- [x] 已于 `2026-12-23` 协同 [`velta-cann v0.1.0`](https://crates.io/crates/velta-cann) 发布 [`burn-cann v0.1.0`](https://crates.io/crates/burn-cann) 至 crates.io。
