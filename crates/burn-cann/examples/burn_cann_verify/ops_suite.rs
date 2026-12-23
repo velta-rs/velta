@@ -1,30 +1,16 @@
-//! Live Ascend 910B4 parity, forward, autodiff training, and HBM leak verification binary.
-//!
-//! Emits a single JSON object to stdout with keys:
-//! `status`, `passed`, `total`, `failed`, `forward_mlp_cosine`, `forward_transformer_cosine`,
-//! `autodiff_losses`, `autodiff_loss_monotonic`, `autodiff_grad_cosine`, `hbm`.
+//! Shared tensor helpers and core operator parity tests for `burn_cann_verify`.
 
-#![allow(deprecated)]
-
-use std::panic::{catch_unwind, AssertUnwindSafe};
-
-use burn_autodiff::Autodiff;
 use burn_backend::ops::{
-    ActivationOps, AttentionModuleOptions, ConvOptions, FloatTensorOps, InterpolateMode,
-    InterpolateOptions, ModuleOps,
+    ActivationOps, ConvOptions, FloatTensorOps, InterpolateMode, InterpolateOptions, ModuleOps,
 };
 use burn_backend::tensor::IndexingUpdateOp;
-use burn_backend::{
-    read_sync, AutodiffBackend, Backend, BoolDType, IntDType, Scalar, Shape, Slice, TensorData,
-};
+use burn_backend::{read_sync, Backend, BoolDType, IntDType, Scalar, Shape, Slice, TensorData};
 use burn_cann::{CannBackend, CannDevice};
 use burn_ndarray::{NdArray, NdArrayDevice};
-use serde_json::json;
 
-type AdCann = Autodiff<CannBackend>;
-type AdNd = Autodiff<NdArray>;
+use crate::Suite;
 
-fn read_f32<B: Backend>(t: B::FloatTensorPrimitive) -> Vec<f32> {
+pub(crate) fn read_f32<B: Backend>(t: B::FloatTensorPrimitive) -> Vec<f32> {
     read_sync(B::float_into_data(t))
         .expect("read float")
         .convert_dtype(burn_backend::DType::F32)
@@ -32,7 +18,7 @@ fn read_f32<B: Backend>(t: B::FloatTensorPrimitive) -> Vec<f32> {
         .expect("f32 vec")
 }
 
-fn read_i64<B: Backend>(t: B::IntTensorPrimitive) -> Vec<i64> {
+pub(crate) fn read_i64<B: Backend>(t: B::IntTensorPrimitive) -> Vec<i64> {
     read_sync(B::int_into_data(t))
         .expect("read int")
         .convert_dtype(burn_backend::DType::I64)
@@ -40,7 +26,7 @@ fn read_i64<B: Backend>(t: B::IntTensorPrimitive) -> Vec<i64> {
         .expect("i64 vec")
 }
 
-fn read_bool<B: Backend>(t: B::BoolTensorPrimitive) -> Vec<bool> {
+pub(crate) fn read_bool<B: Backend>(t: B::BoolTensorPrimitive) -> Vec<bool> {
     read_sync(B::bool_into_data(t))
         .expect("read bool")
         .into_bytes()
@@ -50,15 +36,23 @@ fn read_bool<B: Backend>(t: B::BoolTensorPrimitive) -> Vec<bool> {
         .collect()
 }
 
-fn f32_tensor<B: Backend>(vals: Vec<f32>, shape: impl Into<Shape>, dev: &B::Device) -> B::FloatTensorPrimitive {
+pub(crate) fn f32_tensor<B: Backend>(
+    vals: Vec<f32>,
+    shape: impl Into<Shape>,
+    dev: &B::Device,
+) -> B::FloatTensorPrimitive {
     B::float_from_data(TensorData::new(vals, shape), dev)
 }
 
-fn i32_tensor<B: Backend>(vals: Vec<i32>, shape: impl Into<Shape>, dev: &B::Device) -> B::IntTensorPrimitive {
+pub(crate) fn i32_tensor<B: Backend>(
+    vals: Vec<i32>,
+    shape: impl Into<Shape>,
+    dev: &B::Device,
+) -> B::IntTensorPrimitive {
     B::int_from_data(TensorData::new(vals, shape), dev)
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len(), "cosine len mismatch: {} vs {}", a.len(), b.len());
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
@@ -79,155 +73,25 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "diff len mismatch: {} vs {}", a.len(), b.len());
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
-fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+pub(crate) fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
             (u * 2.0 - 1.0) * scale
         })
         .collect()
 }
 
-struct Suite {
-    passed: usize,
-    total: usize,
-    failed: Vec<String>,
-}
-
-impl Suite {
-    fn new() -> Self {
-        Self {
-            passed: 0,
-            total: 0,
-            failed: Vec::new(),
-        }
-    }
-
-    fn run(&mut self, name: &str, f: impl FnOnce() -> Result<(), String>) {
-        self.total += 1;
-        match catch_unwind(AssertUnwindSafe(f)) {
-            Ok(Ok(())) => self.passed += 1,
-            Ok(Err(msg)) => self.failed.push(format!("{name}: {msg}")),
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("panic");
-                self.failed.push(format!("{name}: panic: {msg}"));
-            }
-        }
-    }
-}
-
-fn run_mlp<B: Backend>(dev: &B::Device) -> Vec<f32> {
-    let x = f32_tensor::<B>(det_vec(4 * 16, 1, 0.8), [4, 16], dev);
-    let w1 = f32_tensor::<B>(det_vec(16 * 32, 2, 0.3), [16, 32], dev);
-    let b1 = f32_tensor::<B>(det_vec(32, 3, 0.1), [32], dev);
-    let w2 = f32_tensor::<B>(det_vec(32 * 8, 4, 0.3), [32, 8], dev);
-    let b2 = f32_tensor::<B>(det_vec(8, 5, 0.1), [8], dev);
-    let h = B::relu(B::linear(x, w1, Some(b1)));
-    let y = B::linear(h, w2, Some(b2));
-    read_f32::<B>(y)
-}
-
-fn run_transformer_block<B: Backend>(dev: &B::Device) -> Vec<f32> {
-    let (bsz, seq, d_model, n_heads, head_dim) = (2, 4, 8, 2, 4);
-    let x = f32_tensor::<B>(det_vec(bsz * seq * d_model, 11, 0.7), [bsz, seq, d_model], dev);
-    let g1 = f32_tensor::<B>(vec![1.0; d_model], [d_model], dev);
-    let bt1 = f32_tensor::<B>(vec![0.0; d_model], [d_model], dev);
-    let wq = f32_tensor::<B>(det_vec(d_model * d_model, 12, 0.3), [d_model, d_model], dev);
-    let wk = f32_tensor::<B>(det_vec(d_model * d_model, 13, 0.3), [d_model, d_model], dev);
-    let wv = f32_tensor::<B>(det_vec(d_model * d_model, 14, 0.3), [d_model, d_model], dev);
-    let wo = f32_tensor::<B>(det_vec(d_model * d_model, 15, 0.3), [d_model, d_model], dev);
-    let g2 = f32_tensor::<B>(vec![1.0; d_model], [d_model], dev);
-    let bt2 = f32_tensor::<B>(vec![0.0; d_model], [d_model], dev);
-    let w_up = f32_tensor::<B>(det_vec(d_model * 16, 16, 0.25), [d_model, 16], dev);
-    let w_dn = f32_tensor::<B>(det_vec(16 * d_model, 17, 0.25), [16, d_model], dev);
-
-    let h = B::layer_norm(x.clone(), g1, Some(bt1), 1e-5);
-    let q = B::float_permute(
-        B::float_reshape(B::linear(h.clone(), wq, None), Shape::from([bsz, seq, n_heads, head_dim])),
-        &[0, 2, 1, 3],
-    );
-    let k = B::float_permute(
-        B::float_reshape(B::linear(h.clone(), wk, None), Shape::from([bsz, seq, n_heads, head_dim])),
-        &[0, 2, 1, 3],
-    );
-    let v = B::float_permute(
-        B::float_reshape(B::linear(h, wv, None), Shape::from([bsz, seq, n_heads, head_dim])),
-        &[0, 2, 1, 3],
-    );
-    let attn = B::attention(q, k, v, None, None, AttentionModuleOptions::default());
-    let attn = B::float_reshape(
-        B::float_permute(attn, &[0, 2, 1, 3]),
-        Shape::from([bsz, seq, d_model]),
-    );
-    let x = B::float_add(x, B::linear(attn, wo, None));
-
-    // Exercise RMSNorm decomposition alongside LayerNorm.
-    let h2 = B::layer_norm(x.clone(), g2.clone(), Some(bt2), 1e-5);
-    let sq = B::float_mean_dim(B::float_mul(h2.clone(), h2.clone()), 2);
-    let rms = B::float_mul(
-        B::float_div(h2, B::float_sqrt(B::float_add_scalar(sq, Scalar::Float(1e-5)))),
-        B::float_reshape(g2, Shape::from([1, 1, d_model])),
-    );
-    let ff = B::linear(B::gelu(B::linear(rms, w_up, None)), w_dn, None);
-    let out = B::float_add(x, ff);
-    read_f32::<B>(out)
-}
-
-fn mlp_step_loss_and_grads<AB: AutodiffBackend>(
-    w1_data: &[f32],
-    b1_data: &[f32],
-    w2_data: &[f32],
-    b2_data: &[f32],
-    x_data: &[f32],
-    y_data: &[f32],
-    dev: &AB::Device,
-) -> (f32, Vec<Vec<f32>>, Vec<Vec<f32>>) {
-    let w1 = AB::float_set_require_grad(f32_tensor::<AB>(w1_data.to_vec(), [6, 12], dev), true);
-    let b1 = AB::float_set_require_grad(f32_tensor::<AB>(b1_data.to_vec(), [12], dev), true);
-    let w2 = AB::float_set_require_grad(f32_tensor::<AB>(w2_data.to_vec(), [12, 3], dev), true);
-    let b2 = AB::float_set_require_grad(f32_tensor::<AB>(b2_data.to_vec(), [3], dev), true);
-    let x = f32_tensor::<AB>(x_data.to_vec(), [8, 6], dev);
-    let y = f32_tensor::<AB>(y_data.to_vec(), [8, 3], dev);
-
-    let h = AB::relu(AB::linear(x, w1.clone(), Some(b1.clone())));
-    let pred = AB::linear(h, w2.clone(), Some(b2.clone()));
-    let diff = AB::float_sub(pred, y);
-    let loss = AB::float_mean(AB::float_mul(diff.clone(), diff));
-    let loss_val = read_f32::<AB>(loss.clone())[0];
-
-    let grads = AB::backward(loss);
-    let params = [w1, b1, w2, b2];
-    let p_vals = params.iter().map(|p| read_f32::<AB>(p.clone())).collect();
-    let g_vals = params
-        .iter()
-        .map(|p| {
-            let g = AB::grad(p, &grads).expect("missing grad");
-            read_f32::<AB::InnerBackend>(g)
-        })
-        .collect();
-    (loss_val, p_vals, g_vals)
-}
-
-fn sgd_update(params: &mut [Vec<f32>], grads: &[Vec<f32>], lr: f32) {
-    for (p, g) in params.iter_mut().zip(grads.iter()) {
-        for (pv, gv) in p.iter_mut().zip(g.iter()) {
-            *pv -= lr * *gv;
-        }
-    }
-}
-
-fn check_core_ops(suite: &mut Suite, cdev: &CannDevice, ndev: &NdArrayDevice) {
+pub(crate) fn check_core_ops(suite: &mut Suite, cdev: &CannDevice, ndev: &NdArrayDevice) {
     suite.run("unary_parity", || {
         let vals = vec![-2.5f32, -1.5, -0.5, 0.25, 0.5, 1.5, 2.5, 3.2];
         let tc = f32_tensor::<CannBackend>(vals.clone(), [8], cdev);
@@ -328,7 +192,6 @@ fn check_core_ops(suite: &mut Suite, cdev: &CannDevice, ndev: &NdArrayDevice) {
             return Err("argmin mismatch".into());
         }
         let b2c = f32_tensor::<CannBackend>(bv.clone(), [4, 3], cdev);
-        // burn-ndarray 0.22.1 low-level FloatTensorOps::float_matmul expects equal ranks.
         let b2n = f32_tensor::<NdArray>(bv, [1, 4, 3], ndev);
         let mc = read_f32::<CannBackend>(CannBackend::float_matmul(ac.clone(), b2c));
         let mn = read_f32::<NdArray>(NdArray::float_matmul(an.clone(), b2n));
@@ -419,137 +282,4 @@ fn check_core_ops(suite: &mut Suite, cdev: &CannDevice, ndev: &NdArrayDevice) {
         }
         Ok(())
     });
-}
-
-fn main() {
-    let cdev = CannDevice::new(0);
-    let ndev = NdArrayDevice::Cpu;
-    let mut suite = Suite::new();
-
-    check_core_ops(&mut suite, &cdev, &ndev);
-
-    let mut mlp_cos = 0.0f64;
-    suite.run("forward_mlp", || {
-        let a = run_mlp::<CannBackend>(&cdev);
-        let b = run_mlp::<NdArray>(&ndev);
-        mlp_cos = cosine(&a, &b);
-        if mlp_cos < 0.9995 {
-            return Err(format!("forward_mlp_cosine={mlp_cos} < 0.9995"));
-        }
-        Ok(())
-    });
-
-    let mut tf_cos = 0.0f64;
-    suite.run("forward_transformer", || {
-        let a = run_transformer_block::<CannBackend>(&cdev);
-        let b = run_transformer_block::<NdArray>(&ndev);
-        tf_cos = cosine(&a, &b);
-        if tf_cos < 0.9995 {
-            return Err(format!("forward_transformer_cosine={tf_cos} < 0.9995"));
-        }
-        Ok(())
-    });
-
-    let mut losses = Vec::new();
-    let mut monotonic = false;
-    let mut grad_cos = 0.0f64;
-    suite.run("autodiff_training", || {
-        let w1 = det_vec(6 * 12, 41, 0.4);
-        let b1 = det_vec(12, 42, 0.05);
-        let w2 = det_vec(12 * 3, 43, 0.4);
-        let b2 = det_vec(3, 44, 0.05);
-        let x = det_vec(8 * 6, 45, 0.8);
-        let y = det_vec(8 * 3, 46, 0.5);
-
-        let (_, mut params, gc) = mlp_step_loss_and_grads::<AdCann>(&w1, &b1, &w2, &b2, &x, &y, &cdev);
-        let (_, _, gn) = mlp_step_loss_and_grads::<AdNd>(&w1, &b1, &w2, &b2, &x, &y, &ndev);
-        grad_cos = gc.iter().zip(gn.iter()).map(|(a, b)| cosine(a, b)).fold(1.0f64, f64::min);
-        if grad_cos < 0.999 {
-            return Err(format!("autodiff_grad_cosine={grad_cos} < 0.999"));
-        }
-
-        let lr = 0.1f32;
-        for _ in 0..10 {
-            let (loss, _, g) = mlp_step_loss_and_grads::<AdCann>(
-                &params[0], &params[1], &params[2], &params[3], &x, &y, &cdev,
-            );
-            losses.push(f64::from(loss));
-            sgd_update(&mut params, &g, lr);
-        }
-        monotonic = losses.windows(2).all(|w| w[1] <= w[0] + 1e-6)
-            && losses.first().zip(losses.last()).is_some_and(|(f, l)| l < f);
-        if !monotonic {
-            return Err(format!("losses not monotonic decreasing: {losses:?}"));
-        }
-        Ok(())
-    });
-
-    let mut hbm = json!({
-        "free_before": 0u64,
-        "free_after": 0u64,
-        "total": 0u64,
-        "drift_bytes": 0i64,
-        "drift_pct": 0.0f64,
-    });
-    suite.run("hbm_leak_10_rounds", || {
-        let x = det_vec(8 * 6, 51, 0.7);
-        let y = det_vec(8 * 3, 52, 0.5);
-        let mut params = vec![
-            det_vec(6 * 12, 53, 0.4),
-            det_vec(12, 54, 0.05),
-            det_vec(12 * 3, 55, 0.4),
-            det_vec(3, 56, 0.05),
-        ];
-        // Warmup round to stabilize workspace and driver pools.
-        let (_, _, wg) = mlp_step_loss_and_grads::<AdCann>(
-            &params[0], &params[1], &params[2], &params[3], &x, &y, &cdev,
-        );
-        sgd_update(&mut params, &wg, 0.05);
-        cdev.sync_and_reclaim().map_err(|e| e.to_string())?;
-        let before = cdev.mem_info().map_err(|e| e.to_string())?;
-
-        for _ in 0..10 {
-            let (_, _, g) = mlp_step_loss_and_grads::<AdCann>(
-                &params[0], &params[1], &params[2], &params[3], &x, &y, &cdev,
-            );
-            sgd_update(&mut params, &g, 0.05);
-            cdev.sync_and_reclaim().map_err(|e| e.to_string())?;
-        }
-        let after = cdev.mem_info().map_err(|e| e.to_string())?;
-        let drift_bytes = before.free_bytes as i64 - after.free_bytes as i64;
-        let drift_pct = if before.total_bytes > 0 {
-            (drift_bytes.unsigned_abs() as f64 / before.total_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-        hbm = json!({
-            "free_before": before.free_bytes,
-            "free_after": after.free_bytes,
-            "total": after.total_bytes,
-            "drift_bytes": drift_bytes,
-            "drift_pct": drift_pct,
-        });
-        if drift_pct >= 0.1 {
-            return Err(format!("HBM drift_pct={drift_pct} >= 0.1%"));
-        }
-        Ok(())
-    });
-
-    let ok = suite.failed.is_empty();
-    let out = json!({
-        "status": if ok { "pass" } else { "fail" },
-        "passed": suite.passed,
-        "total": suite.total,
-        "failed": suite.failed,
-        "forward_mlp_cosine": mlp_cos,
-        "forward_transformer_cosine": tf_cos,
-        "autodiff_losses": losses,
-        "autodiff_loss_monotonic": monotonic,
-        "autodiff_grad_cosine": grad_cos,
-        "hbm": hbm,
-    });
-    println!("{out}");
-    if !ok {
-        std::process::exit(1);
-    }
 }

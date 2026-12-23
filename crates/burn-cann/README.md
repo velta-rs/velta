@@ -2,7 +2,7 @@
 
 面向华为昇腾 CANN 9.x 的独立 Burn 后端 crate，复用 `velta-cann` 的运行时动态加载接口，零编译期昇腾 SDK 依赖，全库 `#![forbid(unsafe_code)]`。
 
-> **当前状态（2026-12-22）**：已完成离线检查（`clippy` `0` 警告、`10/10` 单测、`cargo package --list --allow-dirty` 退出码 `0`）与 ARM64 交叉编译（三轮产物 `5,642,576` 字节）。在 Ascend 910B4 真机三轮运行 `burn_cann_verify` 结果为 **`9/9` 通过、退出码 `0`（`status="pass"`）**：基础算子与 `3D×2D` / `3D×3D` 矩阵乘、MLP/Transformer 前向、Autodiff 10 步训练与首步梯度对齐、10 轮 HBM 零漂移全部通过。
+> **当前状态（2026-12-23）**：已完成代码模块化拆分（`src/` 与 `examples/` 下全部 `.rs` 文件均 `< 500` 行，最长 `src/tensor.rs` 为 `497` 行）、离线检查（`clippy` `0` 警告、`10/10` 单测、`rustdoc` `0` 警告、`cargo package --list --allow-dirty` 退出码 `0`）与 ARM64 交叉编译（产物 `5,647,920` 字节）。在 Ascend 910B4 真机标准环境与清除 5 个昇腾环境变量下双跑 `burn_cann_verify` 均达成 **`11/11` 通过、退出码 `0`（`status="pass"`）**：基础算子与广播矩阵乘、MLP/CNN/Transformer 前向、Autodiff 20 步 SGD 与 Adam 训练及首步梯度对齐、10 轮 HBM 零漂移全部通过。
 
 ## 依赖策略
 
@@ -31,23 +31,23 @@ cargo package --list --allow-dirty
 cargo zigbuild --release --example burn_cann_verify --target aarch64-unknown-linux-gnu.2.28
 ```
 
-## 真机验收程序与实测结果（2026-12-22）
+## 真机验收程序与实测结果（2026-12-23）
 
-`examples/burn_cann_verify.rs` 在昇腾 910B4 上输出单对象 JSON，覆盖基础算子对齐、MLP 与 Transformer 前向推理（余弦 `>= 0.9995`）、`Autodiff<CannBackend>` 10 步训练与首步梯度对齐（余弦 `>= 0.999`）以及 10 轮显存漂移检查。
+`examples/burn_cann_verify/` 在昇腾 910B4 上输出单对象 JSON，覆盖基础算子对齐、MLP/CNN/Transformer 前向推理（余弦 `>= 0.9995`）、`Autodiff<CannBackend>` 20 步 SGD 与 Adam 训练及首步梯度对齐（余弦 `>= 0.999`）以及 10 轮显存漂移检查。
 
-实测环境：GitCode Notebook · Ascend `910B4`（`32768 MB` HBM）· `CANN 9.2.1` · `aarch64`；三轮 ARM64 产物 `5,642,576` 字节，远端 `sha256sum` 校验通过（`f555a5c5578c8745ebde4130a30d988ebc55700780c6e07cfbdb6c80b85411d7`）。
+实测环境：GitCode Notebook · Ascend `910B4`（`32768 MB` HBM）· `CANN 9.2.1` · `aarch64`；ARM64 产物 `5,647,920` 字节，远端 `sha256sum` 校验通过（`eaa0ef9bd3f85accc7ced3d4492b117fe9b9e5194237fbc39e7f8c184247f3be`）。
 
-| 检查项 | 实测结果 | 状态 |
+| 检查项 | 实测结果（标准环境 & 免 `set_env.sh` 环境） | 状态 |
 | :--- | :--- | :---: |
-| 整程序汇总 | `passed=9`、`total=9`、`status="pass"`、`failed=[]`、退出码 `0` | 通过 |
+| 整程序汇总（标准 / 免环境） | 均为 `passed=11`、`total=11`、`status="pass"`、`failed=[]`、退出码 `0`、零 stderr | 通过 |
 | MLP 前向推理（相对 `burn-ndarray`） | `forward_mlp_cosine=0.9999999999999911`（阈值 `>= 0.9995`） | 通过 |
+| CNN 前向推理（相对 `burn-ndarray`） | `forward_cnn_cosine=0.9999999999999873`（阈值 `>= 0.9995`） | 通过 |
 | Transformer 前向推理（相对 `burn-ndarray`） | `forward_transformer_cosine=0.9999999999999973`（阈值 `>= 0.9995`） | 通过 |
-| Autodiff 首步梯度对齐 | `autodiff_grad_cosine=0.9999999999999932`（阈值 `>= 0.999`） | 通过 |
-| Autodiff 10 步 SGD 训练 | `autodiff_loss_monotonic=true`（`0.1443883180618286` → `0.12126147747039795`） | 通过 |
-| 10 轮 HBM 泄漏检查 | `free_before=31158333440`、`free_after=31158333440`、`total=31662800896`、`drift_bytes=0`、`drift_pct=0.0` | 通过 |
-| `reduce_and_matmul_parity` | 修复 `matmul_output_shape` 左补 `1` 广播与 `ND×2D` 展平 `mm`，并在用例侧向 `burn-ndarray 0.22.1` 传入等秩 `[1,4,3]`（同时补测 `3D×3D`） | 通过 |
+| Autodiff 20 步 SGD 训练 | `grad_cosine=0.9999999999999932`、`monotonic=true`、`final_loss_diff=0.0`（`0.1443883180618286` → `0.10747790336608887`） | 通过 |
+| Autodiff 20 步 Adam 训练（`lr=0.01`） | `grad_cosine=0.9999999999999957`、`decreasing=true`、`max_loss_diff=7.450580596923828e-9`、`final_param_cosine=0.9999999999999877`（`0.10904386639595032` → `0.025135155767202377`） | 通过 |
+| 10 轮 HBM 泄漏检查（标准 / 免环境） | 标准 `31161143296` → `31161143296`；免环境 `31160827904` → `31160827904`（`total=31662800896`、`drift_bytes=0`、`drift_pct=0.0`） | 通过 |
 
 待完成事项：
-- [x] 修复 `float_matmul` 对 `3D × 2D` 广播矩阵乘的处理，并在 Ascend 910B4 重新运行 `burn_cann_verify` 确认 `9/9` 通过。
-- [ ] 补充独立 CNN 前向、Adam 优化器、20+ 步训练与免 `set_env.sh` 专项真机验收。
+- [x] 修复 `float_matmul` 对 `3D × 2D` 广播矩阵乘的处理，并在 Ascend 910B4 验证通过。
+- [x] 补充独立 CNN 前向、20 步 SGD / Adam（`lr=0.01`）训练、免 `set_env.sh` 专项真机验收（`11/11` PASS）及 `< 500` 行模块化拆分。
 - [ ] 待 `velta-cann` 发布至 crates.io 后，协同发布 `burn-cann`。

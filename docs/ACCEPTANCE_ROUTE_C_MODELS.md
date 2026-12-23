@@ -119,3 +119,9 @@
 | **稳态 HBM 漂移（红线 `<= 1.0%`）** | `steady_before=14,795,628,544`（60s）→ `steady_after=14,795,689,984`（120s），`steady_drift_bytes=61,440`，**`steady_drift_pct=0.000194%`**；释放后 `29,887,717,376` / `31,662,800,896` | **PASS** |
 
 - **时长与算力说明**：因 GitCode 免费容器会话即将到期（回收结果时仅剩 `00:00:24`），本轮并发压测按 `120s` 实测（`600s` 长稳压测仍维持待补测）。临时远程分支 `ci-bin` 已删除，GitCode Notebook 已停止释放（UI 显示 `Notebook 已停止`）；HiDevLab `100` 卡时未动用（`0` 消耗）。
+
+---
+
+## 6. Phase 4 实测结果归档：`burn-cann`（2026-12-23，Ascend 910B4 · CANN 9.2.1）
+
+已完成 `crates/burn-cann` 模块化拆分（`src/` 与 `examples/` 下全部 `.rs` 文件 `< 500` 行，最长 `src/tensor.rs` `497` 行），ARM64 `burn_cann_verify`（`5,647,920` 字节，`sha256=eaa0ef9bd3f85accc7ced3d4492b117fe9b9e5194237fbc39e7f8c184247f3be`）在标准环境与清除 5 个昇腾环境变量下双跑均为 **`11/11` PASS**（退出码 `0`，`failed=[]`，零 stderr）：MLP `0.9999999999999911`、CNN `0.9999999999999873`、Transformer `0.9999999999999973`、20 步 SGD（`grad_cosine=0.9999999999999932`、`monotonic=true`、`final_loss_diff=0.0`）、20 步 Adam `lr=0.01`（`grad_cosine=0.9999999999999957`、`decreasing=true`、`max_loss_diff=7.45e-9`、`final_param_cosine=0.9999999999999877`）、10 轮 HBM **`drift_bytes=0`（`0.0%`）**。详见 [../crates/burn-cann/README.md](../crates/burn-cann/README.md)。

@@ -1,6 +1,6 @@
 # Phase 4 `burn-cann` 架构与接口契约设计
 
-> **状态**：本文保留 Stage 1 设计契约基线；后续 `crates/burn-cann` 实现、ARM64 交叉编译及 2026-12-22 Ascend 910B4 实测结果（`burn_cann_verify` **`8/9`、退出码 `1`**，`reduce_and_matmul_parity` 报 `RankMismatch { left: 3, right: 2 }`；待修复重测）统一记录于 [ROADMAP.md](ROADMAP.md) 与 [../crates/burn-cann/README.md](../crates/burn-cann/README.md)。
+> **状态**：本文保留 Stage 1 设计契约基线；后续 `crates/burn-cann` 实现、`< 500` 行模块化拆分、ARM64 交叉编译及 2026-12-23 Ascend 910B4 实测结果（标准环境与免 `set_env.sh` 均达成 `burn_cann_verify` **`11/11` PASS、退出码 `0`**，含 CNN/MLP/Transformer 前向、20 步 SGD/Adam 训练与 `0` HBM 漂移；`sha256=eaa0ef9bd3f85accc7ced3d4492b117fe9b9e5194237fbc39e7f8c184247f3be`）统一记录于 [ROADMAP.md](ROADMAP.md) 与 [../crates/burn-cann/README.md](../crates/burn-cann/README.md)。
 > **目标**：在不修改上游 `tracel-ai/burn` 源码（零 Fork）的前提下，新增独立外置 crate `burn-cann`，复用 `velta-cann`（`88` 个已核验 ACLNN 算子，运行时 `dlopen`、零编译期 Ascend SDK 依赖），支持 MLP / Transformer / CNN 前向推理与 `burn-autodiff` 反向训练。
 
 ---

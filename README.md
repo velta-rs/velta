@@ -5,7 +5,7 @@
 ## 架构概览与模块边界
 
 - **`crates/velta-cann`（对外开源主干，目标 Crates.io）**：独立可复用的安全昇腾 CANN 9.2.1 运行时封装，运行时动态加载 `libascendcl.so` / `libnnopbase.so` / `libopapi.so`（编译期零 NPU 依赖），`unsafe` 严格隔离在 `src/ffi/` 内，提供 RAII 设备/流/事件、异步锁页 DMA、双代硬件能力探测（`910B` / `310P` / `950PR`）、256B 对齐 `WeightArena`、稳态零分配 `WorkspaceArena`、`88` 个 910B4 实测 ACLNN 算子（含 `aclnnSwiGlu` 与 `aclnnGroupedMatmulV4/WeightNz`）、`Format::{Nchw, Ncl, Nd, FractalNz}`、免 `set_env.sh` 自动寻库、独立 `velta-doctor` CLI（`694.6 KiB` ARM64）与 `AclGraph`。
-- **`crates/burn-cann`（独立外置 Burn 后端，根 `Cargo.toml` 已 `exclude`）**：零 Fork 锁定 `burn-backend`/`burn-tensor = "=0.22.1"`，全库 `#![forbid(unsafe_code)]`，复用 `velta-cann` 运行时动态加载；910B4 三轮实测 **`9/9` PASS**（退出码 `0`，`10/10` 单测通过，MLP/Transformer/Autodiff/广播矩阵乘/HBM `0` 漂移全绿）。
+- **`crates/burn-cann`（独立外置 Burn 后端，根 `Cargo.toml` 已 `exclude`）**：零 Fork 锁定 `burn-backend`/`burn-tensor = "=0.22.1"`，全库 `#![forbid(unsafe_code)]`，`src/` 与 `examples/` 全部 `.rs` 均 `< 500` 行，复用 `velta-cann` 运行时动态加载；910B4 标准环境与免 `set_env.sh` 双跑 **`11/11` PASS**（退出码 `0`，`10/10` 单测通过，MLP/CNN/Transformer/20 步 SGD·Adam/广播矩阵乘/HBM `0` 漂移全绿）。
 - **`crates/velta-infer`（收敛边界：差异化参考引擎）**：全 Crate `#![forbid(unsafe_code)]`，不再追逐冷门新模型，保留已验通 6 套跨家族主干（`qwen3`、`llama`、`qwen3_5`、`nemotron_h`、`qwen3_moe`、`qwen4`）与 64 路并发 OpenAI HTTP/SSE、`velta microbench`、`velta eval-ppl`，聚焦 **`ChaCha20-Poly1305` 磁盘密文流式内存解密**。
 - **`crates/velta-capi` & `include/velta.h`（收敛边界：嵌入式 C-ABI）**：严格隔离的 C99/C++ 动态库（ARM64 `libvelta_capi.so` **`3.4 MiB`** `< 4 MiB`），全入口 `catch_unwind`，支持 C / C++ / Go / Python `ctypes` 进程内多线程嵌入调用。
 - **`tools/`**：PyTorch 黄金张量导出（`golden-diff/`）、零依赖 T1–T5 权威评测与 SLA 压测套件（`eval/run_t1_t5_suite.py`、`eval/run_qwen4_910b4.py`）、C-ABI `ctypes` 测试（`test_capi.py`）与 950PR 到卡一键采集/回归脚本（`probe_950_abi.sh`、`verify_950pr.sh`）。
@@ -18,7 +18,7 @@
 | **Phase 1** | `velta-cann` 通用张量层补齐 + 免 `set_env.sh` 自动寻库 + 独立 `velta-doctor`，910B4 精度对齐并发 Crates.io | 910B4 全项实测通过（`88/88`、`52/52` Tier-1、免环境脚本），待发 Crates.io |
 | **Phase 2** | `huggingface/candle` 原生 Ascend/CANN 后端（`Qwen3-0.6B`/`4B` + `Qwen3-Embedding-0.6B` + `whisper-large-v3-turbo`） | 910B4 免环境 `67/67`（含多类型矩阵）+ 四组真实权重与稳态 HBM 全项 **`PASS`**（`78cdb82`）；待发 Crates.io 与提 PR |
 | **Phase 3** | `EricLBuehler/mistral.rs` 集成（`Qwen3.5-4B` 稠密量化 + `openai/gpt-oss-20b` MoE） | 910B4 内核 `13/13` PASS + CLI 冒烟 + `gpt-oss-20b` `1,536` 专家确定性与 `120s` 并发 **`28/28` PASS**（`a449e36`）；`Qwen3.5-4B` 最佳 `+2.28%` 待 `< 1.5%`、`600s`/950PR NZ/PR 待办 |
-| **Phase 4** | `tracel-ai/burn` 独立外置 `burn-cann`（直发 Crates.io，推理 + Autodiff 反向训练精度对齐） | 910B4 `9/9` PASS（`10/10` 单测，0 漂移）；扩展用例与发 Crates.io 待办 |
+| **Phase 4** | `tracel-ai/burn` 独立外置 `burn-cann`（直发 Crates.io，推理 + Autodiff 反向训练精度对齐） | 910B4 标准与免环境双跑 **`11/11` PASS**（`10/10` 单测，CNN/MLP/Transformer/SGD·Adam 20 步，`0` 漂移）；待发 Crates.io |
 
 ## 昇腾 910B4 基线实测亮点（`2d401c2` · CANN 9.2.1）
 

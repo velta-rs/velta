@@ -1,7 +1,7 @@
 # Velta — 路线 C 演进路线图与书面验收标准
 
 > **战略总目标（路线 C）**：把 `crates/velta-cann` 建设为 Rust AI 生态的华为昇腾 CANN 公共基础库（独立发 Crates.io + 独立 `velta-doctor` CLI），按顺序接入 `huggingface/candle`、`EricLBuehler/mistral.rs`、`tracel-ai/burn`（外置 `burn-cann`）三大上游框架；同时将 `crates/velta-infer` 与 `crates/velta-capi` 收敛为“政企断网密态权重加载 + `< 4 MiB` 嵌入式 C-ABI `.so`”差异化交付组件。
-> **当前基线（2026-12-23，Ascend 910B4 · CANN 9.2.1）**：`velta` 根工作区 `clippy` `0` 警告、`167/167` 单测通过、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-cann` 含 `88` 个实测 ACLNN 算子（`88/88` 符号、`52/52` Tier-1 与 BF16 MM `cosine=0.999999` 在清除全部 5 个昇腾路径/加载器变量下于 910B4 实测通过，并已补齐整数 `alpha` 标量适配）、`Format::{Nchw, Ncl, Nd, FractalNz}`、`aclGetRecentErrMsg()`、ELF64 `DT_NEEDED` 与 `libruntime_common.so`/`libtsdclient.so` 运行时插件预加载、独立 `velta-doctor`（`694.6 KiB` ARM64）与 [CANN_921_ABI.md](CANN_921_ABI.md)。上游接入进度：Phase 2 `candle-core` `cann` 后端（提交 `78cdb82`）免 `set_env.sh` `cann_verify` **`67/67` PASS**（含多数据类型矩阵）、四组真实权重（含 `Qwen/Qwen3-4B-Instruct-2507`）与稳态 HBM 全项 **`PASS`**（补丁包 `206,564` 字节）；Phase 3 `mistral.rs`（提交 `a449e36`）内核与合成路由 **`13/13` PASS**、`mistralrs-cli` ARM64 冒烟通过、真实 `Qwen/Qwen3.5-4B` 多方案 HTTP/SSE 通过（最佳 `Q4K` R1 `+2.28%`，待达标 `< 1.5%`）、`openai/gpt-oss-20b`（`1,536` 专家）确定性与 `120s` 并发压测 **`28/28` PASS**（`0.000194%` HBM 漂移；`600s` 待补）；Phase 4 `crates/burn-cann` 三轮 **`9/9` PASS**（退出码 `0`，`10/10` 单测通过）。
+> **当前基线（2026-12-23，Ascend 910B4 · CANN 9.2.1）**：`velta` 根工作区 `clippy` `0` 警告、`167/167` 单测通过、`velta-infer` 全 Crate `#![forbid(unsafe_code)]`、`velta-cann` 含 `88` 个实测 ACLNN 算子（`88/88` 符号、`52/52` Tier-1 与 BF16 MM `cosine=0.999999` 在清除全部 5 个昇腾路径/加载器变量下于 910B4 实测通过，并已补齐整数 `alpha` 标量适配）、`Format::{Nchw, Ncl, Nd, FractalNz}`、`aclGetRecentErrMsg()`、ELF64 `DT_NEEDED` 与 `libruntime_common.so`/`libtsdclient.so` 运行时插件预加载、独立 `velta-doctor`（`694.6 KiB` ARM64）与 [CANN_921_ABI.md](CANN_921_ABI.md)。上游接入进度：Phase 2 `candle-core` `cann` 后端（提交 `78cdb82`）免 `set_env.sh` `cann_verify` **`67/67` PASS**（含多数据类型矩阵）、四组真实权重（含 `Qwen/Qwen3-4B-Instruct-2507`）与稳态 HBM 全项 **`PASS`**（补丁包 `206,564` 字节）；Phase 3 `mistral.rs`（提交 `a449e36`）内核与合成路由 **`13/13` PASS**、`mistralrs-cli` ARM64 冒烟通过、真实 `Qwen/Qwen3.5-4B` 多方案 HTTP/SSE 通过（最佳 `Q4K` R1 `+2.28%`，待达标 `< 1.5%`）、`openai/gpt-oss-20b`（`1,536` 专家）确定性与 `120s` 并发压测 **`28/28` PASS**（`0.000194%` HBM 漂移；`600s` 待补）；Phase 4 `crates/burn-cann` 已完成 `< 500` 行拆分并在标准与免 `set_env.sh` 环境下双跑 **`11/11` PASS**（退出码 `0`，`10/10` 单测通过，CNN/MLP/Transformer/20 步 SGD·Adam/`0` HBM 漂移）。
 
 ---
 
@@ -83,18 +83,17 @@ flowchart LR
   - [ ] **NZ 原生算子真机复测（950PR 待卡）**：910B4 CANN `9.2.1` 未实现 `aclnnWeightQuantBatchMatmulNz`（`361001 EZ9903`），需在支持 NZ 的硬件（如 950PR）上复测原生 `nz_active=true` 路径。
   - [ ] **上游 PR 与其余可选组件**：`swagger-ui`、`mistralrs-pyo3` 未交叉编译；向 `EricLBuehler/mistral.rs` 提交上游 PR 尚未执行。
 
-### Phase 4：`tracel-ai/burn` 独立外置后端 `burn-cann`（**910B4 实测 `9/9` PASS · 退出码 `0`；待补扩展用例与发 Crates.io**）
+### Phase 4：`tracel-ai/burn` 独立外置后端 `burn-cann`（**910B4 标准与免环境双跑 `11/11` PASS · 退出码 `0`；待发 Crates.io**）
 - **核心任务**：
   1. 独立创建外置 crate `crates/burn-cann`（零 Fork 上游 `burn`，锁定 `burn-* = "=0.22.1"`，依赖 `velta-cann`，独立 `[workspace]` 并在根 `Cargo.toml` 加入 `exclude`），设计契约见 [BURN_CANN_DESIGN.md](BURN_CANN_DESIGN.md)。
   2. 达标后协同 `velta-cann` 发布 `burn-cann` 至 Crates.io。
-- **书面真机验收结果与剩余项（2026-12-22，Ascend 910B4 · `CANN 9.2.1`）**：
-  - [x] **零 Fork 契约与独立 crate**：完成 [BURN_CANN_DESIGN.md](BURN_CANN_DESIGN.md) 与 `crates/burn-cann`（全库 `#![forbid(unsafe_code)]`，零编译期 Ascend SDK 依赖）。
-  - [x] **离线检查与 ARM64 交叉编译**：`cargo clippy --all-targets -- -D warnings` `0` 警告、`cargo test` **`10/10`** 通过、`cargo package --list --allow-dirty` 退出码 `0`；三轮 ARM64 release 产物 `5,642,576` 字节（远端 `sha256sum` 校验通过：`f555a5c5578c8745ebde4130a30d988ebc55700780c6e07cfbdb6c80b85411d7`）。
-  - [x] **基础算子自检全绿（三轮 `9/9` PASS，退出码 `0`）**：首轮 `reduce_and_matmul_parity` 报 `RankMismatch { left: 3, right: 2 }`；修复 `ops_helpers.rs` 的 `matmul_output_shape` 左补 `1` 广播与 `ND×2D` 展平 `mm` 后，二轮暴露参考侧 `burn-ndarray 0.22.1` 底层 `float_matmul` 要求等秩；三轮保持 `CannBackend` 测 `[2,3,4]×[4,3]` 广播并向 `NdArray` 传等秩 `[1,4,3]`（同时补测 `[2,3,4]×[2,4,3]`），在 Ascend 910B4 **`status="pass"`、`passed=9`、`total=9`、`failed=[]`**。
-  - [x] **前向推理精度（MLP 与 Transformer 实测通过）**：`forward_mlp_cosine=0.9999999999999911`、`forward_transformer_cosine=0.9999999999999973`（均 `>= 0.9995`）。
-  - [x] **Autodiff 反向训练与显存漂移（实测通过）**：`autodiff_grad_cosine=0.9999999999999932`（`>= 0.999`），`autodiff_loss_monotonic=true`（10 步 loss：`0.1443883180618286` → `0.12126147747039795`）；10 轮 HBM `free_before=31158333440`、`free_after=31158333440`、`total=31662800896`、`drift_bytes=0`、`drift_pct=0.0`。
-  - [ ] **扩展验收用例**：独立 CNN 前向、Adam 优化器、20+ 步训练与免 `set_env.sh` 专项测试尚未执行。
-  - [ ] **发布 Crates.io 与代码整理**：待 `velta-cann` 发布后协同发布 `burn-cann`；`ops_host.rs`（760 行）、`ops_float.rs`（666 行）、`ops_helpers.rs`（709 行）、`ops_module.rs`（564 行）、`burn_cann_verify.rs`（555 行）、`ops_int.rs`（511 行）当前超过 500 行，后续可按模块拆分。
+- **书面真机验收结果与剩余项（2026-12-23，Ascend 910B4 · `CANN 9.2.1`）**：
+  - [x] **零 Fork 契约与独立 crate**：完成 [BURN_CANN_DESIGN.md](BURN_CANN_DESIGN.md) 与 `crates/burn-cann`（全库 `#![forbid(unsafe_code)]`，零编译期 Ascend SDK 依赖），`src/` 与 `examples/` 下全部 `.rs` 文件均 `< 500` 行（最长 `src/tensor.rs` `497` 行）。
+  - [x] **离线检查与 ARM64 交叉编译**：`cargo clippy --all-targets -- -D warnings` `0` 警告、`cargo test` **`10/10`** 通过、`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` `0` 警告、`cargo package --list --allow-dirty` 退出码 `0`；ARM64 产物 `5,647,920` 字节（远端 `sha256sum` 校验通过：`eaa0ef9bd3f85accc7ced3d4492b117fe9b9e5194237fbc39e7f8c184247f3be`）。
+  - [x] **扩展验收全绿（标准与免 `set_env.sh` 双跑 `11/11` PASS，退出码 `0`）**：清除 5 个昇腾路径/加载器变量后同样自动寻库通过（`status="pass"`、`failed=[]`、零 stderr）；基础算子及广播矩阵乘全通过。
+  - [x] **前向推理精度（MLP / CNN / Transformer 实测通过）**：`forward_mlp_cosine=0.9999999999999911`、`forward_cnn_cosine=0.9999999999999873`、`forward_transformer_cosine=0.9999999999999973`（均 `>= 0.9995`）。
+  - [x] **Autodiff 20 步 SGD / Adam 与显存漂移（实测通过）**：SGD `grad_cosine=0.9999999999999932`、`monotonic=true`、`final_loss_diff=0.0`（`0.144388` → `0.107478`）；Adam（`lr=0.01`）`grad_cosine=0.9999999999999957`、`decreasing=true`、`max_loss_diff=7.45e-9`、`final_param_cosine=0.9999999999999877`（`0.109044` → `0.025135`）；标准与免环境 10 轮 HBM 均为 **`drift_bytes=0`（`drift_pct=0.0`）**。
+  - [ ] **发布 Crates.io**：待 `velta-cann` 发布后协同发布 `burn-cann`（`cargo publish` 需用户执行 `cargo login`）。
 
 ---
 
