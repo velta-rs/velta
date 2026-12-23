@@ -13,9 +13,9 @@
 | **Phase 2 文本生成（大内存可选档）** | `Qwen/Qwen3-4B-Instruct-2507` | `2025-08-05` | `1,247.0 万` | `8.04 GB`（3 文件，BF16） | `candle_transformers::models::qwen3` | 已实测通过 |
 | **Phase 2 Embedding** | `Qwen/Qwen3-Embedding-0.6B` | `2025-06-03` | `465.9 万` | `1.19 GB`（1 文件，BF16） | `candle_transformers::models::qwen3` | 已实测通过 |
 | **Phase 2 短音频 ASR** | `openai/whisper-large-v3-turbo` | `2024-10-01` | `446.4 万` | `1.62 GB`（1 文件，FP16） | `candle_transformers::models::whisper` | 已实测通过 |
-| **Phase 3 稠密量化** | `Qwen/Qwen3.5-4B` | `2026-02-27` | `347.0 万` | `9.32 GB`（2 文件，BF16） | `mistralrs_core::vision_models::qwen3_5` | BF16 通过 / W4A16 运行通过·困惑度待达标 |
+| **Phase 3 稠密量化** | `Qwen/Qwen3.5-4B` | `2026-02-27` | `347.0 万` | `9.32 GB`（2 文件，BF16） | `mistralrs_core::vision_models::qwen3_5` | BF16 / 多方案 W4A16·混合 W8A16 服务通过，困惑度最佳 `+2.28%` 待达标 `< 1.5%` |
 | **Phase 3 稀疏 MoE（首选）** | `Qwen/Qwen4-35B-A3B` | `2026-12-03` | `45.6 万`（GGUF `4,003 万`） | `113.65 GB`（33 文件，BF16） | `mistralrs_core::vision_models::qwen4_exp` | 待切档实测 |
-| **Phase 3 稀疏 MoE（备选）** | `google/gemma-4-26B-A4B-it` / `openai/gpt-oss-20b` | `2026-03-11` / `2025-08-04` | `284.9 万` / `510.3 万` | `51.61 GB` / `27.52 GB` | `vision_models::gemma4` / `models::gpt_oss` | 待切档实测 |
+| **Phase 3 稀疏 MoE（实测选用）** | `openai/gpt-oss-20b`（备选 `google/gemma-4-26B-A4B-it`） | `2025-08-04`（`2026-03-11`） | `510.3 万`（`284.9 万`） | `13.76 GB` MXFP4（`51.61 GB`） | `models::gpt_oss`（`vision_models::gemma4`） | **`PASS`（`1,536` 专家、`120s` 并发压测 `28/28`、`0` 报错；`600s` 待补）** |
 
 > 注：以上 7 个仓库 `gated` 字段均为 `false`，无需申请额外访问授权。
 
@@ -86,17 +86,36 @@
 
 ---
 
-## 5. Phase 3 实测结果归档：`Qwen/Qwen3.5-4B`（2026-12-23，Ascend 910B4 · CANN 9.2.1 · 16C/64GB）
+## 5. Phase 3 实测结果归档：`Qwen/Qwen3.5-4B` 与 `openai/gpt-oss-20b`（2026-12-23，Ascend 910B4 · CANN 9.2.1 · 16C/64GB）
 
-本轮使用 `mistralrs_qwen35_verify`（基于 `scratch/mistral.rs` 分支 `feat/cann-backend`，提交 `0abc539`），在 GitCode `16v CPU · 64GB · 100G` 免费 910B4 容器上实测真实 `Qwen/Qwen3.5-4B` 权重的 Axum OpenAI `/v1/chat/completions` 接口（1 条非流式 + 2 条流式 SSE）与困惑度（`63` token），并对照 Run 4 与 Run 5 两组原生 `CannW4a16`（`aclnnWeightQuantBatchMatmulV3`）量化方案：
+本节数据基于 `scratch/mistral.rs` 分支 `feat/cann-backend`（前序基线 `0abc539`，最终提交 `a449e36`）：新增 `CannW8a16QuantMethod`、`Q4K` 混合路由、GPTQ/AWQ 与 GPT-OSS MXFP4→I4 专家加载器、`aclnnWeightQuantBatchMatmulV3` `DT_FLOAT` bias 修复以及 `mistralrs_qwen35_verify` / `mistralrs_moe_verify` 验收程序。`mistralrs-cli` ARM64 二进制（`83,409,888` 字节）在 910B4 执行 `./mistralrs --version` 返回 `mistralrs 0.10.0`（退出码 `0`）。
 
-| 运行批次 / 方案 | 加载耗时 | 量化层数 | HBM 占用（压缩比） | 释放后漂移 | HTTP / SSE（`3` 请求） | SSE 首字 / 总耗时（req#2） | 困惑度 `PPL`（相对 BF16） | 状态 |
+### 5.1 `Qwen/Qwen3.5-4B` 稠密量化对照（`63` token 困惑度 + 3 路 HTTP/SSE）
+
+| 方案（提交 / 批次） | 加载耗时 | 量化层数（I4 / I8） | HBM 占用（相对 BF16 压缩比） | 释放后漂移 | HTTP / SSE（`3` 请求） | SSE 首字 / 总耗时（req#2 或 #3） | 困惑度 `PPL`（相对 BF16） | 状态 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **BF16 基线（Run 4）** | `24.95s` | `0` | `10,988.3 MiB`（`11,522,019,328` B） | — | `3/3` `200`（`64` 分片 + `[DONE]`） | `379.63 ms` / `17,938.0 ms` | **`10.4136`** | **PASS** |
-| **原生 `CannW4a16` `G=128` 未裁剪 RTN（Run 4，当前保留）** | **`14.58s`** | **`248`** | **`4,505.3 MiB`**（`4,724,187,136` B，**`2.44x`**） | `9.79 MiB`（`0.032%`） | `3/3` `200`（`64` 分片 + `[DONE]`，3 条 64-token 推理前缀与 BF16 逐字一致） | **`307.11 ms`**（`1.24x`）/ **`12,891.4 ms`**（`1.39x`） | `10.8374`（**`+4.07%`**） | **运行与服务通过，困惑度待达标** |
-| **`G=32` 纯权重 MSE 裁剪（Run 5 实验，已回退）** | `20.08s` | `200`（`n>=64`） | `4,991.9 MiB`（`5,234,397,184` B，`2.20x`） | `6.19 MiB`（`0.021%`） | `3/3` `200`（非流式 `12,959.7 ms`） | `312.29 ms` / `12,831.0 ms` | `11.6983`（**`+12.34%`**） | **已回退** |
+| **BF16 基线（Run 4）** | `24.95s` | `0 / 0` | `10,988.3 MiB`（`11,522,019,328` B） | — | `3/3` `200`（`64` 分片 + `[DONE]`） | `379.63 ms` / `17,938.0 ms` | **`10.4136`** | **PASS** |
+| **`Q4_0` RTN `G=128`（Run 4）** | `14.58s` | `248 / 0` | `4,505.3 MiB`（`4,724,187,136` B，`2.44x`） | `9.79 MiB`（`0.032%`） | `3/3` `200`（3 条推理前缀一致） | `307.11 ms` / `12,891.4 ms` | `10.8374`（`+4.07%`） | 服务通过·PPL 待达标 |
+| **`Q4_0` `G=32` 纯权重 MSE 裁剪（Run 5，已回退）** | `20.08s` | `200 / 0` | `4,991.9 MiB`（`5,234,397,184` B，`2.20x`） | `6.19 MiB`（`0.021%`） | `3/3` `200` | `312.29 ms` / `12,831.0 ms` | `11.6983`（`+12.34%`） | **已回退** |
+| **`Q4_0` RTN `G=128` 保护 `in_proj_{a,b}`** | `15.90s` | `200 / 0` | `4,511.1 MiB`（`4,730,224,640` B，`2.44x`） | `3.15 MiB`（`0.010%`） | `3/3` `200` | **`269.47 ms`** / `12,023.4 ms` | `10.8036`（`+3.74%`） | 服务通过·PPL 待达标 |
+| **预量化 `Vishva007/Qwen3.5-4B-W4A16-AutoRound-GPTQ`（`G=32`）** | `23.35s` | `248 / 0` | `4,690.0 MiB`（`4,917,809,152` B，`2.34x`） | `0`（释放回升 `1.94 MiB`） | `3/3` `200` | `379.91 ms` / `16,651.6 ms` | `10.7247`（`+2.99%`） | 服务通过·PPL 待达标 |
+| **`Q4K` R1 混合（`I4 G=128` + `I8`，最佳精度）** | `15.54s` | **`94 / 154`** | `5,390.8 MiB`（`5,652,668,416` B，`2.04x`） | `75.29 MiB`（`0.249%`） | `3/3` `200`（3 条推理前缀一致） | `276.45 ms` / `11,978.6 ms`（req#2 `297.55` / `11,946.9`） | **`10.6509`（`+2.28%`）** | **服务通过·PPL 待达标** |
+| **`Q4K` v2 混合（`I4 G=32` + `self_attn.` `I8`，`a449e36` 当前代码）** | `15.20s` | `62 / 186` | `5,747.7 MiB`（`6,026,874,880` B，`1.91x`） | `78.10 MiB`（`0.259%`） | `3/3` `200`（req#1 `11,683.6 ms`） | `272.81 ms` / `11,634.6 ms`（req#2 `280.80` / `11,740.6`） | `10.7540`（`+3.27%`） | 服务通过·PPL 待达标 |
 
-- **Run 4 其余请求耗时**：BF16 非流式 req#1 `23,262.9 ms`、SSE req#3 首字 `379.96 ms` / 总耗时 `18,347.6 ms`；`CannW4a16`（`G=128`）非流式 req#1 `18,964.8 ms`、SSE req#3 首字 `309.78 ms` / 总耗时 `13,236.3 ms`。Run 4 释放前 HBM `29,690,294,272` B，释放后 `29,680,029,696` B。
-- **Run 5 经验结论**：不带激活缩放的纯权重 MSE 裁剪（`alpha < 1.0`）会削平关键大权重离群值，导致 4B 稠密模型困惑度增幅由 `+4.07%` 恶化至 `+12.34%`（约 3 倍）。因此已将 `quantize_weight_i4_kn_host` 与 `UnquantLinear::apply_isq` 回退至 Run 4 的 `G=128` 未裁剪 RTN（`n >= 16`、`248` 层）。
-- **未达标项说明（遵循不放宽红线原则）**：当前无校准 `G=128` RTN 困惑度增幅 `+4.07%` 高于书面红线 `< 1.5%`，本文如实维持该项为“待达标”，不放宽阈值。要在 `Qwen/Qwen3.5-4B` 上达到 `< 1.5%`，需引入激活感知校准（AWQ / GPTQ / imatrix）或直接加载官方/社区预量化权重。
-- **算力与 MoE 状态**：GitCode 910B4 Notebook 已关机停止；HiDevLab `100` 卡时未动用（`0` 消耗）；真实稀疏 MoE（`Qwen/Qwen4-35B-A3B` 预量化、`google/gemma-4-26B-A4B-it` 或 `openai/gpt-oss-20b`）仍维持“待切档实测”。
+- **未达标项与上游限制说明（不放宽红线）**：
+  - 上述 5 组有效方案中，困惑度增幅最低为 `Q4K` R1（**`+2.28%`**），仍高于书面红线 `< 1.5%`，本文如实维持“待达标”。
+  - 尝试采集混合线性注意力校准数据时，上游 `mistral.rs` `MultimodalCalibrationDrive` 未向 `Qwen3_5` 线性注意力层传入 `HybridRecurrentMetadata`（报错 `Hybrid recurrent metadata is required for linear-attention layers.`），因此本轮 `imatrix` 校准未执行；`a449e36` 的 `Q4K` v2 实测高于 R1 `0.99` 个百分点，后续可回退至 `G=128` 并在上游补齐校准驱动后复测。
+
+### 5.2 `openai/gpt-oss-20b` 稀疏 MoE 真机实测（`a449e36`，`mistralrs_moe_verify`）
+
+- **CANN 9.2.1 偏置类型修复**：首轮运行报 `161002 AclNN_Parameter_Error(EZ1001): biasOptional's dtype should be [DT_FLOAT], actual is [DT_BFLOAT16]`；已在 `mistralrs-quant/src/cann.rs` 将 `bias` 视图标记与 3 处编码器统一改为 `f32` 小端字节（`DT_FLOAT`）。
+- **上游 Harmony 停止词行为记录**：`mistral.rs v0.10.0`（`chat_template.rs`）将 `<|message|>`、`<|start|>`、`<|channel|>` 写入 `HARMONY_ALTERNATE_EOS`，且 `ReasoningBudget::ignores_eos` 仅在请求提供 `reasoning_max_tokens` 时忽略这些非终止标记；未传该参数时首 token `<|channel|>` 会导致 `completion_tokens=1`、`finish_reason="stop"`、`content=null`。在线探针传 `ignore_eos=true` 时返回 `HTTP 200`、`32` token、`avg_tok_per_sec=26.26`（`prompt 185.45` / `decode 8.42`），生成 `"The user asks: \"What is the capital of France? Reply concisely.\" So answer: \"Paris.\""`。
+
+| 验收项 | 实测指标（`--stress-secs 120`，`reasoning_max_tokens=16`，退出码 `0`） | 状态 |
+| :--- | :--- | :---: |
+| **模型加载与专家转换** | `load_secs=49.25s`，`moe_experts_converted=1536`（MXFP4→对称 `I4 G=32`），`load_used_bytes=16,168,865,792`（`15,419.8 MiB`） | **PASS** |
+| **确定性校验（`temperature=0`，3 题 × 2 次）** | `determinism_ok=true`，`determinism_errors=[]`；输出依次为 `"Paris."`、`"1, 2, 3, 4, 5"`、`"One key advantage of Rust’s memory safety guarantees is that it eliminates a whole class of bugs—such as use‑"` | **PASS** |
+| **2 路并发 HTTP/SSE 压测（`120s`）** | `elapsed_s=126.42s`，`total_requests=28`，`ok_requests=28`，`error_count=0`，`total_tokens=918`，`tokens_per_sec=7.26`，`avg_ttft_ms=1181.90`，`avg_tpot_ms=279.59` | **PASS** |
+| **稳态 HBM 漂移（红线 `<= 1.0%`）** | `steady_before=14,795,628,544`（60s）→ `steady_after=14,795,689,984`（120s），`steady_drift_bytes=61,440`，**`steady_drift_pct=0.000194%`**；释放后 `29,887,717,376` / `31,662,800,896` | **PASS** |
+
+- **时长与算力说明**：因 GitCode 免费容器会话即将到期（回收结果时仅剩 `00:00:24`），本轮并发压测按 `120s` 实测（`600s` 长稳压测仍维持待补测）。临时远程分支 `ci-bin` 已删除，GitCode Notebook 已停止释放（UI 显示 `Notebook 已停止`）；HiDevLab `100` 卡时未动用（`0` 消耗）。
