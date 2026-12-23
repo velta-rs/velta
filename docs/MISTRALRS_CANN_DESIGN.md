@@ -1,6 +1,6 @@
 # `mistral.rs` 接入 Ascend CANN (`velta-cann`) 契约与最小改动设计
 
-> **状态**：本文保留 Stage 1 契约与设计基线；后续精简特性 ARM64 交叉编译及 2026-12-22 Ascend 910B4 实测结果（`mistralrs_cann_verify` **`12/13`、退出码 `1`**，其中 `w8a16_nz` 返回 `361001 EZ9903`；预训练模型与压测待实测）统一记录于 [ROADMAP.md](ROADMAP.md)。  
+> **状态**：本文保留 Stage 1 契约与设计基线；最新 910B4 实测结果（本地分支 `feat/cann-backend`，提交 `0abc539`：内核与合成 SSE 路由 **`13/13` PASS**、真实 `Qwen/Qwen3.5-4B` BF16 HTTP/SSE 通过、原生 `CannW4a16` `248` 层运行与服务通过但无校准 RTN 困惑度 `+4.07%` 待校准达标 `< 1.5%`；真实稀疏 MoE 与 10 分钟压测待实测）统一记录于 [ROADMAP.md](ROADMAP.md) 与 [ACCEPTANCE_ROUTE_C_MODELS.md](ACCEPTANCE_ROUTE_C_MODELS.md)。  
 > **核验基线（一手源码）**：
 > - 上游 `EricLBuehler/mistral.rs`：`3de766de0d2742f8362eef532d76f2be354bf9aa`（`v0.10.0`，`2026-12-03`，`feat(models): Support Inkling 2 mini (#2582)`）
 > - 本地 `candle` 基线：`scratch/candle`（分支 `feat/cann-backend`，基线 `e3e84bdddd7166561f862054a54a82fa49bde1b8`，版本 `0.11.1`）
@@ -139,4 +139,4 @@ flowchart LR
 
 - **交叉编译依赖风险**：`mistral.rs` 依赖 `llguidance`、`symphonia`、`openssl`/`aws-lc-rs`/`ring` 等 crate，`cargo zigbuild` 对 `ring` 与 `mistralrs-cli` 全量依赖链的兼容性尚未实测；若某非核心组件阻塞编译，须评估精简特性组合或独立 `server` 入口。
 - **量化布局重排开销**：上游 `GptqAwq` 与 `velta-cann` `I4` 存储布局不同，加载期 CPU 重排耗时与峰值主机内存（8GB 容器上限）须在 Step 3B 实测核算。
-- **硬件验证状态**：本设计中涉及 `mistral.rs` 的全部集成项当前均为**待实测**状态，待 Step 3A–3C 在 Ascend 910B4 实际执行后更新结果。
+- **硬件验证状态**：Ascend 910B4（CANN `9.2.1`）已完成内核与合成 SSE 路由 **`13/13` PASS**（`w8a16_nz` 自动回退至 ND `V3`）及 `Qwen/Qwen3.5-4B` 真实权重 BF16 HTTP/SSE PASS、原生 `CannW4a16`（`G=128`、`248` 层、`2.44x` HBM、`1.24x` TTFT、`1.39x` SSE）运行通过；无校准 RTN 困惑度增幅 `+4.07%`（待 AWQ/GPTQ 校准达标 `< 1.5%`），真实稀疏 MoE、NZ 硬件路径（950PR）与 10 分钟并发压测仍待实测，详见 [ACCEPTANCE_ROUTE_C_MODELS.md](ACCEPTANCE_ROUTE_C_MODELS.md) 与 [ROADMAP.md](ROADMAP.md)。

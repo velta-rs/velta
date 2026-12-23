@@ -16,8 +16,8 @@
 | :--- | :--- | :---: |
 | **Phase 0** | 核对上游 `huggingface/candle` 源码契约，锁定算子缺口表与文档边界（零云机消耗） | 已完成 |
 | **Phase 1** | `velta-cann` 通用张量层补齐 + 免 `set_env.sh` 自动寻库 + 独立 `velta-doctor`，910B4 精度对齐并发 Crates.io | 910B4 全项实测通过（`88/88`、`52/52` Tier-1、免环境脚本），待发 Crates.io |
-| **Phase 2** | `huggingface/candle` 原生 Ascend/CANN 后端（`Qwen3-0.6B` + `Qwen3-Embedding-0.6B` + `whisper-large-v3-turbo`） | 910B4 `63/63` + 三大真实权重数值实测通过（`3/4`）；稳态 HBM 复测与上游 PR 待办 |
-| **Phase 3** | `EricLBuehler/mistral.rs` 集成（`Qwen3.5-4B` 稠密量化 + `Qwen4-35B-A3B`/`gemma-4-26B-A4B-it`/`gpt-oss-20b` MoE） | 910B4 内核与合成路由 `13/13` PASS（`w8a16_nz` 自动回退 ND V3）；真实模型/压测/PR 待办 |
+| **Phase 2** | `huggingface/candle` 原生 Ascend/CANN 后端（`Qwen3-0.6B` + `Qwen3-Embedding-0.6B` + `whisper-large-v3-turbo`） | 910B4 `63/63` + 三大真实权重与稳态 HBM **`4/4` PASS**（`7fab673`）；多类型矩阵与上游 PR 待办 |
+| **Phase 3** | `EricLBuehler/mistral.rs` 集成（`Qwen3.5-4B` 稠密量化 + `Qwen4-35B-A3B`/`gemma-4-26B-A4B-it`/`gpt-oss-20b` MoE） | 910B4 内核 `13/13` PASS + `Qwen3.5-4B` BF16/W4A16 服务通过（`0abc539`，`2.44x` HBM）；PPL 校准（`+4.07%` vs `< 1.5%`）/ MoE / PR 待办 |
 | **Phase 4** | `tracel-ai/burn` 独立外置 `burn-cann`（直发 Crates.io，推理 + Autodiff 反向训练精度对齐） | 910B4 `9/9` PASS（`10/10` 单测，0 漂移）；扩展用例与发 Crates.io 待办 |
 
 ## 昇腾 910B4 基线实测亮点（`2d401c2` · CANN 9.2.1）
