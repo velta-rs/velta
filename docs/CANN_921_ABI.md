@@ -256,3 +256,53 @@ Harvested directly from live Ascend 910B4 (`libopapi.so` `2,705` exported `aclnn
   - Adding `"libruntime_common.so"` and `"libtsdclient.so"` to `preload_named_sonames` in `crates/velta-cann/src/ffi/loader.rs` resolves it completely.
   - Verified live on 910B4 with all 5 Ascend path/loader vars unset: `env -u LD_LIBRARY_PATH -u ASCEND_HOME_PATH -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH -u ASCEND_TOOLKIT_HOME ./velta-doctor --probe-950 --selftest-tier1 --json` -> exit `0`, `status=PASS`, `soc_name=Ascend910B4`, `cann_root=/usr/local/Ascend/ascend-toolkit/latest`, `acl_graph=true`, **`88/88`** symbols (`missing_ops=0`), `bf16_mm_selftest` PASS (`elapsed_ms=863.431`, `cosine=0.999999`, `max_abs_err=0.000488`), `tier1_selftest` **`52/52` PASS** (`failed=0`, `notes=1`), `mxfp4_probe` `supported=false` (`161002` `EZ1001`: `DT_FLOAT4_E2M1` not in `[DT_INT8, DT_INT4]`).
   - Note: fully empty `env -i` also strips container NPU visibility vars (e.g. `ASCEND_VISIBLE_DEVICES`), so unsetting only the 5 Ascend path/loader variables validates true zero-`set_env.sh` discovery on shared container hosts.
+
+## 11. V0 Verified ABI — Version, VMM, Native MemPool & Repeatable `aclOpExecutor` (`2026-12-24`, Ascend 910B4 CANN 9.2.1)
+
+Harvested directly from live Ascend 910B4 (`/usr/local/Ascend/cann-9.2.1/aarch64-linux/include/{acl/acl_rt.h,acl/acl_rt_memory_soma.h,aclnn/acl_meta.h}` + `nm -D` + live `g++` execution).
+
+### 11.1 Version & Context Prototypes (`libascendcl.so`, `acl/acl_rt.h`)
+- `aclrtGetVersion(int32_t* majorVersion, int32_t* minorVersion, int32_t* patchVersion) -> i32` (live 910B4 CANN 9.2.1 returns `ret = 0`, `version = 1.17.0`; header notes deprecated in favor of `aclSysGetVersion`, keep optional fallback).
+- Context APIs present in `libascendcl.so`: `aclrtCreateContext`, `aclrtDestroyContext`, `aclrtSetCurrentContext`, `aclrtGetCurrentContext`, `aclrtGetDevice`.
+
+### 11.2 CANN VMM Prototypes & Struct Layouts (`libascendcl.so`, `acl/acl_rt.h`)
+- **Enums**:
+  - `aclrtMemLocationType`: `ACL_MEM_LOCATION_TYPE_HOST = 0`, `ACL_MEM_LOCATION_TYPE_DEVICE = 1`, `ACL_MEM_LOCATION_TYPE_UNREGISTERED = 2`, `ACL_MEM_LOCATION_TYPE_MANAGED = 3`, `ACL_MEM_LOCATION_TYPE_HOST_NUMA = 4`
+  - `aclrtMemAllocationType`: `ACL_MEM_ALLOCATION_TYPE_PINNED = 0`
+  - `aclrtMemHandleType`: `ACL_MEM_HANDLE_TYPE_NONE = 0`, `ACL_MEM_HANDLE_TYPE_POSIX = 2`
+  - `aclrtMemAttr`: `ACL_DDR_MEM = 0`, `ACL_HBM_MEM = 1`, `ACL_DDR_MEM_HUGE = 2`, `ACL_DDR_MEM_NORMAL = 3`, `ACL_HBM_MEM_HUGE = 4`, `ACL_HBM_MEM_NORMAL = 5`, ..., `ACL_HBM_MEM_HUGE1G = 10`
+  - `aclrtMemGranularityOptions`: `ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM = 0`, `ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED = 1`, `ACL_RT_MEM_ALLOC_GRANULARITY_UNDEF = 0xFFFF`
+- **Structs (`#[repr(C)]`)**:
+  - `aclrtMemLocation { id: u32, r#type: i32 }` (note field order: `id` FIRST, `type` SECOND!)
+  - `aclrtPhysicalMemProp { handle_type: i32, allocation_type: i32, mem_attr: i32, location: aclrtMemLocation, reserve: u64 }`
+  - `aclrtDrvMemHandle = *mut c_void`
+- **Functions (`libascendcl.so`)**:
+  - `aclrtMemGetAllocationGranularity(aclrtPhysicalMemProp* prop, aclrtMemGranularityOptions option, size_t* granularity) -> i32`
+  - `aclrtReserveMemAddress(void** virPtr, size_t size, size_t alignment, void* expectPtr, uint64_t flags) -> i32`
+  - `aclrtReleaseMemAddress(void* virPtr) -> i32`
+  - `aclrtMallocPhysical(aclrtDrvMemHandle* handle, size_t size, const aclrtPhysicalMemProp* prop, uint64_t flags) -> i32`
+  - `aclrtFreePhysical(aclrtDrvMemHandle handle) -> i32`
+  - `aclrtMapMem(void* virPtr, size_t size, size_t offset, aclrtDrvMemHandle handle, uint64_t flags) -> i32`
+  - `aclrtUnmapMem(void* virPtr) -> i32`
+- **Live 910B4 verification**: `granularity(ACL_HBM_MEM_HUGE) = 2,097,152` (2 MiB), `aclrtReserveMemAddress(4 MiB)` -> `0`, `aclrtMallocPhysical(2 MiB)` -> `0`, `aclrtMapMem` -> `0`, H2D/D2H roundtrip **`match = 1`**, `aclrtUnmapMem` / `aclrtFreePhysical` / `aclrtReleaseMemAddress` all `0`.
+
+### 11.3 Native `aclrtMemPool*` (`acl/acl_rt_memory_soma.h`) — NOT Supported on 910B4
+- Symbols (`aclrtMemPoolCreate`, `aclrtMemPoolDestroy`, `aclrtMemPoolMallocAsync`, `aclrtMemPoolFreeAsync`, `aclrtMemPoolTrimTo`) are exported in `libascendcl.so`, **but `aclrtMemPoolCreate` returns `207000` (`ACL_ERROR_RT_FEATURE_NOT_SUPPORT`) on Ascend 910B4 CANN 9.2.1**.
+- Therefore `velta-cann` uses our own `offset-allocator` + CANN VMM (with `aclrtMalloc` slab fallback) rather than `aclrtMemPool*`.
+
+### 11.4 Repeatable `aclOpExecutor` & TensorAddr (`libnnopbase.so`, `aclnn/acl_meta.h`)
+- **Symbol ownership**: ALL exported in **`libnnopbase.so`** (NOT `libopapi.so`).
+- **Exact C Prototypes**:
+  - `aclInitTensor(aclTensor* tensor, const int64_t* viewDims, uint64_t viewDimsNum, aclDataType dataType, const int64_t* stride, int64_t offset, aclFormat format, const int64_t* storageDims, uint64_t storageDimsNum, void* tensorDataAddr) -> i32`
+  - `aclSetAclOpExecutorRepeatable(aclOpExecutor* executor) -> i32`
+  - `aclDestroyAclOpExecutor(aclOpExecutor* executor) -> i32`
+  - `aclSetInputTensorAddr(aclOpExecutor* executor, const size_t index, aclTensor* tensor, void* addr) -> i32`
+  - `aclSetOutputTensorAddr(aclOpExecutor* executor, const size_t index, aclTensor* tensor, void* addr) -> i32`
+  - `aclSetDynamicInputTensorAddr(aclOpExecutor* executor, size_t irIndex, const size_t relativeIndex, aclTensorList* tensors, void* addr) -> i32`
+  - `aclSetDynamicOutputTensorAddr(aclOpExecutor* executor, size_t irIndex, const size_t relativeIndex, aclTensorList* tensors, void* addr) -> i32`
+  - `aclSetTensorAddr(aclOpExecutor* executor, const size_t index, aclTensor* tensor, void* addr) -> i32`
+  - `aclSetRawTensorAddr(aclTensor* tensor, void* addr) -> i32`
+  - `aclGetRawTensorAddr(const aclTensor* tensor, void** addr) -> i32`
+- **Live 910B4 verification (`aclnnAdd`, `1024 x F32`, 2,000 iterations)**:
+  - Functional parity: `aclSetAclOpExecutorRepeatable` -> `0`; Run 1 `out1[0] = 3.00` (expected `3.00`); `aclSetInputTensorAddr(0,1)` + `aclSetOutputTensorAddr(0)` -> `0, 0, 0`; Run 2 `out2[0] = 30.00` (expected `30.00`).
+  - Host dispatch latency: **L2 Repeatable = `3.94 µs/op`** (`total_with_sync = 3.95 µs/op`) vs **Standard 2-stage = `7.09 µs/op`** (`1.80x` faster on simple elementwise `aclnnAdd`; complex ops save even more CPU tiling time).
